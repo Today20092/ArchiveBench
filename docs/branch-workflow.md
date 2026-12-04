@@ -24,7 +24,7 @@ Releases are separate; see [release notes](release-notes.md).
 
 ## Repository controls
 
-`main` requires a pull request, the `source` check and resolved conversations; rules apply to administrators, and force pushes and deletion are blocked. It does not require branches to be up to date, since nothing deploys from `main`. Auto-merge is allowed and merged branches are deleted automatically.
+`main` requires a pull request, the `ci-ok` check (it passes when `source` passes or is skipped because a PR touched only docs) and resolved conversations; rules apply to administrators, and force pushes and deletion are blocked. It does not require branches to be up to date, since nothing deploys from `main`. Auto-merge is allowed and merged branches are deleted automatically.
 
 ## Cleanup
 
