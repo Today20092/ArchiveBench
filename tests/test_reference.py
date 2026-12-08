@@ -22,22 +22,21 @@ def test_sample_reference_is_made_once_and_rejected_after_tampering(tmp_path):
         sample_reference(directory, source, 0, video, "ffmpeg", 60)
 
 
-def test_machine_records_gpu_failure_instead_of_crashing(monkeypatch):
-    import subprocess
-
+def test_machine_records_inventory_facts(monkeypatch):
     from archivebench import core
 
-    monkeypatch.setattr(core.shutil, "which", lambda name: name)
-
-    def fake_run(args, timeout=120):
-        if args[0] == "nvidia-smi":
-            raise subprocess.TimeoutExpired(args, timeout)
-        return "cuda\n"
-
-    monkeypatch.setattr(core, "run", fake_run)
-    assert core.machine()["nvidia_gpu_driver_memory"] == "Unavailable"
-    assert "hardware_accelerators" not in core.machine()
-    assert core.machine("ffmpeg")["hardware_accelerators"] == "cuda"
+    monkeypatch.setattr(core, "run", lambda args, timeout=120: "cuda\n")
+    hardware = {
+        "platform": "Windows",
+        "cpu": "x86",
+        "logical_cpus": 8,
+        "devices": [{"name": "RTX"}, {"name": "RTX"}],
+    }
+    facts = core.machine(hardware)
+    assert facts["gpu_names"] == ["RTX"] and facts["logical_cpus"] == 8
+    assert facts["hardware_identity"] == core.fingerprint(hardware)
+    assert "hardware_accelerators" not in facts
+    assert core.machine(hardware, "ffmpeg")["hardware_accelerators"] == "cuda"
 
 
 def test_locked_refuses_a_second_writer_and_releases_on_error(tmp_path):

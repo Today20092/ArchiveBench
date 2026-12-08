@@ -39,3 +39,7 @@ For triage readiness, use [docs/agents/triage-labels.md](docs/agents/triage-labe
 ### Domain docs
 
 Before exploring or changing domain behavior, follow [docs/agents/domain.md](docs/agents/domain.md) for glossary and decision records.
+
+## Git workflow
+
+For branches, worktrees, pull requests or merging, read [the Git workflow](docs/branch-workflow.md).

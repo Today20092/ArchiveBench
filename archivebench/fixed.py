@@ -15,6 +15,7 @@ from .budget import deadline
 from .encoders import SPECS
 from .experiments import experiment_plan, fixed_settings
 from .formats import format_variants, output_video
+from .hardware import availability, inventory
 
 
 def frontier(rows: list[dict[str, Any]]) -> set[tuple[str, str, int]]:
@@ -155,7 +156,8 @@ def benchmark_fixed(config: dict[str, Any], output: Path) -> dict[str, Any]:
                     if str(path) not in sources:
                         publish("hashing", current_source=path.name)
                         sources[str(path)] = core.digest(path)
-                environment = core.machine()
+                hardware = inventory(ffmpeg, ffprobe)
+                environment = core.machine(hardware)
                 identity = core.fingerprint(
                     {
                         "config": config,
@@ -172,6 +174,8 @@ def benchmark_fixed(config: dict[str, Any], output: Path) -> dict[str, Any]:
                                 "encoders.py",
                                 "formats.py",
                                 "experiments.py",
+                                "hardware.py",
+                                "hardware_limits.py",
                             )
                         },
                     }
@@ -186,6 +190,12 @@ def benchmark_fixed(config: dict[str, Any], output: Path) -> dict[str, Any]:
                     ):
                         raise ValueError("Cached output missing/modified; use a new output folder")
                 can_save = True
+                publish("capability checks")
+                result["capabilities"] = availability(
+                    config,
+                    seconds=min(30, max(0.1, work_end - time.monotonic())),
+                    hardware=hardware,
+                )
                 print(json.dumps(experiment_plan(config)), flush=True)
                 contexts = {}
                 blocked = set()
@@ -194,6 +204,36 @@ def benchmark_fixed(config: dict[str, Any], output: Path) -> dict[str, Any]:
                         continue
                     if time.monotonic() >= work_end:
                         break
+                    sample_index = int(item["sample"].split("-")[-1]) - 1
+                    requested_source = config["samples"][sample_index]["path"]
+                    rejected = next(
+                        (
+                            r
+                            for r in result["capabilities"]["checks"]
+                            if r["source"] == requested_source
+                            and r["variant"] == item["variant"]
+                            and r["encoder"] == item["encoder"]
+                            and r["quality"] == item["quality"]
+                            and r["status"] == "unsupported"
+                        ),
+                        None,
+                    )
+                    if rejected:
+                        item.update(
+                            status="failed",
+                            reason=rejected["reason"],
+                            capability=rejected.get("capability", {}),
+                        )
+                        result["skipped"].append(
+                            {
+                                "sample": item["sample"],
+                                "variant": item["variant"],
+                                "encoder": item["encoder"],
+                                "reason": rejected["reason"],
+                                "capability": rejected.get("capability", {}),
+                            }
+                        )
+                        continue
                     if item["sample"] != "sample-1" and (
                         item["variant"],
                         item["encoder"],
@@ -291,6 +331,7 @@ def benchmark_fixed(config: dict[str, Any], output: Path) -> dict[str, Any]:
                                     target["pix_fmt"],
                                     video,
                                     target,
+                                    hardware,
                                 ),
                                 work_end - time.monotonic(),
                             )

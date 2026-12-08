@@ -14,10 +14,10 @@ uv run pytest -q
 uv run ruff format --check .
 uv run ruff check .
 uv run ty check
-npm ci
-npm run build
+pnpm install --frozen-lockfile
+pnpm run build
 git diff --exit-code -- archivebench/assets/report.js
-npm test
+pnpm test
 node --test report/playback.test.mjs
 uv build
 ```
