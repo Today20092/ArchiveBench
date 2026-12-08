@@ -180,8 +180,33 @@ def _restore_crop(source_moov: Box, output_moov: Box) -> None:
     stsd[1] = stsd[1][:8] + _serialize([entry])
 
 
+IDENTITY = struct.pack(">9I", 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000)
+
+
+def _video_tkhd(moov: Box) -> Box | None:
+    trak = next((t for t in moov[1] if t[0] == b"trak" and _handler(t) == b"vide"), None)
+    return trak and _child(trak, b"tkhd")
+
+
+def _restore_rotation(source_moov: Box, output_moov: Box) -> None:
+    """Copy the source's display matrix when the encode wrote none (FFmpeg 8 drops it
+    with -noautorotate; later versions keep it). Verification still compares rotation."""
+    source, output = _video_tkhd(source_moov), _video_tkhd(output_moov)
+    if not (source and output):
+        return
+    start, out_start = (40 if t[1][0] == 0 else 52 for t in (source, output))
+    matrix = source[1][start : start + 36]
+    if matrix == IDENTITY or output[1][out_start : out_start + 36] != IDENTITY:
+        return
+    # A translation is in source pixels; carry it only when the frame size is unchanged.
+    if matrix[24:32] != bytes(8) and source[1][-8:] != output[1][-8:]:
+        return
+    output[1] = output[1][:out_start] + matrix + output[1][out_start + 36 :]
+
+
 def restore(source: Path, output: Path, camera_data: bool = True) -> None:
-    """Restore what FFmpeg's MOV/MP4 muxer drops: the source's crop box and, with
+    """Restore what FFmpeg's MOV/MP4 muxer drops: the source's crop box, its display
+    matrix when the encode wrote none, and, with
     `camera_data`, data track descriptions and file-level meta.
 
     Raises ValueError naming why it cannot be carried; callers keep the original.
@@ -200,6 +225,7 @@ def restore(source: Path, output: Path, camera_data: bool = True) -> None:
         return  # e.g. MKV/AVI source: nothing MOV-specific to restore
     source_moov = _parse(source_moov_bytes)[0]
     _restore_crop(source_moov, output_moov)
+    _restore_rotation(source_moov, output_moov)
     if not camera_data:
         _write_tail(output, moov_offset, _serialize([output_moov]))
         return
