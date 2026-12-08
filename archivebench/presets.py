@@ -27,14 +27,17 @@ def settings_fingerprint(settings: dict[str, Any]) -> str:
     )
 
 
-def encoder_options(settings: dict[str, Any]) -> list[str]:
+def encoder_options(settings: dict[str, Any], source_label: str = "source") -> list[str]:
+    """Display/integrity form of the encoder options; the encode substitutes each file's format."""
     if type(settings.get("quality")) is not int:
         raise ValueError("Preset quality must be an integer")
-    return options(
-        settings["encoder"],
-        settings["quality"],
-        "yuv420p" if settings["pixel_format"] == "source" else settings["pixel_format"],
+    source = settings["pixel_format"] == "source"
+    args = options(
+        settings["encoder"], settings["quality"], "yuv420p" if source else settings["pixel_format"]
     )
+    if source and "-pix_fmt" in args:
+        args[args.index("-pix_fmt") + 1] = source_label
+    return args
 
 
 def make_preset(settings: dict[str, Any], name: str = "", description: str = "") -> dict[str, Any]:
@@ -86,7 +89,11 @@ def resolve_settings(document: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Preset name and description are required")
     settings = document["settings"]
     validate_settings(settings)
-    if document.get("encoder_options") != encoder_options(settings):
+    # Presets saved before 2026-12-04 show "yuv420p" where the encode keeps the source format.
+    if document.get("encoder_options") not in (
+        encoder_options(settings),
+        encoder_options(settings, "yuv420p"),
+    ):
         raise ValueError("Preset encoder options do not match supported settings")
     if document["evidence"].get("settings_fingerprint") != settings_fingerprint(settings):
         raise ValueError("Preset settings changed; historical evidence is invalid")

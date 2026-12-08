@@ -5,11 +5,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import shutil
 import math
 import os
+import platform
 import statistics
 import subprocess
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -35,6 +39,18 @@ def digest(path: Path) -> str:
 
 def fingerprint(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+@contextmanager
+def locked(root: Path) -> Generator[None]:
+    """Hold `root/.lock` as the folder's single writer; raises FileExistsError if another run holds it."""
+    lock = root / ".lock"
+    with lock.open("x", encoding="utf-8") as stream:
+        stream.write(str(os.getpid()))
+    try:
+        yield
+    finally:
+        lock.unlink(missing_ok=True)
 
 
 def save(path: Path, value: Any) -> None:
@@ -151,6 +167,81 @@ def color_args(video: dict[str, Any]) -> list[str]:
         if video.get(key) not in (None, "unknown", "unspecified"):
             args.extend([flag, video[key]])
     return args
+
+
+def toolchain(ffmpeg: str, ffprobe: str) -> dict[str, dict[str, str]]:
+    """Version text and binary hash of ffmpeg/ffprobe; raises ValueError if missing or without libvmaf."""
+    versions = {}
+    for name, executable in [("ffmpeg", ffmpeg), ("ffprobe", ffprobe)]:
+        located = shutil.which(str(executable))
+        if not located:
+            raise ValueError(f"Missing executable: {executable}")
+        versions[name] = {"version": run([executable, "-version"]), "sha256": digest(Path(located))}
+    if "libvmaf" not in run([ffmpeg, "-filters"]):
+        raise ValueError("FFmpeg must include libvmaf")
+    return versions
+
+
+def machine(ffmpeg: str | None = None) -> dict[str, Any]:
+    """The machine facts a run identity records; with `ffmpeg`, also its hardware accelerators.
+
+    Values feed resume fingerprints, so changing what is recorded invalidates in-progress runs.
+    """
+    environment: dict[str, Any] = {
+        "platform": platform.platform(),
+        "cpu": platform.processor(),
+        "logical_cpus": os.cpu_count(),
+    }
+    if ffmpeg:
+        environment["hardware_accelerators"] = run([ffmpeg, "-hwaccels"]).strip()
+    if shutil.which("nvidia-smi"):
+        try:
+            environment["nvidia_gpu_driver_memory"] = run(
+                ["nvidia-smi", "--query-gpu=name,driver_version,memory.total"]
+                + ["--format=csv,noheader,nounits"],
+                10,
+            ).strip()
+        except (RuntimeError, subprocess.TimeoutExpired):
+            environment["nvidia_gpu_driver_memory"] = "Unavailable"
+    return environment
+
+
+def reference_sha(reference: Path) -> str | None:
+    """The sha256 recorded beside a sample reference, or None if missing or the file changed."""
+    identity = reference.with_name("reference.json")
+    if not reference.is_file() or not identity.is_file():
+        return None
+    recorded = json.loads(identity.read_text())["sha256"]
+    return recorded if digest(reference) == recorded else None
+
+
+def sample_reference(
+    directory: Path, source: Path, start: float, video: dict[str, Any], ffmpeg: str, timeout: float
+) -> Path:
+    """The lossless ffv1 reference for one sample in `directory`, made once and verified on reuse.
+
+    Raises ValueError when a cached reference changed or the disk lacks scratch space.
+    """
+    directory.mkdir(exist_ok=True)
+    reference = directory / "reference.mkv"
+    if reference.exists():
+        if reference_sha(reference) is None:
+            raise ValueError(f"Cached reference is unverified or changed: {directory.name}")
+        return reference
+    frames = video["width"] * video["height"] * 4 * video["frames"]
+    if shutil.disk_usage(directory).free < frames + 256 * 1024**2:
+        raise ValueError("Insufficient scratch space for a lossless reference")
+    temporary = directory / "reference.partial.mkv"
+    run(
+        [ffmpeg, "-v", "error", "-nostdin", "-y", "-ss", str(start), "-i", str(source)]
+        + ["-map", f"0:{video['index']}", "-an", "-frames:v", str(video["frames"])]
+        + ["-c:v", "ffv1", "-level", "3", "-pix_fmt", video["pix_fmt"], *color_args(video)]
+        + [str(temporary)],
+        timeout,
+    )
+    temporary.replace(reference)
+    save(reference.with_name("reference.json"), {"sha256": digest(reference)})
+    return reference
 
 
 def encode_args(
@@ -404,49 +495,42 @@ def benchmark(config_path: Path, output: Path) -> dict[str, Any]:
             "Run output folder contains a selected source; choose separate scratch space"
         )
     output.mkdir(parents=True, exist_ok=True)
-    lock = output / ".lock"
-    with lock.open("x", encoding="utf-8") as stream:
-        stream.write(str(os.getpid()))
-    try:
+    with locked(output):
         try:
-            return _benchmark(config, output)
-        except subprocess.TimeoutExpired:
-            checkpoint = output / "results.json"
-            if not checkpoint.exists():
-                raise
-            result = json.loads(checkpoint.read_text(encoding="utf-8"))
-            result["status"] = "budget_exhausted"
-            save(checkpoint, result)
+            try:
+                return _benchmark(config, output)
+            except subprocess.TimeoutExpired:
+                checkpoint = output / "results.json"
+                if not checkpoint.exists():
+                    raise
+                result = json.loads(checkpoint.read_text(encoding="utf-8"))
+                result["status"] = "budget_exhausted"
+                save(checkpoint, result)
+                progress_path = output / "progress.json"
+                if progress_path.exists():
+                    progress = json.loads(progress_path.read_text(encoding="utf-8"))
+                    progress["status"] = "budget_exhausted"
+                    save(progress_path, progress)
+                return result
+        except (
+            ValueError,
+            RuntimeError,
+            OSError,
+            subprocess.TimeoutExpired,
+            KeyboardInterrupt,
+        ) as error:
             progress_path = output / "progress.json"
             if progress_path.exists():
                 progress = json.loads(progress_path.read_text(encoding="utf-8"))
-                progress["status"] = "budget_exhausted"
+                progress.update(
+                    status="interrupted" if isinstance(error, KeyboardInterrupt) else "failed",
+                    error=str(error),
+                )
                 save(progress_path, progress)
-            return result
-    except (
-        ValueError,
-        RuntimeError,
-        OSError,
-        subprocess.TimeoutExpired,
-        KeyboardInterrupt,
-    ) as error:
-        progress_path = output / "progress.json"
-        if progress_path.exists():
-            progress = json.loads(progress_path.read_text(encoding="utf-8"))
-            progress.update(
-                status="interrupted" if isinstance(error, KeyboardInterrupt) else "failed",
-                error=str(error),
-            )
-            save(progress_path, progress)
-        raise
-    finally:
-        lock.unlink(missing_ok=True)
+            raise
 
 
 def _benchmark(config: dict[str, Any], output: Path) -> dict[str, Any]:
-    import platform
-    import shutil
-
     plan = experiment_plan(config)
     result: dict[str, Any] = {}
     progress: dict[str, Any] = {
@@ -508,14 +592,7 @@ def _benchmark(config: dict[str, Any], output: Path) -> dict[str, Any]:
 
     publish("initialization")
     ffmpeg, ffprobe = config.get("ffmpeg", "ffmpeg"), config.get("ffprobe", "ffprobe")
-    versions = {}
-    for name, executable in [("ffmpeg", ffmpeg), ("ffprobe", ffprobe)]:
-        located = shutil.which(str(executable))
-        if not located:
-            raise ValueError(f"Missing executable: {executable}")
-        versions[name] = {"version": run([executable, "-version"]), "sha256": digest(Path(located))}
-    if "libvmaf" not in run([ffmpeg, "-filters"]):
-        raise ValueError("FFmpeg must include libvmaf")
+    versions = toolchain(ffmpeg, ffprobe)
     available, unknown = discover(run([ffmpeg, "-encoders"]))
     chosen = config.get("encoders") or available
     if not chosen:
@@ -533,24 +610,7 @@ def _benchmark(config: dict[str, Any], output: Path) -> dict[str, Any]:
             )
             source_hashes[str(source)] = digest(source)
             publish("hashing", sources_hashed=len(source_hashes))
-    environment: dict[str, Any] = {
-        "platform": platform.platform(),
-        "cpu": platform.processor(),
-        "logical_cpus": os.cpu_count(),
-        "hardware_accelerators": run([ffmpeg, "-hwaccels"]).strip(),
-    }
-    if shutil.which("nvidia-smi"):
-        try:
-            environment["nvidia_gpu_driver_memory"] = run(
-                [
-                    "nvidia-smi",
-                    "--query-gpu=name,driver_version,memory.total",
-                    "--format=csv,noheader,nounits",
-                ],
-                10,
-            ).strip()
-        except (RuntimeError, subprocess.TimeoutExpired):
-            environment["nvidia_gpu_driver_memory"] = "Unavailable"
+    environment = machine(ffmpeg)
     identity = fingerprint(
         {
             "protocol": 1,
@@ -783,53 +843,9 @@ def _benchmark(config: dict[str, Any], output: Path) -> dict[str, Any]:
             video = inspect_source(path, float(sample["start"]), float(sample["seconds"]), ffprobe)
             target = output_video(video, config)
             pixel = target["pix_fmt"]
-            reference_directory = output / sample_id
-            reference_directory.mkdir(exist_ok=True)
-            reference = reference_directory / "reference.mkv"
-            frame_size = video["width"] * video["height"] * 4 * video["frames"]
-            if (
-                not reference.exists()
-                and shutil.disk_usage(output).free < frame_size + 256 * 1024**2
-            ):
-                raise ValueError("Insufficient scratch space for a lossless reference")
-            reference_identity = reference_directory / "reference.json"
-            if reference.exists():
-                if (
-                    not reference_identity.exists()
-                    or digest(reference) != json.loads(reference_identity.read_text())["sha256"]
-                ):
-                    raise ValueError("Cached reference is unverified or changed")
-            else:
-                temp_ref = reference_directory / "reference.partial.mkv"
-                run(
-                    [
-                        ffmpeg,
-                        "-v",
-                        "error",
-                        "-nostdin",
-                        "-y",
-                        "-ss",
-                        str(sample["start"]),
-                        "-i",
-                        str(path),
-                        "-map",
-                        f"0:{video['index']}",
-                        "-an",
-                        "-frames:v",
-                        str(video["frames"]),
-                        "-c:v",
-                        "ffv1",
-                        "-level",
-                        "3",
-                        "-pix_fmt",
-                        video["pix_fmt"],
-                        *color_args(video),
-                        str(temp_ref),
-                    ],
-                    remaining(),
-                )
-                temp_ref.replace(reference)
-                save(reference_identity, {"sha256": digest(reference)})
+            reference = sample_reference(
+                output / sample_id, path, sample["start"], video, ffmpeg, remaining()
+            )
             if not any(s["id"] == sample_id for s in result["samples"]):
                 result["samples"].append(
                     {
@@ -846,7 +862,7 @@ def _benchmark(config: dict[str, Any], output: Path) -> dict[str, Any]:
                         },
                         "seconds": video["frames"] / float(Fraction(video["fps"])),
                         "original_bps": float(video.get("bit_rate", 0)),
-                        "preview": preview(ffmpeg, reference, reference_directory / "original.jpg"),
+                        "preview": preview(ffmpeg, reference, reference.parent / "original.jpg"),
                     }
                 )
                 save(result_path, result)
@@ -1143,53 +1159,9 @@ def _benchmark(config: dict[str, Any], output: Path) -> dict[str, Any]:
                     )
                     target = output_video(video, variant)
                     pixel = target["pix_fmt"]
-                    reference_directory = output / sample_id
-                    reference_directory.mkdir(exist_ok=True)
-                    reference = reference_directory / "reference.mkv"
-                    reference_identity = reference_directory / "reference.json"
-                    if reference.exists():
-                        if (
-                            not reference_identity.exists()
-                            or digest(reference)
-                            != json.loads(reference_identity.read_text())["sha256"]
-                        ):
-                            raise ValueError("Cached validation reference is unverified or changed")
-                    else:
-                        if (
-                            shutil.disk_usage(output).free
-                            < video["width"] * video["height"] * 4 * video["frames"] + 256 * 1024**2
-                        ):
-                            raise ValueError("Insufficient scratch space for validation reference")
-                        temp_ref = reference_directory / "reference.partial.mkv"
-                        run(
-                            [
-                                ffmpeg,
-                                "-v",
-                                "error",
-                                "-nostdin",
-                                "-y",
-                                "-ss",
-                                str(sample["start"]),
-                                "-i",
-                                str(path),
-                                "-map",
-                                f"0:{video['index']}",
-                                "-an",
-                                "-frames:v",
-                                str(video["frames"]),
-                                "-c:v",
-                                "ffv1",
-                                "-level",
-                                "3",
-                                "-pix_fmt",
-                                video["pix_fmt"],
-                                *color_args(video),
-                                str(temp_ref),
-                            ],
-                            remaining(),
-                        )
-                        temp_ref.replace(reference)
-                        save(reference_identity, {"sha256": digest(reference)})
+                    reference = sample_reference(
+                        output / sample_id, path, sample["start"], video, ffmpeg, remaining()
+                    )
                     if not any(s["id"] == sample_id for s in result["samples"]):
                         result["samples"].append(
                             {
@@ -1202,7 +1174,7 @@ def _benchmark(config: dict[str, Any], output: Path) -> dict[str, Any]:
                                 "seconds": video["frames"] / float(Fraction(video["fps"])),
                                 "video": video,
                                 "preview": preview(
-                                    ffmpeg, reference, reference_directory / "original.jpg"
+                                    ffmpeg, reference, reference.parent / "original.jpg"
                                 ),
                             }
                         )

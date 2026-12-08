@@ -57,7 +57,9 @@ def mux_args(settings: dict[str, Any], info: dict[str, Any]) -> list[str]:
     container = settings.get("container", "mkv")
     args = []
     if container != "mkv":
-        args += ["-movflags", "+faststart"]
+        # use_metadata_tags keeps vendor keys (e.g. Panasonic camera XML) that MOV/MP4 otherwise drop.
+        # No +faststart: it rewrites the whole output to help web streaming, which local edit copies skip.
+        args += ["-movflags", "+use_metadata_tags"]
         if settings["encoder"].startswith("hevc") or settings["encoder"] == "libx265":
             args += ["-tag:v", "hvc1"]
         if settings.get("timecode_mode") == "preserve" and timecode(info):

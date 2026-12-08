@@ -1,0 +1,103 @@
+import pytest
+
+from archivebench.core import inspect_source, reference_sha, run, sample_reference
+
+
+def test_sample_reference_is_made_once_and_rejected_after_tampering(tmp_path):
+    source = tmp_path / "source.mkv"
+    run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"]
+        + ["testsrc2=size=64x36:rate=10", "-t", "1", "-c:v", "ffv1", str(source)]
+    )
+    video = inspect_source(source, 0, 0.5, "ffprobe")
+    directory = tmp_path / "sample-1"
+    reference = sample_reference(directory, source, 0, video, "ffmpeg", 60)
+    sha = reference_sha(reference)
+    assert sha and not (directory / "reference.partial.mkv").exists()
+    made = reference.stat().st_mtime_ns
+    assert sample_reference(directory, source, 0, video, "ffmpeg", 60).stat().st_mtime_ns == made
+    reference.write_bytes(reference.read_bytes() + b"x")
+    assert reference_sha(reference) is None
+    with pytest.raises(ValueError, match="Cached reference"):
+        sample_reference(directory, source, 0, video, "ffmpeg", 60)
+
+
+def test_machine_records_gpu_failure_instead_of_crashing(monkeypatch):
+    import subprocess
+
+    from archivebench import core
+
+    monkeypatch.setattr(core.shutil, "which", lambda name: name)
+
+    def fake_run(args, timeout=120):
+        if args[0] == "nvidia-smi":
+            raise subprocess.TimeoutExpired(args, timeout)
+        return "cuda\n"
+
+    monkeypatch.setattr(core, "run", fake_run)
+    assert core.machine()["nvidia_gpu_driver_memory"] == "Unavailable"
+    assert "hardware_accelerators" not in core.machine()
+    assert core.machine("ffmpeg")["hardware_accelerators"] == "cuda"
+
+
+def test_locked_refuses_a_second_writer_and_releases_on_error(tmp_path):
+    from archivebench.core import locked
+
+    with pytest.raises(RuntimeError):
+        with locked(tmp_path):
+            with pytest.raises(FileExistsError):
+                with locked(tmp_path):
+                    pass
+            raise RuntimeError("stop")
+    assert not (tmp_path / ".lock").exists()
+
+
+def test_manifest_owned_is_the_single_ownership_rule(tmp_path):
+    from pathlib import Path
+
+    from archivebench.archive import manifest_owned
+
+    src, out = Path("C:/src"), Path("D:/out")
+    settings = {"encoder": "libx265", "quality": 24}
+    manifest = {
+        "version": 1,
+        "source_root": str(src),
+        "output_root": str(out),
+        "settings": settings,
+    }
+    assert manifest_owned(manifest, src, out, {"quality": 24, "encoder": "libx265"}, None)
+    assert not manifest_owned({**manifest, "version": 2}, src, out, settings, None)
+    assert not manifest_owned(manifest, src, Path("E:/out"), settings, None)
+    assert not manifest_owned(manifest, src, out, settings, {"id": "job"})
+
+
+def test_cli_json_failure_names_reason_and_next_commands(tmp_path, monkeypatch, capsys):
+    import json
+    import sys
+
+    from archivebench import cli
+
+    config = tmp_path / "missing-job.json"
+    argv = ["archivebench", "--json", "job", "run", str(config), "--execute"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 1
+    value = json.loads(capsys.readouterr().err)
+    assert value["reason"] == "file_error" and value["message"]
+    assert "--execute" not in value["next"][0]
+    assert value["next"][-1].endswith("--execute")
+
+
+def test_cli_failure_reasons_cover_lock_and_tool_errors():
+    import subprocess
+
+    from archivebench.cli import failure
+
+    locked = FileExistsError(17, "exists", "D:/out/.lock")
+    assert failure(locked, ["archive", "--execute"])["reason"] == "folder_locked"
+    assert (
+        failure(RuntimeError("ffmpeg failed"), ["benchmark", "c.json"])["reason"] == "tool_failed"
+    )
+    assert failure(subprocess.TimeoutExpired("x", 1), ["status", "o"])["reason"] == "timeout"
+    assert failure(ValueError("bad"), ["plan", "c.json"])["next"] == ["archivebench plan c.json"]

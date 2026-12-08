@@ -1,12 +1,14 @@
 """The same CLI is used by people, Codex and Claude."""
 
 import argparse
+import contextlib
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 
-from .archive import archive, candidates, cleanup
+from .archive import archive, candidates, cleanup, read_manifest
 from .core import benchmark, primary, probe, run, save, validate_config
 from .encoders import discover
 from .report import comparison_summary, write_report
@@ -205,9 +207,47 @@ def wizard(config_path: Path, comparison: str = "initial", strategy: str = "tune
     )
 
 
+def failure(error: BaseException, argv: list[str]) -> dict[str, object]:
+    """Machine-readable failure for agents: a stable reason, the message, and commands to run next."""
+    if isinstance(error, KeyboardInterrupt):
+        reason = "interrupted"
+    elif isinstance(error, subprocess.TimeoutExpired):
+        reason = "timeout"
+    elif isinstance(error, FileExistsError) and Path(str(error.filename)).name == ".lock":
+        reason = "folder_locked"
+    elif isinstance(error, OSError):
+        reason = "file_error"
+    elif isinstance(error, RuntimeError):
+        reason = "tool_failed"
+    else:
+        reason = "invalid_input"
+    retry = [arg for arg in argv if arg != "--json"]
+    preflight = [arg for arg in retry if arg != "--execute"]
+    command = retry[0] if retry else ""
+    if reason == "folder_locked":
+        hint = "Another ArchiveBench run holds this folder; wait for it to exit, then retry."
+        next_steps = ["archivebench " + shlex.join(retry)]
+    elif command in ("job", "archive") and preflight != retry:
+        hint = "Fix the problem, preflight again without --execute, then execute; completed files are rechecked."
+        next_steps = ["archivebench " + shlex.join(preflight), "archivebench " + shlex.join(retry)]
+    elif command == "benchmark":
+        hint = "Rerun with the same config and output to reuse checked measurements; changed sources need a new output."
+        next_steps = ["archivebench " + shlex.join(retry)]
+    else:
+        hint = "Fix the problem, then retry the same command."
+        next_steps = ["archivebench " + shlex.join(retry)]
+    message = str(error) or "Stopped before completion"
+    return {"reason": reason, "message": message, "hint": hint, "next": next_steps}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Local archival encoding benchmarks and offline reports"
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help='On failure, print one JSON document to stderr: {"reason", "message", "next"}',
     )
     commands = parser.add_subparsers(dest="command", required=True)
     setup = commands.add_parser(
@@ -379,18 +419,32 @@ def main() -> None:
                 value = resume_destination(
                     create_job(args.source, args.output, args.preset, exceptions)
                 )
-                if discover_job(args.output) is not None:
+                resumed = discover_job(args.output) is not None
+                if resumed and not args.json:
                     print(
                         "Resuming destination's saved job; immutable settings and selection retained"
                     )
                 save(args.config, value)
-                print(args.config)
+                if args.json:
+                    inspect = ["archivebench", "--json", "job", "inspect", str(args.config)]
+                    created = {"job": str(args.config), "resumed": resumed}
+                    print(json.dumps({**created, "next": [shlex.join(inspect)]}, indent=2))
+                else:
+                    print(args.config)
             else:
-                run_job(
-                    args.config,
-                    args.execute if args.operation == "run" else False,
-                    accept_uncertain_suitability=args.accept_uncertain_suitability,
-                )
+                execute = args.execute if args.operation == "run" else False
+                # With --json, stdout carries one JSON document; prose and progress go to stderr.
+                with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+                    plan = run_job(
+                        args.config,
+                        execute,
+                        accept_uncertain_suitability=args.accept_uncertain_suitability,
+                    )
+                if args.json:
+                    job_value = json.loads(args.config.read_text(encoding="utf-8"))
+                    manifest = read_manifest(Path(job_value["output_root"])) if execute else None
+                    records = manifest["records"] if manifest else None
+                    print(json.dumps({"plan": plan, "records": records}, indent=2))
         elif args.command == "review":
             directory = args.results.resolve().parent
             if args.results.name != "results.json":
@@ -500,6 +554,9 @@ def main() -> None:
         elif args.command == "cleanup":
             cleanup(args.output, args.execute, args.reviewed)
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        if args.json:
+            print(json.dumps(failure(error, sys.argv[1:])), file=sys.stderr)
+            raise SystemExit(1) from error
         print(f"ArchiveBench: {error}", file=sys.stderr)
         if args.command == "benchmark":
             print(
@@ -518,6 +575,9 @@ def main() -> None:
             )
         raise SystemExit(1) from error
     except KeyboardInterrupt:
+        if args.json:
+            print(json.dumps(failure(KeyboardInterrupt(), sys.argv[1:])), file=sys.stderr)
+            raise SystemExit(130) from None
         recovery = (
             "Saved measurements remain in the output folder. Rerun benchmark with the same "
             "configuration and output folder; completed measurements are checked before reuse. "
