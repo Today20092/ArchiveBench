@@ -33,13 +33,38 @@ def box(kind: bytes, payload: bytes) -> bytes:
     return struct.pack(">I4s", len(payload) + 8, kind) + payload
 
 
+# tkhd display matrices (16.16 fixed point); FFmpeg reports ROTATE_90 as rotation 90.
+ROTATE_90 = struct.pack(">9i", 0, -0x10000, 0, 0x10000, 0, 0, 0, 0, 0x40000000)
+IDENTITY = struct.pack(">9i", 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000)
+
+
+def set_matrix(moov: list, matrix: bytes) -> None:
+    """Write the video track's display matrix directly; FFmpeg 8 ignores -display_rotation
+    on generated input, so tests must not depend on it."""
+    for trak in moov[1]:
+        if trak[0] == b"trak" and camera_boxes._handler(trak) == b"vide":
+            tkhd = camera_boxes._child(trak, b"tkhd")
+            assert tkhd
+            start = 40 if tkhd[1][0] == 0 else 52
+            tkhd[1] = tkhd[1][:start] + matrix + tkhd[1][start + 36 :]
+
+
+def rewrite_moov(path: Path, change) -> None:
+    kind, offset, _ = camera_boxes._top_level(path)[-1]
+    assert kind == b"moov"
+    data = path.read_bytes()
+    moov = camera_boxes._parse(data[offset:])[0]
+    change(moov)
+    path.write_bytes(data[:offset] + camera_boxes._serialize([moov]))
+
+
 def camera_clip(path: Path, payload: Path) -> None:
     """A vertical clip with a Sony-style rtmd track and NonRealTimeMeta XML box."""
     # FFmpeg reads Sony timecode from rtmd samples; zeros decode to 00:00:00:00, like -timecode.
     payload.write_bytes(bytes(4096))
     run(
-        ["ffmpeg", "-v", "error", "-nostdin", "-y", "-noautorotate", "-display_rotation", "90"]
-        + ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30"]
+        ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "lavfi"]
+        + ["-i", "testsrc2=size=320x180:rate=30"]
         + ["-f", "data", "-raw_packet_size", "100", "-i", str(payload), "-t", "1"]
         + ["-map", "0:v", "-map", "1:0", "-c:v", "libx264", "-crf", "0", "-pix_fmt", "yuv420p"]
         + ["-c:d", "copy", "-tag:d", "rtmd", "-bsf:d", "setts=ts=N*3:time_base=1/90"]
@@ -50,6 +75,7 @@ def camera_clip(path: Path, payload: Path) -> None:
     assert kind == b"moov"
     data = path.read_bytes()
     moov = camera_boxes._parse(data[offset:])[0]
+    set_matrix(moov, ROTATE_90)
     [trak] = camera_boxes._data_tracks(moov)
     mdia = camera_boxes._child(trak, b"mdia")
     stsd = camera_boxes._path(trak, b"mdia", b"minf", b"stbl", b"stsd")
@@ -96,10 +122,11 @@ def test_verification_rejects_lost_rotation_and_camera_data(tmp_path):
     camera_clip(source, tmp_path / "rtmd.bin")
     flat = tmp_path / "flat.mov"
     run(
-        ["ffmpeg", "-v", "error", "-nostdin", "-y", "-noautorotate", "-display_rotation", "0"]
-        + ["-i", str(source), "-map", "0:v", "-c:v", "libx264", "-pix_fmt", "yuv420p"]
+        ["ffmpeg", "-v", "error", "-nostdin", "-y", "-noautorotate", "-i", str(source)]
+        + ["-map", "0:v", "-c:v", "libx264", "-pix_fmt", "yuv420p"]
         + ["-timecode", "00:00:00:00", str(flat)]
     )
+    rewrite_moov(flat, lambda moov: set_matrix(moov, IDENTITY))
     settings = {**SETTINGS, "data_mode": "drop"}
     with pytest.raises(ValueError, match="rotation mismatch"):
         verify_archive(flat, source, settings, "ffmpeg", "ffprobe")
