@@ -12,8 +12,29 @@ from uuid import uuid4
 from pathlib import Path
 from typing import Any
 
-from .archive import archive, candidates, encode_command, manifest_owned, read_manifest, safe
-from .core import digest, fingerprint, inspect_source, probe, run, save, validate_output
+from .archive import (
+    CROP_LOST,
+    archive,
+    candidates,
+    encode_command,
+    manifest_owned,
+    read_manifest,
+    restore_boxes,
+    safe,
+)
+from .camera_boxes import describe as camera_boxes
+from .core import (
+    crop,
+    digest,
+    fingerprint,
+    inspect_source,
+    primary,
+    probe,
+    rotation,
+    run,
+    save,
+    validate_output,
+)
 from .formats import output_video, retention
 from .presets import inspect_preset, make_preset, resolve_settings, starter_paths
 from .mux import suffix, stream_gaps
@@ -372,8 +393,17 @@ def inspect_job(
                     args = encode_command(ffmpeg, path, info, video, settings, probe_file, limit)
                     run(args, 30)
                     validate_output(
-                        Path(args[-1]), target, settings["encoder"], target["pix_fmt"], ffprobe
+                        probe_file, target, settings["encoder"], target["pix_fmt"], ffprobe
                     )
+                    restore_boxes(path, probe_file, settings)
+                    probed = primary(probe(probe_file, ffprobe))
+                    if rotation(video) != rotation(probed):
+                        raise ValueError("Archive rotation mismatch")
+                    if crop(video) != crop(probed):
+                        raise ValueError(CROP_LOST)
+                    if settings.get("data_mode") == "preserve":
+                        if camera_boxes(path) != camera_boxes(probe_file):
+                            raise ValueError("Camera data descriptions could not be restored")
                 row["compatibility"] = (
                     "short encode/mux probe passed; full retention verification pending"
                 )

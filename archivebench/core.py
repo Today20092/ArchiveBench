@@ -87,12 +87,30 @@ def probe(path: Path, ffprobe: str = "ffprobe") -> dict[str, Any]:
     )
 
 
+def rotation(stream: dict[str, Any]) -> int:
+    """Display-matrix rotation in degrees (0-359); vertical camera clips store 90 or 270."""
+    for side in stream.get("side_data_list", []):
+        if "rotation" in side:
+            return round(float(side["rotation"])) % 360
+    return 0
+
+
+def crop(stream: dict[str, Any]) -> tuple[int, ...]:
+    """Container crop box (MOV clap) as top, bottom, left, right pixels; () when none."""
+    for side in stream.get("side_data_list", []):
+        if side.get("side_data_type") == "Frame Cropping":
+            return tuple(side.get(f"crop_{edge}", 0) for edge in ("top", "bottom", "left", "right"))
+    return ()
+
+
 def primary(info: dict[str, Any]) -> dict[str, Any]:
     videos = [
         s
         for s in info["streams"]
         if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")
     ]
+    if not videos:
+        raise ValueError("No video stream (audio-only file); keep the original")
     if len(videos) != 1:
         raise ValueError("Exactly one primary video stream is required")
     return videos[0]
@@ -108,12 +126,19 @@ def inspect_source(path: Path, start: float, seconds: float, ffprobe: str) -> di
         )
         for side in video.get("side_data_list", [])
     ):
-        raise ValueError("HDR/Dolby Vision is unsupported in this release")
+        raise ValueError(
+            "HDR/Dolby Vision is unsupported in this release: the encode would drop its HDR "
+            "metadata; keep the original"
+        )
     if video.get("field_order", "unknown") not in ("progressive", "unknown"):
         raise ValueError("Interlaced footage is unsupported")
     fps = Fraction(video["avg_frame_rate"])
     if fps <= 0 or fps != Fraction(video.get("r_frame_rate", "0/1")):
-        raise ValueError("Variable/unknown frame rate is unsupported")
+        raise ValueError(
+            f"Variable/unknown frame rate (average {video['avg_frame_rate']}, nominal "
+            f"{video.get('r_frame_rate')}; typical of phone and screen recordings) is "
+            "unsupported; keep the original, or conform it to a constant rate first"
+        )
     if start < 0 or seconds <= 0 or start + seconds > float(info["format"]["duration"]) + 0.01:
         raise ValueError("Sample interval exceeds the source duration")
     frames = json.loads(

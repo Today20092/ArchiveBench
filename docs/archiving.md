@@ -46,8 +46,13 @@ settings, unsupported preservation cases, a scratch planning allowance and histo
 estimates when the preset supplies measured byte/time rates. Unknown estimates remain unknown;
 retained streams and verification time are excluded. Short encode/mux probes run before full
 encoding. A successful probe does not certify editor compatibility or proprietary metadata.
-Data streams, cover art and multiple video streams without a tested preservation path
-produce a keep-original outcome. Originals remain intact.
+Multiple video streams, and data streams or cover art without a tested preservation path,
+produce a keep-original outcome. Camera data follows the job's data policy: `preserve` (MOV
+output only, verified), `drop`, or `reject` to keep the original; cover art needs `drop`. Odd
+frame sizes for 4:2:0/4:2:2 output, sizes above the NVENC encoder limit, variable frame rate,
+HDR/Dolby Vision and audio-only files also keep their originals, with the reason in preflight.
+Vertical clips keep their rotation, and MOV/MP4 output keeps a source crop box. Originals
+remain intact.
 
 Optional `--exceptions exceptions.json` on `job create` accepts a JSON list:
 

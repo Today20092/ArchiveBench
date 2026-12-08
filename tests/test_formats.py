@@ -481,3 +481,18 @@ def test_preflight_probe_runs_the_archive_command_cut_short():
     at = short.index("-frames:v")
     assert short[:at] == full[:at] and short[at + 2 : -1] == full[at:-1]
     assert full[-1] == "out.mov" and "+use_metadata_tags" in full
+
+
+def test_odd_sizes_and_nvenc_limits_give_actionable_reasons():
+    video = {"width": 1081, "height": 1921, "pix_fmt": "yuv420p"}
+    with pytest.raises(ValueError, match=r"1081x1921 is odd; yuv420p10le needs an even width"):
+        output_video(video, {"pixel_format": "yuv420p10le"})
+    # A resolution preset rounds to even sizes, so the same source encodes.
+    assert (
+        output_video(video, {"pixel_format": "yuv420p10le", "resolution": "1080p"})["width"] % 2
+        == 0
+    )
+    big = {"width": 6144, "height": 3456, "pix_fmt": "yuv420p"}
+    assert output_video(big, {"pixel_format": "source", "encoder": "hevc_nvenc"})["width"] == 6144
+    with pytest.raises(ValueError, match="exceeds h264_nvenc's 4096px limit"):
+        output_video(big, {"pixel_format": "source", "encoder": "h264_nvenc"})

@@ -9,6 +9,7 @@ from typing import Any
 from collections.abc import Callable
 
 from .core import (
+    crop,
     color_args,
     digest,
     fingerprint,
@@ -16,12 +17,14 @@ from .core import (
     locked,
     primary,
     probe,
+    rotation,
     run,
     save,
     validate_output,
 )
 from .encoders import SPECS, options
-from .mux import validate_mux, suffix, mux_args, stream_gaps, timecode
+from .camera_boxes import describe as camera_boxes, restore as restore_camera_boxes
+from .mux import camera_data, validate_mux, suffix, mux_args, stream_gaps, timecode
 from .formats import output_video, retention, scale_filter, validate_formats
 from .job_summary import refresh_summary
 
@@ -155,8 +158,10 @@ def encode_command(
     """
     policy = retention(settings)
     target = output_video(video, settings)
-    args = [ffmpeg, "-hide_banner", "-nostdin", "-v", "warning", "-y", "-i", str(source)]
-    args += ["-map", f"0:{video['index']}"]
+    # Keep the stored frame: -noautorotate keeps display-matrix rotation (vertical clips) and
+    # -apply_cropping codec skips the container crop box, which restore_boxes() copies back.
+    args = [ffmpeg, "-hide_banner", "-nostdin", "-v", "warning", "-y", "-noautorotate"]
+    args += ["-apply_cropping", "codec", "-i", str(source), "-map", f"0:{video['index']}"]
     retained = retained_audio(info, policy)
     for stream in retained:
         args += ["-map", f"0:{stream['index']}"]
@@ -166,10 +171,16 @@ def encode_command(
     if policy["metadata"] == "drop":
         for spec in ("v", "a", "s"):
             args += [f"-map_metadata:s:{spec}", "-1"]
+    data = camera_data(info, settings)
+    for stream in data:
+        args += ["-map", f"0:{stream['index']}"]
+    if data:
+        args += ["-c:d", "copy"]
     mapped = [video, *retained]
     for kind in ("subtitle", "attachment"):
         if policy[kind + "s"] == "copy":
             mapped += [s for s in info["streams"] if s["codec_type"] == kind]
+    mapped += data
     for i, stream in enumerate(mapped):
         flags = "+".join(k for k, v in stream.get("disposition", {}).items() if v)
         args += [f"-disposition:{i}", flags or "0"]
@@ -237,13 +248,17 @@ def verify_retention(
 
     copied_pairs: list[tuple[int, int, str]] = []
 
-    for kind in ("audio", "subtitle", "attachment"):
+    for kind in ("audio", "subtitle", "attachment", "data"):
         source_streams = [s for s in original["streams"] if s["codec_type"] == kind]
+        outputs = [s for s in encoded["streams"] if s["codec_type"] == kind]
         if kind == "audio":
             source_streams = retained_audio(original, policy)
+        elif kind == "data":
+            # Timecode tracks are rewritten by -timecode and checked separately.
+            source_streams = camera_data(original, settings or {})
+            outputs = [s for s in outputs if s.get("codec_tag_string") != "tmcd"]
         elif policy[kind + "s"] == "drop":
             source_streams = []
-        outputs = [s for s in encoded["streams"] if s["codec_type"] == kind]
         if len(outputs) != len(source_streams):
             raise ValueError(f"Archive {kind} selection mismatch")
         for src, dst in zip(source_streams, outputs):
@@ -288,6 +303,15 @@ def verify_retention(
             tags(src, dst)
 
 
+CROP_LOST = "Archive crop box differs from the source; MOV or MP4 output keeps it"
+
+
+def restore_boxes(source: Path, output: Path, settings: dict[str, Any]) -> None:
+    """Copy back what FFmpeg's MOV/MP4 muxer drops: crop box and preserved camera data."""
+    if settings.get("container", "mkv") in ("mov", "mp4"):
+        restore_camera_boxes(source, output, settings.get("data_mode") == "preserve")
+
+
 def verify_archive(
     output: Path, source: Path, settings: dict[str, Any], ffmpeg: str, ffprobe: str
 ) -> None:
@@ -299,6 +323,12 @@ def verify_archive(
     encoded = probe(output, ffprobe)
     if abs(float(original["format"]["duration"]) - float(encoded["format"]["duration"])) > 0.5:
         raise ValueError("Archive duration mismatch")
+    if rotation(video) != rotation(primary(encoded)):
+        raise ValueError("Archive rotation mismatch")
+    if crop(video) != crop(primary(encoded)):
+        raise ValueError(CROP_LOST)
+    if settings.get("data_mode") == "preserve" and camera_boxes(source) != camera_boxes(output):
+        raise ValueError("Archive camera data descriptions differ from the source")
     policy = retention(settings)
     # Existing v1 jobs predate metadata checks; preserve their cleanup contract.
     if settings["version"] == 1:
@@ -557,6 +587,7 @@ def archive(
                             check_storage=check_storage,
                             visible=bool(job and job.get("progress")),
                         )
+                        restore_boxes(path, temporary, settings)
                         print("Verifying complete output...", flush=True)
                         verify_archive(temporary, path, settings, ffmpeg, ffprobe)
                     except (RuntimeError, ValueError) as error:
