@@ -137,8 +137,24 @@ def test_verification_rejects_lost_rotation_and_camera_data(tmp_path):
         + ["-map", "0:v", "-map", "0:1", "-c:v", "libx264", "-pix_fmt", "yuv420p"]
         + ["-c:d", "copy", "-timecode", "00:00:00:00", str(raw)]
     )
+    rewrite_moov(raw, lambda moov: set_matrix(moov, ROTATE_90))
     with pytest.raises(ValueError, match="camera data descriptions differ"):
         verify_archive(raw, source, SETTINGS, "ffmpeg", "ffprobe")
+
+
+def test_restore_puts_back_a_dropped_display_matrix(tmp_path):
+    # FFmpeg 8 writes an identity matrix with -noautorotate; restore copies the source's.
+    source = tmp_path / "C0001.MOV"
+    camera_clip(source, tmp_path / "rtmd.bin")
+    flat = tmp_path / "flat.mov"
+    run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-y", "-noautorotate", "-i", str(source)]
+        + ["-map", "0:v", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(flat)]
+    )
+    rewrite_moov(flat, lambda moov: set_matrix(moov, IDENTITY))
+    assert rotation(primary(probe(flat))) == 0
+    camera_boxes.restore(source, flat, camera_data=False)
+    assert rotation(primary(probe(flat))) == 90
 
 
 def test_camera_data_policy_reasons_are_specific():
