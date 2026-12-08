@@ -1,5 +1,6 @@
 """Local project jobs with portable preset snapshots and explicit file exceptions."""
 
+import contextlib
 import copy
 import json
 import math
@@ -293,6 +294,175 @@ def create_job(
     }
     validate_job(job)
     return job
+
+
+# Stable keep-original reason codes: (message fragment, code, fix). First match wins; the
+# fix names the `job create` flag or step that resolves it, or None when only keeping fits.
+KEEP_REASONS = (
+    (
+        "needs a data policy",
+        "camera_data_policy",
+        "--data preserve (with --container mov) or --data drop",
+    ),
+    ("Cover art", "cover_art", "--data drop"),
+    ("Camera data preservation requires MOV", "container", "--container mov"),
+    ("Timecode requires", "timecode_policy", "--timecode preserve (MOV/MP4) or --timecode drop"),
+    ("Timecode preservation requires", "container", "--container mov"),
+    ("Sidecar preservation", "sidecars", None),
+    (
+        "Variable/unknown frame rate",
+        "variable_frame_rate",
+        "conform to a constant frame rate first",
+    ),
+    ("HDR/Dolby Vision", "hdr", None),
+    ("Interlaced", "interlaced", None),
+    ("No video stream", "audio_only", None),
+    ("Exactly one primary video", "multiple_video_streams", None),
+    ("is odd;", "odd_frame_size", "choose a preset with a smaller resolution"),
+    ("px limit", "encoder_size_limit", "choose a software-encoder preset"),
+    (
+        "unsupported; select an explicit output format",
+        "pixel_format",
+        "choose a preset with an explicit pixel format",
+    ),
+    ("rotation mismatch", "rotation", None),
+    ("crop box", "crop_box", "--container mov"),
+    ("moov atom not found", "unreadable", None),
+    ("Invalid data found", "unreadable", None),
+)
+
+
+def keep_reason(message: str) -> dict[str, Any]:
+    """Stable code and fix for a keep-original message (see KEEP_REASONS)."""
+    for fragment, code, fix in KEEP_REASONS:
+        if fragment in message:
+            return {"reason": code, "fix": fix}
+    return {"reason": "unsupported", "fix": None}
+
+
+def summarize(plan: dict[str, Any]) -> dict[str, Any]:
+    """Counts and GB by outcome, with keep-original files grouped by reason code."""
+
+    def gb(rows: list[dict[str, Any]]) -> float:
+        total = 0
+        for row in rows:
+            with contextlib.suppress(OSError):
+                total += Path(row["source"]).stat().st_size
+        return round(total / 1e9, 1)
+
+    encode = [row for row in plan["files"] if row["action"] == "encode"]
+    groups: dict[str, list[dict[str, Any]]] = {}
+    fixes: dict[str, Any] = {}
+    examples: dict[str, str] = {}
+    for row in plan["files"]:
+        if row["action"] == "encode":
+            continue
+        if row["gaps"]:
+            found = keep_reason(row["gaps"][0])
+            examples.setdefault(found["reason"], row["gaps"][0])
+        else:
+            found = {"reason": "job_exception", "fix": "remove the file from --exceptions"}
+            examples.setdefault("job_exception", "Kept by a job exception")
+        groups.setdefault(found["reason"], []).append(row)
+        fixes[found["reason"]] = found["fix"]
+    keep = [
+        {
+            "reason": code,
+            "files": len(rows),
+            "gb": gb(rows),
+            "fix": fixes[code],
+            "example": examples[code],
+        }
+        for code, rows in sorted(groups.items(), key=lambda item: -len(item[1]))
+    ]
+    summary: dict[str, Any] = {"encode": {"files": len(encode), "gb": gb(encode)}, "keep": keep}
+    conversions: dict[tuple[str, str], int] = {}
+    for row in encode:
+        source = (row.get("footage") or {}).get("pix_fmt")
+        target = (row.get("settings") or {}).get("pixel_format")
+        if source and target and target != "source" and source != target:
+            conversions[(source, target)] = conversions.get((source, target), 0) + 1
+    if conversions:
+        summary["pixel_format_changes"] = [
+            {"from": a, "to": b, "files": n, "reduces_chroma": _chroma(b) < _chroma(a)}
+            for (a, b), n in sorted(conversions.items())
+        ]
+    estimated = [row["estimates"] for row in encode if "video_bytes" in row.get("estimates", {})]
+    if estimated:
+        summary["estimates"] = {
+            "files": len(estimated),
+            "video_gb": round(sum(e["video_bytes"] for e in estimated) / 1e9, 1),
+            "encode_hours": round(sum(e["encode_seconds"] for e in estimated) / 3600, 1),
+            "basis": "historical preset measurements; excludes retained streams, verification "
+            "and untested footage",
+        }
+    if "suitability" in plan:
+        summary["acceptance_required"] = plan["suitability"]["status"] == "acceptance-required"
+    return summary
+
+
+def _chroma(pixel_format: str) -> int:
+    return 444 if "444" in pixel_format else 422 if "422" in pixel_format else 420
+
+
+def summary_text(summary: dict[str, Any]) -> str:
+    lines = [f"Encode: {summary['encode']['files']} files, {summary['encode']['gb']} GB"]
+    for group in summary["keep"]:
+        fix = f" Fix: {group['fix']}." if group["fix"] else " Keep the original."
+        lines.append(
+            f"Keep original ({group['reason']}): {group['files']} files, {group['gb']} GB."
+            f"{fix} e.g. {group['example']}"
+        )
+    if not summary["keep"]:
+        lines.append("Keep original: 0 files")
+    for change in summary.get("pixel_format_changes", []):
+        if change["reduces_chroma"]:
+            lines.append(
+                f"Chroma reduced: {change['files']} files {change['from']} -> {change['to']}"
+            )
+    if "estimates" in summary:
+        e = summary["estimates"]
+        lines.append(
+            f"Estimate ({e['files']} files): about {e['video_gb']} GB video, "
+            f"{e['encode_hours']} h encoding; {e['basis']}"
+        )
+    if summary.get("acceptance_required"):
+        lines.append(
+            "Acceptance required: the preset is untested on some of this footage. After the "
+            "user accepts, add --accept-uncertain-suitability to job run --execute."
+        )
+    return "\n".join(lines)
+
+
+def plan_report(job: dict[str, Any], plan: dict[str, Any], files: bool = False) -> dict[str, Any]:
+    """The plan for agents: summary first, the job's settings once, per-file rows on request."""
+    settings = resolve_settings(job["preset"])
+    report: dict[str, Any] = {
+        "summary": plan.get("summary") or summarize(plan),
+        "settings": settings,
+        **{k: v for k, v in plan.items() if k not in ("files", "summary", "alternatives")},
+    }
+    if "alternatives" in plan:
+        report["alternatives"] = [
+            {
+                **{k: v for k, v in item.items() if k not in ("files", "preset")},
+                "path": item["path"],
+                **({"summary": summarize(item)} if "files" in item else {}),
+            }
+            for item in plan["alternatives"]
+        ]
+    if files:
+        report["files"] = [
+            {
+                **{k: v for k, v in row.items() if k != "settings"},
+                **(
+                    {"settings": row["settings"]} if row["settings"] not in (None, settings) else {}
+                ),
+                **(keep_reason(row["gaps"][0]) if row["gaps"] else {}),
+            }
+            for row in plan["files"]
+        ]
+    return report
 
 
 def inspect_job(
@@ -593,9 +763,10 @@ def run_job(
     if stop_requested and stop_requested():
         raise KeyboardInterrupt
     plan["suitability"] = suitability_decision(job, plan, accept_uncertain_suitability)
-    encodes = sum(row["action"] == "encode" for row in plan["files"])
+    plan["summary"] = summarize(plan)
+    encodes = plan["summary"]["encode"]["files"]
     print(
-        f"Preflight: {encodes} files can be encoded; {len(plan['files']) - encodes} keep originals.\n"
+        summary_text(plan["summary"]) + "\n"
         f"Saved job: {job_path}\nSource: {job['source_root']}\nOutput: {job['output_root']}\n"
         f"Space planning allowance: {plan['estimates']['scratch_bytes']} bytes "
         f"(source-size estimate, not guaranteed output size); available: {plan['estimates']['available_bytes']} bytes.\n"
@@ -610,7 +781,6 @@ def run_job(
         ),
         flush=True,
     )
-    print(json.dumps(plan, indent=2))
     if execute:
         if plan["suitability"]["status"] == "acceptance-required":
             raise ValueError(

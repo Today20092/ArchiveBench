@@ -84,8 +84,8 @@ def test_cli_json_failure_names_reason_and_next_commands(tmp_path, monkeypatch, 
     assert stopped.value.code == 1
     value = json.loads(capsys.readouterr().err)
     assert value["reason"] == "file_error" and value["message"]
-    assert "--execute" not in value["next"][0]
-    assert value["next"][-1].endswith("--execute")
+    # Retrying cannot fix a missing job: the hint names `job create` and `next` is omitted.
+    assert "job create" in value["hint"] and "next" not in value
 
 
 def test_cli_failure_reasons_cover_lock_and_tool_errors():
@@ -99,4 +99,11 @@ def test_cli_failure_reasons_cover_lock_and_tool_errors():
         failure(RuntimeError("ffmpeg failed"), ["benchmark", "c.json"])["reason"] == "tool_failed"
     )
     assert failure(subprocess.TimeoutExpired("x", 1), ["status", "o"])["reason"] == "timeout"
-    assert failure(ValueError("bad"), ["plan", "c.json"])["next"] == ["archivebench plan c.json"]
+    assert "next" not in failure(ValueError("bad"), ["plan", "c.json"])
+    resumed = failure(RuntimeError("ffmpeg failed"), ["job", "run", "j.json", "--execute"])
+    assert resumed["next"] == [
+        "archivebench job run j.json",
+        "archivebench job run j.json --execute",
+    ]
+    exists = failure(FileExistsError(17, "Job file exists", "j.json"), ["job", "create", "j.json"])
+    assert exists["next"] == ["archivebench --json job inspect j.json"]

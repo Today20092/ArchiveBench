@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import errno
 import json
 import shlex
 import subprocess
@@ -17,7 +18,8 @@ from .formats import VARIANT_PRESETS, output_video
 from .validation import quality_targets, validation_sections
 from .presets import inspect_preset, make_preset, resolve_settings, starter_paths
 from .experiments import experiment_plan
-from .jobs import create_job, discover_job, resume_destination, run_job
+from .jobs import create_job, discover_job, plan_report, resume_destination, run_job
+from .selection import selected_job
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
 from .hardware_limits import check_capability, LAYOUTS
@@ -220,6 +222,16 @@ def wizard(config_path: Path, comparison: str = "initial", strategy: str = "tune
     )
 
 
+JOB_EXAMPLES = """examples:
+  archivebench job create D:/Jobs/project.json --source "D:/Projects/Project" \\
+      --output "E:/Archived Footage/Project" --preset preset.json \\
+      --container mov --timecode preserve --data preserve --audio copy
+  archivebench --json job inspect D:/Jobs/project.json
+  archivebench --json job inspect D:/Jobs/project.json --files
+  archivebench job run D:/Jobs/project.json --execute
+"""
+
+
 def failure(error: BaseException, argv: list[str]) -> dict[str, object]:
     """Machine-readable failure for agents: a stable reason, the message, and commands to run next."""
     if isinstance(error, KeyboardInterrupt):
@@ -237,20 +249,39 @@ def failure(error: BaseException, argv: list[str]) -> dict[str, object]:
     retry = [arg for arg in argv if arg != "--json"]
     preflight = [arg for arg in retry if arg != "--execute"]
     command = retry[0] if retry else ""
+    operation = retry[1] if len(retry) > 1 else ""
+    # `next` holds only commands that fix or resume; a plain retry of a bad input is omitted.
+    next_steps: list[str] = []
     if reason == "folder_locked":
         hint = "Another ArchiveBench run holds this folder; wait for it to exit, then retry."
         next_steps = ["archivebench " + shlex.join(retry)]
-    elif command in ("job", "archive") and preflight != retry:
-        hint = "Fix the problem, preflight again without --execute, then execute; completed files are rechecked."
+    elif reason in ("interrupted", "timeout"):
+        hint = "Rerun the same command; completed work is rechecked and reused."
+        next_steps = ["archivebench " + shlex.join(retry)]
+    elif command == "job" and operation == "create" and isinstance(error, FileExistsError):
+        hint = "That job file exists; inspect it, or choose a new job path."
+        next_steps = ["archivebench --json job inspect " + shlex.quote(str(error.filename))]
+    elif command == "job" and isinstance(error, FileNotFoundError) and operation != "create":
+        hint = (
+            "No job file there. Create one: archivebench job create JOB.json --source FOLDER "
+            "--output ARCHIVE --preset PRESET.json [--container mov --timecode preserve "
+            "--data preserve --audio copy]"
+        )
+    elif command in ("job", "archive") and preflight != retry and reason == "tool_failed":
+        hint = "Preflight again without --execute, then execute; completed files are rechecked."
         next_steps = ["archivebench " + shlex.join(preflight), "archivebench " + shlex.join(retry)]
-    elif command == "benchmark":
+    elif command == "benchmark" and reason == "tool_failed":
         hint = "Rerun with the same config and output to reuse checked measurements; changed sources need a new output."
         next_steps = ["archivebench " + shlex.join(retry)]
     else:
-        hint = "Fix the problem, then retry the same command."
-        next_steps = ["archivebench " + shlex.join(retry)]
+        hint = (
+            "Fix the input named in the message; `archivebench "
+            + (command or "")
+            + " --help` lists the options."
+        )
     message = str(error) or "Stopped before completion"
-    return {"reason": reason, "message": message, "hint": hint, "next": next_steps}
+    result: dict[str, object] = {"reason": reason, "message": message, "hint": hint}
+    return {**result, "next": next_steps} if next_steps else result
 
 
 def main() -> None:
@@ -260,7 +291,8 @@ def main() -> None:
     parser.add_argument(
         "--json",
         action="store_true",
-        help='On failure, print one JSON document to stderr: {"reason", "message", "next"}',
+        help="Machine output: results as one JSON document on stdout; on failure one JSON "
+        'document on stderr: {"reason", "message", "hint", "next" (only when a command fixes it)}',
     )
     commands = parser.add_subparsers(dest="command", required=True)
     setup = commands.add_parser(
@@ -326,16 +358,70 @@ def main() -> None:
     preset.add_argument(
         "--context", type=Path, help="Optional actual compatibility and footage observations"
     )
-    job = commands.add_parser("job", help="Create, inspect or run reusable archive folder jobs")
-    job.add_argument("operation", choices=("create", "inspect", "run"))
-    job.add_argument("config", type=Path)
-    job.add_argument("--source", type=Path)
-    job.add_argument("--output", type=Path)
-    job.add_argument("--preset", type=Path)
-    job.add_argument(
-        "--exceptions", type=Path, help="JSON list of explicit relative file exceptions"
+    job = commands.add_parser(
+        "job",
+        help="Create, inspect or run reusable archive folder jobs",
+        description="Archive a project folder with a saved preset. Originals are never changed; "
+        "cleanup is a separate command.",
+        epilog=JOB_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    job.add_argument("--execute", action="store_true")
+    job.add_argument(
+        "operation",
+        choices=("create", "inspect", "run"),
+        help="create: save a new job file; inspect: preflight every file and summarize what "
+        "will be encoded or kept and why; run: preflight, then encode with --execute",
+    )
+    job.add_argument(
+        "config",
+        type=Path,
+        help="Job JSON path: create writes a new file there; inspect and run read it",
+    )
+    job.add_argument("--source", type=Path, help="create: project folder to archive (read only)")
+    job.add_argument(
+        "--output", type=Path, help="create: archive folder; must not contain --source"
+    )
+    job.add_argument(
+        "--preset", type=Path, help="create: preset JSON (see `archivebench preset list`)"
+    )
+    job.add_argument(
+        "--exceptions",
+        type=Path,
+        help="create: JSON list of {path, action: keep-original|stronger-setting} file exceptions",
+    )
+    job.add_argument("--container", choices=("mov", "mp4", "mkv"), help="create: archive container")
+    job.add_argument(
+        "--timecode",
+        choices=("preserve", "reject", "drop"),
+        help="create: camera timecode: preserve (MOV/MP4, verified), reject keeps timecoded "
+        "originals, drop removes it",
+    )
+    job.add_argument(
+        "--data",
+        choices=("preserve", "reject", "drop"),
+        help="create: camera data such as Sony lens/gyro tracks: preserve (MOV, verified), "
+        "reject keeps those originals, drop removes it (and cover art)",
+    )
+    job.add_argument(
+        "--audio",
+        choices=("copy", "aac", "none"),
+        help="create: copy audio unchanged, convert to AAC, or remove it",
+    )
+    job.add_argument(
+        "--drop-audio-track",
+        type=int,
+        action="append",
+        metavar="N",
+        help="create: remove audio track N (1-based); repeat for more tracks",
+    )
+    job.add_argument(
+        "--files",
+        action="store_true",
+        help="inspect/run: include per-file detail (with --json: a files list)",
+    )
+    job.add_argument(
+        "--execute", action="store_true", help="run: encode and verify after preflight"
+    )
     job.add_argument(
         "--accept-uncertain-suitability",
         action="store_true",
@@ -428,18 +514,37 @@ def main() -> None:
             print(json.dumps(value, indent=2))
         elif args.command == "job":
             if args.operation == "create":
-                if args.config.exists() or not all((args.source, args.output, args.preset)):
-                    raise ValueError(
-                        "Choose a new config and supply --source, --output and --preset"
-                    )
+                if args.config.exists():
+                    raise FileExistsError(errno.EEXIST, "Job file exists", str(args.config))
+                if not all((args.source, args.output, args.preset)):
+                    raise ValueError("Supply --source, --output and --preset")
                 exceptions = (
                     json.loads(args.exceptions.read_text(encoding="utf-8"))
                     if args.exceptions
                     else []
                 )
-                value = resume_destination(
-                    create_job(args.source, args.output, args.preset, exceptions)
-                )
+                policies = {
+                    key: value
+                    for key, value in (
+                        ("container", args.container),
+                        ("timecode_mode", args.timecode),
+                        ("data_mode", args.data),
+                        ("audio_mode", args.audio),
+                        ("drop_audio_tracks", args.drop_audio_track),
+                    )
+                    if value is not None
+                }
+                if policies:
+                    # Same job the desktop app builds: every candidate file, the chosen policies.
+                    root = args.source.resolve()
+                    files = [p.relative_to(root).as_posix() for p in candidates(root)]
+                    value = selected_job(
+                        args.source, args.output, args.preset, files, policies, exceptions
+                    )
+                else:
+                    value = resume_destination(
+                        create_job(args.source, args.output, args.preset, exceptions)
+                    )
                 resumed = discover_job(args.output) is not None
                 if resumed and not args.json:
                     print(
@@ -461,11 +566,27 @@ def main() -> None:
                         execute,
                         accept_uncertain_suitability=args.accept_uncertain_suitability,
                     )
+                job_value = json.loads(args.config.read_text(encoding="utf-8"))
+                report = plan_report(job_value, plan, args.files)
+                if execute:
+                    manifest = read_manifest(Path(job_value["output_root"]))
+                    records = manifest["records"] if manifest else []
+                    statuses: dict[str, int] = {}
+                    for record in records:
+                        statuses[record["status"]] = statuses.get(record["status"], 0) + 1
+                    report["records"] = {
+                        "statuses": statuses,
+                        "failed": [
+                            {"source": r["source"], "error": r.get("error", "")}
+                            for r in records
+                            if r["status"] == "failed"
+                        ],
+                        **({"all": records} if args.files else {}),
+                    }
                 if args.json:
-                    job_value = json.loads(args.config.read_text(encoding="utf-8"))
-                    manifest = read_manifest(Path(job_value["output_root"])) if execute else None
-                    records = manifest["records"] if manifest else None
-                    print(json.dumps({"plan": plan, "records": records}, indent=2))
+                    print(json.dumps(report, indent=2))
+                elif args.files:
+                    print(json.dumps(report["files"], indent=2))
         elif args.command == "review":
             directory = args.results.resolve().parent
             if args.results.name != "results.json":
