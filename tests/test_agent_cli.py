@@ -28,6 +28,7 @@ def test_job_commands_print_one_json_document(tmp_path, monkeypatch, capsys):
     assert created["next"] == [shlex.join(["archivebench", "--json", "job", "inspect", str(job)])]
     inspected = cli_json(monkeypatch, capsys, "job", "inspect", str(job))
     assert inspected["summary"]["encode"]["files"] == 1 and inspected["summary"]["keep"] == []
+    assert inspected["summary"]["acceptance_required"] in (True, False)
     assert "files" not in inspected and "records" not in inspected
     detailed = cli_json(monkeypatch, capsys, "job", "inspect", str(job), "--files")
     # The job's settings appear once, not in every file row.

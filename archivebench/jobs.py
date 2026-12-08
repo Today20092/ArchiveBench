@@ -375,7 +375,34 @@ def summarize(plan: dict[str, Any]) -> dict[str, Any]:
         }
         for code, rows in sorted(groups.items(), key=lambda item: -len(item[1]))
     ]
-    return {"encode": {"files": len(encode), "gb": gb(encode)}, "keep": keep}
+    summary: dict[str, Any] = {"encode": {"files": len(encode), "gb": gb(encode)}, "keep": keep}
+    conversions: dict[tuple[str, str], int] = {}
+    for row in encode:
+        source = (row.get("footage") or {}).get("pix_fmt")
+        target = (row.get("settings") or {}).get("pixel_format")
+        if source and target and target != "source" and source != target:
+            conversions[(source, target)] = conversions.get((source, target), 0) + 1
+    if conversions:
+        summary["pixel_format_changes"] = [
+            {"from": a, "to": b, "files": n, "reduces_chroma": _chroma(b) < _chroma(a)}
+            for (a, b), n in sorted(conversions.items())
+        ]
+    estimated = [row["estimates"] for row in encode if "video_bytes" in row.get("estimates", {})]
+    if estimated:
+        summary["estimates"] = {
+            "files": len(estimated),
+            "video_gb": round(sum(e["video_bytes"] for e in estimated) / 1e9, 1),
+            "encode_hours": round(sum(e["encode_seconds"] for e in estimated) / 3600, 1),
+            "basis": "historical preset measurements; excludes retained streams, verification "
+            "and untested footage",
+        }
+    if "suitability" in plan:
+        summary["acceptance_required"] = plan["suitability"]["status"] == "acceptance-required"
+    return summary
+
+
+def _chroma(pixel_format: str) -> int:
+    return 444 if "444" in pixel_format else 422 if "422" in pixel_format else 420
 
 
 def summary_text(summary: dict[str, Any]) -> str:
@@ -388,6 +415,22 @@ def summary_text(summary: dict[str, Any]) -> str:
         )
     if not summary["keep"]:
         lines.append("Keep original: 0 files")
+    for change in summary.get("pixel_format_changes", []):
+        if change["reduces_chroma"]:
+            lines.append(
+                f"Chroma reduced: {change['files']} files {change['from']} -> {change['to']}"
+            )
+    if "estimates" in summary:
+        e = summary["estimates"]
+        lines.append(
+            f"Estimate ({e['files']} files): about {e['video_gb']} GB video, "
+            f"{e['encode_hours']} h encoding; {e['basis']}"
+        )
+    if summary.get("acceptance_required"):
+        lines.append(
+            "Acceptance required: the preset is untested on some of this footage. After the "
+            "user accepts, add --accept-uncertain-suitability to job run --execute."
+        )
     return "\n".join(lines)
 
 

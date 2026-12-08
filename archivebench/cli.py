@@ -373,7 +373,9 @@ def main() -> None:
         "will be encoded or kept and why; run: preflight, then encode with --execute",
     )
     job.add_argument(
-        "config", type=Path, help="Job JSON path (create writes it; it must not exist)"
+        "config",
+        type=Path,
+        help="Job JSON path: create writes a new file there; inspect and run read it",
     )
     job.add_argument("--source", type=Path, help="create: project folder to archive (read only)")
     job.add_argument(
