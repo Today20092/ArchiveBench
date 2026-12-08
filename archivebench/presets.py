@@ -96,7 +96,11 @@ def resolve_settings(document: dict[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError("Preset encoder options do not match supported settings")
     if document["evidence"].get("settings_fingerprint") != settings_fingerprint(settings):
-        raise ValueError("Preset settings changed; historical evidence is invalid")
+        raise ValueError(
+            "Preset settings changed; historical evidence is invalid. Restore the saved preset; "
+            "set container, timecode, camera data and audio per job with `archivebench job create` "
+            "--container/--timecode/--data/--audio instead of editing the preset"
+        )
     if not isinstance(document["scope"].get("environment"), dict) or not isinstance(
         document["scope"].get("footage"), list
     ):

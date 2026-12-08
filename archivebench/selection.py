@@ -52,9 +52,14 @@ def project_defaults(root: Path) -> tuple[Path, list[tuple[Path, bool]]]:
 
 
 def selected_job(
-    source: Path, output: Path, preset: Path, selected: list[str], policies: dict
+    source: Path,
+    output: Path,
+    preset: Path,
+    selected: list[str],
+    policies: dict,
+    exceptions: list[dict] | None = None,
 ) -> dict:
-    job = create_job(source, output, preset)
+    job = create_job(source, output, preset, exceptions)
     settings = resolve_settings(job["preset"])
     settings.update(policies)
     document = make_preset(settings, job["preset"]["name"], job["preset"]["description"])

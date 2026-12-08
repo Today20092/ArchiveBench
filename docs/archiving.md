@@ -51,7 +51,7 @@ execution retains its existing identity and verification checks. Completed verif
 be reused, while an interrupted file restarts from the beginning.
 
 ```powershell
-archivebench job create project-job.json --source footage --output archive-output --preset accepted-preset.json
+archivebench job create project-job.json --source footage --output archive-output --preset accepted-preset.json --container mov --timecode preserve --data preserve --audio copy
 archivebench job inspect project-job.json
 # If required, only after explicitly accepting uncertain suitability:
 archivebench job inspect project-job.json --accept-uncertain-suitability
@@ -72,6 +72,8 @@ frame sizes for 4:2:0/4:2:2 output, sizes above the NVENC encoder limit, variabl
 HDR/Dolby Vision and audio-only files also keep their originals, with the reason in preflight.
 Vertical clips keep their rotation, and MOV/MP4 output keeps a source crop box. Originals
 remain intact.
+
+`job create` sets the job's handling without editing the preset: `--container mov|mp4|mkv`, `--timecode preserve|reject|drop`, `--data preserve|reject|drop` (camera data; preserve needs MOV), `--audio copy|aac|none` and `--drop-audio-track N` (repeatable). With any of these flags the job selects every eligible file, the same job the desktop app builds. `job inspect` prints counts and GB to encode and to keep, grouped by a stable reason code with the flag or step that fixes it; `--files` adds per-file rows, and `--json` prints the same as one JSON document.
 
 Optional `--exceptions exceptions.json` on `job create` accepts a JSON list:
 

@@ -7,13 +7,19 @@ For interactive Windows selection, use `archivebench-desktop --root PROJECT`. It
 Use the shared reusable job commands. A job snapshots its preset and keeps paths, exceptions and resume state separate from historical preset evidence:
 
 ```powershell
-archivebench job create JOB.json --source SOURCE --output DESTINATION --preset PRESET.json
-archivebench job inspect JOB.json
+archivebench --json job create JOB.json --source SOURCE --output DESTINATION --preset PRESET.json `
+    --container mov --timecode preserve --data preserve --audio copy
+archivebench --json job inspect JOB.json          # summary: encode and keep counts/GB, keep reasons with fixes
+archivebench --json job inspect JOB.json --files  # add per-file rows with reason codes
 archivebench job run JOB.json
 # Only after the user explicitly accepts uncertain suitability shown by preflight:
 archivebench job inspect JOB.json --accept-uncertain-suitability
 archivebench job run JOB.json --execute
 ```
+
+Set the job's handling with flags on `job create`, never by editing the preset (an edited preset fails its fingerprint check): `--container mov|mp4|mkv`, `--timecode preserve|reject|drop`, `--data preserve|reject|drop` (camera data such as Sony lens/gyro tracks; preserve needs MOV), `--audio copy|aac|none`, and `--drop-audio-track N` (repeatable). With any of these flags the job selects every eligible file, the same job the desktop app builds. Without them, the preset's own policies apply.
+
+`job inspect --json` prints `summary` first: `{"encode": {"files", "gb"}, "keep": [{"reason", "files", "gb", "fix", "example"}]}`. `reason` is a stable code (for example `timecode_policy`, `camera_data_policy`, `variable_frame_rate`, `hdr`, `unreadable`); `fix` is the `job create` flag or step that resolves it, or null when only keeping the original fits. Fix a reason by creating a new job with the named flag; do not edit the saved job.
 
 Create a separate job/output root per project. Inspection runs short scratch encode/mux compatibility probes, but does not run full archive encodes. Execution probes, encodes and verifies; repeating it resumes matching inputs. Use `--exceptions EXCEPTIONS.json` on job creation for a list such as `[{"path":"night/clip.mov","action":"keep-original"}]`. A stronger-setting exception also provides `"preset":"stronger.json"`; only an explicitly stronger setting with the same format/retention policy is allowed. Never silently choose overrides.
 

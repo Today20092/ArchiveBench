@@ -162,7 +162,8 @@ Once you have approved presets, ArchiveBench is your archival tool. Tomorrow's p
 archivebench job create "D:\New Project\archive-job.json" `
   --source "D:\New Project\Originals" `
   --output "D:\New Project\Archived" `
-  --preset "D:\Archive Presets\lumix-smaller.json"
+  --preset "D:\Archive Presets\lumix-smaller.json" `
+  --container mov --timecode preserve --data preserve --audio copy
 
 archivebench job inspect "D:\New Project\archive-job.json"
 archivebench job run "D:\New Project\archive-job.json" --execute
@@ -170,7 +171,7 @@ archivebench job run "D:\New Project\archive-job.json" --execute
 
 Choose your higher-quality preset instead when that is what you want. For another project, create another job pointing to its source/output folders and reuse either preset. The saved presets remain portable; jobs have independent checkpoints. Editing a preset later does not change an existing job's snapshot.
 
-Inspection shows compatibility, scope, available time/size estimates and exceptions; it runs short scratch probes. Execution encodes the selected files, verifies outputs and records actual savings including retained streams. Outputs follow the explicit MKV, MOV or MP4 container policy; presets without a container default to MKV. Timecode preservation requires supported MOV/MP4 output and verification. Preflight blocks incompatible stream/container combinations; originals stay intact. Unsupported preservation cases keep originals, and files without worthwhile savings are retained. Consider a short confirmation comparison when footage or hardware differs materially from your tested scope, rather than repeating a full benchmark for every project.
+Inspection shows compatibility, scope, available time/size estimates and exceptions; it runs short scratch probes. Execution encodes the selected files, verifies outputs and records actual savings including retained streams. Inspection leads with how many files (and GB) will be encoded or kept, and for each keep reason the flag that fixes it; add `--files` for per-file detail. Set the container, timecode, camera data and audio handling with `job create` flags (`--container`, `--timecode`, `--data`, `--audio`, `--drop-audio-track`) rather than editing the preset; without them the preset's policies apply and presets without a container default to MKV. Timecode preservation requires supported MOV/MP4 output and verification. Preflight blocks incompatible stream/container combinations; originals stay intact. Unsupported preservation cases keep originals, and files without worthwhile savings are retained. Consider a short confirmation comparison when footage or hardware differs materially from your tested scope, rather than repeating a full benchmark for every project.
 
 ### Resume an archive job
 
