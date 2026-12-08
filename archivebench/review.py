@@ -5,13 +5,12 @@ import math
 import shutil
 import subprocess
 import time
-import os
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from .core import digest, run, save
+from .core import digest, locked, reference_sha, run, save
 
 
 CAVEATS = (
@@ -33,43 +32,40 @@ def prepare_review(directory: Path, trial_id: str, seconds: float = 120) -> dict
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Review allowance must be positive and finite")
     root = directory.resolve()
-    lock = root / ".lock"
-    with lock.open("x") as stream:
-        stream.write(str(os.getpid()))
-    started = time.monotonic()
-    end = started + seconds
-    token = deadline.set(end)
-    try:
-        inspect_review(root, trial_id)
-        result = json.loads((root / "results.json").read_text(encoding="utf-8"))
-        trial = next(t for t in result["trials"] if t["id"] == trial_id)
-        selected = {
-            **result,
-            "trials": [trial],
-            "validation_shortlist": [],
-            "review_candidates": [{k: trial[k] for k in ("variant", "encoder", "quality")}],
-        }
+    with locked(root):
+        started = time.monotonic()
+        end = started + seconds
+        token = deadline.set(end)
+        try:
+            inspect_review(root, trial_id)
+            result = json.loads((root / "results.json").read_text(encoding="utf-8"))
+            trial = next(t for t in result["trials"] if t["id"] == trial_id)
+            selected = {
+                **result,
+                "trials": [trial],
+                "validation_shortlist": [],
+                "review_candidates": [{k: trial[k] for k in ("variant", "encoder", "quality")}],
+            }
 
-        def remaining() -> float:
-            return max(0, end - time.monotonic())
+            def remaining() -> float:
+                return max(0, end - time.monotonic())
 
-        generate_stills(selected, root, remaining)
-        generate_review_media(selected, root, remaining)
-        elapsed = time.monotonic() - started
-        result.setdefault("review_sessions", []).append({"trial": trial_id, "seconds": elapsed})
-        save(root / "results.json", result)
-        deadline.set(None)
-        write_report(result, root)
-        return {
-            "trial": trial_id,
-            "seconds": elapsed,
-            "stills": trial.get("review_stills", {}).get("status", "incomplete"),
-            "media": trial.get("review_media", {}).get("status", "unavailable"),
-            "report": str(root / "report.html"),
-        }
-    finally:
-        deadline.reset(token)
-        lock.unlink(missing_ok=True)
+            generate_stills(selected, root, remaining)
+            generate_review_media(selected, root, remaining)
+            elapsed = time.monotonic() - started
+            result.setdefault("review_sessions", []).append({"trial": trial_id, "seconds": elapsed})
+            save(root / "results.json", result)
+            deadline.set(None)
+            write_report(result, root)
+            return {
+                "trial": trial_id,
+                "seconds": elapsed,
+                "stills": trial.get("review_stills", {}).get("status", "incomplete"),
+                "media": trial.get("review_media", {}).get("status", "unavailable"),
+                "report": str(root / "report.html"),
+            }
+        finally:
+            deadline.reset(token)
 
 
 def inspect_review(directory: Path, trial_id: str) -> dict[str, Any]:
@@ -91,8 +87,8 @@ def inspect_review(directory: Path, trial_id: str) -> dict[str, Any]:
 
     reference = bounded(root / sample["id"] / "reference.mkv")
     candidate = bounded(Path(trial["output"]))
-    reference_sha = json.loads(reference.with_name("reference.json").read_text())["sha256"]
-    if digest(reference) != reference_sha or digest(candidate) != trial["sha256"]:
+    reference_sha256 = reference_sha(reference)
+    if reference_sha256 is None or digest(candidate) != trial["sha256"]:
         raise ValueError("Review media changed; prior decisions are invalid")
     start = sample.get("start")
     if start is None and sample["id"].startswith("sample-"):
@@ -105,7 +101,7 @@ def inspect_review(directory: Path, trial_id: str) -> dict[str, Any]:
         "trial": trial_id,
         "source_id": sample.get("source_id", sample["id"]),
         "interval": {"start": float(start), "seconds": float(sample["seconds"])},
-        "reference": {"path": str(reference), "sha256": reference_sha},
+        "reference": {"path": str(reference), "sha256": reference_sha256},
         "candidate": {"path": str(candidate), "sha256": trial["sha256"]},
         "caveats": CAVEATS,
     }

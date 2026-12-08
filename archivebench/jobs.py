@@ -12,12 +12,32 @@ from uuid import uuid4
 from pathlib import Path
 from typing import Any
 
-from .archive import archive, candidates, safe
-from .core import color_args, digest, fingerprint, inspect_source, probe, run, save, validate_output
-from .encoders import options
-from .formats import output_video, retention, scale_filter
+from .archive import (
+    CROP_LOST,
+    archive,
+    candidates,
+    encode_command,
+    manifest_owned,
+    read_manifest,
+    restore_boxes,
+    safe,
+)
+from .camera_boxes import describe as camera_boxes
+from .core import (
+    crop,
+    digest,
+    fingerprint,
+    inspect_source,
+    primary,
+    probe,
+    rotation,
+    run,
+    save,
+    validate_output,
+)
+from .formats import output_video, retention
 from .presets import inspect_preset, make_preset, resolve_settings, starter_paths
-from .mux import suffix, mux_args, stream_gaps
+from .mux import suffix, stream_gaps
 from .hardware import inventory, failure_status
 from .hardware_limits import check_capability, require_capability
 
@@ -25,9 +45,8 @@ from .hardware_limits import check_capability, require_capability
 def discover_job(output: Path) -> dict[str, Any] | None:
     """Find the immutable job beside its outputs, preferring the execution checkpoint."""
     output = safe(output)
-    manifest_path = output / "archive-manifest.json"
-    if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = read_manifest(output)
+    if manifest is not None:
         if "job" not in manifest:
             raise ValueError(
                 "Destination contains a legacy archive; resume its original settings or choose another destination"
@@ -87,22 +106,15 @@ def resume_destination(job: dict[str, Any]) -> dict[str, Any]:
 def completed_deletions(job: dict[str, Any]) -> dict[str, dict]:
     """Missing originals are complete only when their checkpoint replacements still match."""
     source, output = safe(Path(job["source_root"])), safe(Path(job["output_root"]))
-    path = safe(output / "archive-manifest.json", output)
-    if not path.exists():
+    manifest = read_manifest(output)
+    if manifest is None:
         return {}
-    manifest = json.loads(path.read_text(encoding="utf-8"))
     records = [
         record for record in manifest.get("records", []) if record["status"] == "original_deleted"
     ]
     if not records:
         return {}
-    if (
-        manifest.get("version") != 1
-        or manifest.get("source_root") != str(source)
-        or manifest.get("output_root") != str(output)
-        or manifest.get("job") != job
-        or manifest.get("settings") != resolve_settings(job["preset"])
-    ):
+    if not manifest_owned(manifest, source, output, resolve_settings(job["preset"]), job):
         raise ValueError(
             "Existing archive belongs to another source/settings; choose another output"
         )
@@ -387,44 +399,24 @@ def inspect_job(
                     hardware, settings["encoder"], target["pix_fmt"]
                 )
                 require_capability(hardware, settings["encoder"], target["pix_fmt"])
-                policy = retention(settings)
                 with preflight_scratch(output) as scratch:
-                    args = [ffmpeg, "-v", "error", "-nostdin", "-i", str(path), "-map", "0:v:0"]
-                    audio = [
-                        stream for stream in info["streams"] if stream["codec_type"] == "audio"
-                    ]
-                    for index, stream in enumerate(audio, 1):
-                        if (
-                            policy["audio_mode"] != "none"
-                            and index not in policy["drop_audio_tracks"]
-                        ):
-                            args += ["-map", f"0:{stream['index']}"]
-                    for kind, selector in (("subtitles", "s"), ("attachments", "t")):
-                        if policy[kind] == "copy":
-                            args += ["-map", f"0:{selector}?"]
-                    args += [
-                        "-c",
-                        "copy",
-                        *options(
-                            settings["encoder"],
-                            settings["quality"],
-                            target["pix_fmt"],
-                            scale_filter(video, target),
-                        ),
-                        *color_args(video),
-                        "-c:a",
-                        "aac" if policy["audio_mode"] == "aac" else "copy",
-                        "-t",
-                        "0.1",
-                        "-frames:v",
-                        "1",
-                        *mux_args(settings, info),
-                        str(Path(scratch) / ("probe." + settings.get("container", "mkv"))),
-                    ]
+                    probe_file = Path(scratch) / ("probe." + settings.get("container", "mkv"))
+                    # Same command as the real encode, cut to one frame.
+                    limit = ("-t", "0.1", "-frames:v", "1")
+                    args = encode_command(ffmpeg, path, info, video, settings, probe_file, limit)
                     run(args, 30)
                     validate_output(
-                        Path(args[-1]), target, settings["encoder"], target["pix_fmt"], ffprobe
+                        probe_file, target, settings["encoder"], target["pix_fmt"], ffprobe
                     )
+                    restore_boxes(path, probe_file, settings)
+                    probed = primary(probe(probe_file, ffprobe))
+                    if rotation(video) != rotation(probed):
+                        raise ValueError("Archive rotation mismatch")
+                    if crop(video) != crop(probed):
+                        raise ValueError(CROP_LOST)
+                    if settings.get("data_mode") == "preserve":
+                        if camera_boxes(path) != camera_boxes(probe_file):
+                            raise ValueError("Camera data descriptions could not be restored")
                 row["compatibility"] = (
                     "short encode/mux probe passed; full retention verification pending"
                 )

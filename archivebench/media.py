@@ -19,7 +19,7 @@ def safe_asset_path(value: Any) -> bool:
 def generate_review_media(
     result: dict[str, Any], directory: Path, remaining: Callable[[], float]
 ) -> None:
-    from .core import fingerprint, run
+    from .core import fingerprint, reference_sha, run
 
     root = directory.resolve()
     ffmpeg = result["config"].get("ffmpeg", "ffmpeg")
@@ -147,8 +147,8 @@ def generate_review_media(
             if hash_file(source) != trial["sha256"]:
                 raise ValueError("Measured clip changed")
             reference = bounded(root / sample["id"] / "reference.mkv")
-            identity = json.loads(reference.with_name("reference.json").read_text())
-            if hash_file(reference) != identity["sha256"]:
+            reference_sha256 = reference_sha(reference)
+            if reference_sha256 is None:
                 raise ValueError("Reference changed")
             if cached and cached.get("status") == "available":
                 for kind in ("original", "encoded", "exact"):
@@ -184,7 +184,7 @@ def generate_review_media(
             }
             shared = sample.get("review_original", {})
             if (
-                shared.get("reference_sha256") == identity["sha256"]
+                shared.get("reference_sha256") == reference_sha256
                 and safe_asset_path(shared.get("asset", {}).get("path"))
                 and bounded(root / shared["asset"]["path"]).is_file()
                 and hash_file(bounded(root / shared["asset"]["path"])) == shared["asset"]["sha256"]
@@ -195,7 +195,7 @@ def generate_review_media(
                     reference, bounded(folder / "original.mp4"), sample["video"]
                 )
                 sample["review_original"] = {
-                    "reference_sha256": identity["sha256"],
+                    "reference_sha256": reference_sha256,
                     "asset": assets["original"],
                 }
             assets["encoded"] = preview(source, bounded(folder / "encoded.mp4"), sample["video"])

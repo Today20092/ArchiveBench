@@ -16,10 +16,21 @@ uv run ruff check .
 uv run ty check
 pnpm install --frozen-lockfile
 pnpm run build
+git diff --exit-code -- archivebench/assets/report.js
 pnpm test
 node --test report/playback.test.mjs
 uv build
 ```
+
+The bundle diff check matches CI: a changed bundle must be included with its source changes. After building the wheel, run the isolated installed-wheel smoke procedure in [the CI workflow](../.github/workflows/check.yml) (the “Smoke-test the installed wheel” step). It checks the installed CLI, doctor and TUI entry point independently of the checkout.
+
+During iteration, run a focused test file, for example:
+
+```powershell
+uv run pytest -q tests/test_fixed.py
+```
+
+Focused tests supplement the full checks above; run the full checks before completing code changes.
 
 For report changes, also generate a synthetic demo and check it in a browser:
 

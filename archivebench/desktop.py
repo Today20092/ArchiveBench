@@ -181,7 +181,7 @@ def window(sources: Path | list[Path], library: Path, cleanup_mode: bool = False
             [
                 ("Container", container, ["mov", "mp4", "mkv"]),
                 ("Audio", audio, ["copy", "aac", "none"]),
-                ("Other data / cover art", data, ["reject", "drop"]),
+                ("Camera data / cover art", data, ["reject", "preserve", "drop"]),
                 ("Timecode", tc, ["preserve", "reject", "drop"]),
             ],
             2,

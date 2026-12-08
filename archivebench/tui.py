@@ -352,7 +352,11 @@ class ArchiveApp(App):
                         classes="hint",
                     )
                     yield Select(
-                        [("Reject other data", "reject"), ("Drop other data", "drop")],
+                        [
+                            ("Reject camera data", "reject"),
+                            ("Preserve camera data (MOV)", "preserve"),
+                            ("Drop camera data", "drop"),
+                        ],
                         value="reject",
                         allow_blank=False,
                         id="data",

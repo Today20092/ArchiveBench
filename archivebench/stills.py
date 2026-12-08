@@ -1,6 +1,5 @@
 """Native-size display stills from matched decoded scored frames."""
 
-import json
 import math
 import subprocess
 import struct
@@ -13,7 +12,7 @@ from typing import Any
 def generate_stills(
     result: dict[str, Any], directory: Path, remaining: Callable[[], float]
 ) -> None:
-    from .core import digest, fingerprint, run
+    from .core import digest, fingerprint, reference_sha, run
 
     finalists = {
         (c["variant"], c["encoder"], c["quality"])
@@ -66,11 +65,7 @@ def generate_stills(
                 root
             ):
                 raise ValueError("Review inputs outside run")
-            if (
-                digest(reference)
-                != json.loads(reference.with_suffix(".json").read_text())["sha256"]
-                or digest(encoded) != trial["sha256"]
-            ):
+            if reference_sha(reference) is None or digest(encoded) != trial["sha256"]:
                 raise ValueError("Review inputs changed")
             asset_dir.mkdir(parents=True, exist_ok=True)
             if not asset_dir.resolve().is_relative_to(root):

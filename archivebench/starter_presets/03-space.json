@@ -22,7 +22,7 @@
     "-crf",
     "28",
     "-pix_fmt",
-    "yuv420p"
+    "source"
   ],
   "scope": {
     "environment": {},

@@ -1,13 +1,12 @@
 """Job replacement evidence: automated checks and explicit human decisions."""
 
 import json
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .archive import safe, verify_archive
-from .core import digest, fingerprint, probe, save
+from .archive import manifest_owned, read_manifest, safe, verify_archive
+from .core import digest, fingerprint, locked, probe, save
 from .presets import resolve_settings
 from .formats import retention
 from .mux import suffix
@@ -48,7 +47,9 @@ def inspect_acceptance(
     from .jobs import validate_job
 
     root = safe(output_root)
-    manifest = json.loads((root / "archive-manifest.json").read_text(encoding="utf-8"))
+    manifest = read_manifest(root)
+    if manifest is None:
+        raise ValueError("No archive manifest in this destination")
     if "job" not in manifest:
         raise ValueError(
             "Legacy manifest: use documented --reviewed cleanup; no acceptance migration"
@@ -57,17 +58,12 @@ def inspect_acceptance(
     validate_job(job)
     source_root = safe(Path(job["source_root"]))
     if (
-        manifest.get("version") != 1
-        or manifest.get("output_root") != str(root)
-        or manifest.get("source_root") != str(source_root)
+        not manifest_owned(manifest, source_root, root, resolve_settings(job["preset"]), job)
         or job["output_root"] != str(root)
         or root == source_root
         or source_root.is_relative_to(root)
     ):
-        raise ValueError("Invalid acceptance roots/manifest")
-    base = resolve_settings(job["preset"])
-    if manifest["settings"] != base:
-        raise ValueError("Manifest settings differ from saved job")
+        raise ValueError("Invalid acceptance roots/manifest or settings differ from saved job")
     exceptions = {item["path"].casefold(): item for item in job["exceptions"]}
     mapping, seen, gaps = [], set(), []
     for record in manifest["records"]:
@@ -166,10 +162,7 @@ def record_acceptance(
     ):
         raise ValueError("Unmet requirements must be a list of nonempty strings")
     root = safe(output_root)
-    lock = root / ".lock"
-    with lock.open("x") as stream:
-        stream.write(str(os.getpid()))
-    try:
+    with locked(root):
         state = inspect_acceptance(root)
         if not state["mapping"]:
             raise ValueError("No verified outputs to review")
@@ -195,5 +188,3 @@ def record_acceptance(
 
         refresh_summary(root)
         return record
-    finally:
-        lock.unlink(missing_ok=True)

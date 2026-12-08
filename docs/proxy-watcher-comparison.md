@@ -11,7 +11,7 @@ ArchiveBench uses the shared `archivebench/windows/archivebench-send-to.ps1` lau
 | Default destination | Project `Archived Footage` | `<source>-Archived-<preset-filename>`; custom output supported |
 | Container | HEVC MOV; AV1 MP4 | MKV |
 | Audio defaults | Drop tracks 3–4; convert remaining audio to AAC | These measured presets copy all tracks |
-| Camera data | Omits camera-specific data/cover art, carries supported timecode | Unsupported data/timecode preservation blocks encoding or keeps originals |
+| Camera data | Omits camera-specific data/cover art, carries supported timecode | Camera data (such as Sony lens/gyro tracks) can be preserved in MOV and verified; other unsupported data/timecode preservation blocks encoding or keeps originals |
 | Resume | Hash-verified manifest; interrupted files restart | Hash-verified job snapshot and manifest; interrupted files restart |
 | Removal | Separate selected-file cleanup | Separate cleanup with recorded visual/editor acceptance for jobs |
 

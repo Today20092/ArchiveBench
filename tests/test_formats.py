@@ -71,6 +71,30 @@ def test_metadata_and_attachment_loss_blocks_verification():
         verify_retention(original, encoded, Path("source"), Path("output"), retention({}), "ffmpeg")
 
 
+def test_mov_omitted_und_language_and_per_stream_timecode_pass():
+    original: dict[str, Any] = {
+        "streams": [
+            {"codec_type": "video", "tags": {"language": "und", "timecode": "15:32:19;28"}}
+        ],
+        "format": {"tags": {}},
+    }
+    encoded: dict[str, Any] = {
+        "streams": [{"codec_type": "video", "tags": {}}],
+        "format": {"tags": {}},
+    }
+    mov = {"container": "mov", "timecode_mode": "preserve"}
+    verify_retention(original, encoded, Path("s"), Path("o"), retention({}), "ffmpeg", mov)
+    original["format"]["tags"] = {"creation_time": "2026-12-04T19:37:48Z", "vendor.xml": "<x/>"}
+    encoded["format"]["tags"] = {"creation_time": "2026-12-04T19:37:48Z;2026-12-04T19:37:48Z"}
+    with pytest.raises(ValueError, match="vendor.xml"):
+        verify_retention(original, encoded, Path("s"), Path("o"), retention({}), "ffmpeg", mov)
+    encoded["format"]["tags"]["vendor.xml"] = "<x/>"
+    verify_retention(original, encoded, Path("s"), Path("o"), retention({}), "ffmpeg", mov)
+    encoded["streams"][0]["tags"] = {"language": "eng"}
+    with pytest.raises(ValueError, match="language"):
+        verify_retention(original, encoded, Path("s"), Path("o"), retention({}), "ffmpeg", mov)
+
+
 def test_wizard_saves_retention_and_video_choices(tmp_path, monkeypatch, capsys):
     import archivebench.cli as cli
 
@@ -448,3 +472,35 @@ def test_archive_retention_and_cleanup_checks(media_source, tmp_path, mode):
     # Exercise the complete deletion guard only on this synthetic fixture.
     cleanup(out, True, True)
     assert not source.exists() and encoded_path.exists()
+
+
+def test_preflight_probe_runs_the_archive_command_cut_short():
+    from archivebench.archive import encode_command
+
+    video: dict[str, Any] = {"index": 0, "codec_type": "video", "width": 320, "height": 180}
+    video |= {"pix_fmt": "yuv420p", "fps": "30/1", "disposition": {"default": 1}}
+    audio = {"index": 1, "codec_type": "audio", "channels": 2, "disposition": {}}
+    info = {"streams": [video, audio], "format": {"tags": {}}}
+    settings = {"version": 2, "encoder": "libx265", "quality": 24, "container": "mov"}
+    settings["pixel_format"] = "yuv420p10le"
+    full = encode_command("ffmpeg", Path("in.mov"), info, video, settings, Path("out.mov"))
+    limit = ("-frames:v", "1")
+    short = encode_command("ffmpeg", Path("in.mov"), info, video, settings, Path("p.mov"), limit)
+    at = short.index("-frames:v")
+    assert short[:at] == full[:at] and short[at + 2 : -1] == full[at:-1]
+    assert full[-1] == "out.mov" and "+use_metadata_tags" in full
+
+
+def test_odd_sizes_and_nvenc_limits_give_actionable_reasons():
+    video = {"width": 1081, "height": 1921, "pix_fmt": "yuv420p"}
+    with pytest.raises(ValueError, match=r"1081x1921 is odd; yuv420p10le needs an even width"):
+        output_video(video, {"pixel_format": "yuv420p10le"})
+    # A resolution preset rounds to even sizes, so the same source encodes.
+    assert (
+        output_video(video, {"pixel_format": "yuv420p10le", "resolution": "1080p"})["width"] % 2
+        == 0
+    )
+    big = {"width": 6144, "height": 3456, "pix_fmt": "yuv420p"}
+    assert output_video(big, {"pixel_format": "source", "encoder": "hevc_nvenc"})["width"] == 6144
+    with pytest.raises(ValueError, match="exceeds h264_nvenc's 4096px limit"):
+        output_video(big, {"pixel_format": "source", "encoder": "h264_nvenc"})

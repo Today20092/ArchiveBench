@@ -5,6 +5,8 @@ import re
 from typing import Any
 
 PIXEL_FORMATS = ("source", "yuv420p", "yuv420p10le", "yuv422p", "yuv422p10le")
+# Largest frame side NVIDIA's encoders accept (NVENC application note, Turing and later).
+NVENC_MAX_SIZE = {"h264_nvenc": 4096, "hevc_nvenc": 8192, "av1_nvenc": 8192}
 RESOLUTIONS = {
     "original": None,
     "2160p": (3840, 2160),
@@ -139,7 +141,17 @@ def output_video(video: dict[str, Any], settings: dict[str, Any]) -> dict[str, A
                 max(2, int(height * factor) // 2 * 2),
             )
     if width % 2 or (pixel.startswith("yuv420") and height % 2):
-        raise ValueError("Source dimensions are incompatible with the selected chroma format")
+        need = "an even width" if pixel.startswith("yuv422") else "an even width and height"
+        raise ValueError(
+            f"Source size {width}x{height} is odd; {pixel} needs {need}. "
+            "Keep the original, or choose a smaller resolution preset (it rounds to even sizes)"
+        )
+    limit = NVENC_MAX_SIZE.get(settings.get("encoder", ""))
+    if limit and max(width, height) > limit:
+        raise ValueError(
+            f"Source size {width}x{height} exceeds {settings['encoder']}'s {limit}px limit. "
+            "Keep the original, or choose a software encoder or a smaller resolution preset"
+        )
     return {**video, "width": width, "height": height, "pix_fmt": pixel}
 
 

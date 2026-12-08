@@ -9,23 +9,57 @@ from typing import Any
 from collections.abc import Callable
 
 from .core import (
+    crop,
     color_args,
     digest,
     fingerprint,
     inspect_source,
+    locked,
     primary,
     probe,
+    rotation,
     run,
     save,
     validate_output,
 )
 from .encoders import SPECS, options
-from .mux import validate_mux, suffix, mux_args, stream_gaps, timecode
+from .camera_boxes import describe as camera_boxes, restore as restore_camera_boxes
+from .mux import camera_data, validate_mux, suffix, mux_args, stream_gaps, timecode
 from .formats import output_video, retention, scale_filter, validate_formats
 from .job_summary import refresh_summary
 from .hardware_limits import check_capability, require_capability
 
 EXTENSIONS = {".mov", ".mp4", ".mkv", ".mxf", ".avi", ".mts", ".m2ts", ".webm", ".m4v"}
+
+
+MANIFEST = "archive-manifest.json"
+
+
+def read_manifest(output_root: Path) -> dict[str, Any] | None:
+    """The archive checkpoint manifest in `output_root`, or None before the first run."""
+    path = safe(output_root / MANIFEST, output_root)
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def manifest_owned(
+    manifest: dict[str, Any],
+    source_root: Path,
+    output_root: Path,
+    settings: dict[str, Any],
+    job: dict[str, Any] | None,
+) -> bool:
+    """True when a manifest records this exact source, destination, settings and job.
+
+    The single ownership rule for resuming, cleanup and acceptance; anything else
+    belongs to another archive and must not be resumed or cleaned.
+    """
+    return (
+        manifest.get("version") == 1
+        and manifest.get("source_root") == str(source_root)
+        and manifest.get("output_root") == str(output_root)
+        and fingerprint(manifest.get("settings")) == fingerprint(settings)
+        and fingerprint(manifest.get("job")) == fingerprint(job)
+    )
 
 
 def safe(path: Path, root: Path | None = None) -> Path:
@@ -108,6 +142,72 @@ def retained_audio(info: dict[str, Any], policy: dict[str, Any]) -> list[dict[st
     ]
 
 
+def encode_command(
+    ffmpeg: str,
+    source: Path,
+    info: dict[str, Any],
+    video: dict[str, Any],
+    settings: dict[str, Any],
+    output: Path,
+    limit: tuple[str, ...] = (),
+) -> list[str]:
+    """The one ffmpeg command that turns a source into an archive copy.
+
+    `info` is the source probe, `video` its inspected primary stream. `limit` (e.g.
+    ["-frames:v", "1"]) shortens the same command for preflight probes, so a probe
+    exercises exactly the stream mapping, metadata and muxing the full encode uses.
+    """
+    policy = retention(settings)
+    target = output_video(video, settings)
+    # Keep the stored frame: -noautorotate keeps display-matrix rotation (vertical clips) and
+    # -apply_cropping codec skips the container crop box, which restore_boxes() copies back.
+    args = [ffmpeg, "-hide_banner", "-nostdin", "-v", "warning", "-y", "-noautorotate"]
+    args += ["-apply_cropping", "codec", "-i", str(source), "-map", f"0:{video['index']}"]
+    retained = retained_audio(info, policy)
+    for stream in retained:
+        args += ["-map", f"0:{stream['index']}"]
+    for kind, spec in (("subtitles", "s"), ("attachments", "t")):
+        if policy[kind] == "copy":
+            args += ["-map", f"0:{spec}?", f"-c:{spec}", "copy"]
+    if policy["metadata"] == "drop":
+        for spec in ("v", "a", "s"):
+            args += [f"-map_metadata:s:{spec}", "-1"]
+    data = camera_data(info, settings)
+    for stream in data:
+        args += ["-map", f"0:{stream['index']}"]
+    if data:
+        args += ["-c:d", "copy"]
+    mapped = [video, *retained]
+    for kind in ("subtitle", "attachment"):
+        if policy[kind + "s"] == "copy":
+            mapped += [s for s in info["streams"] if s["codec_type"] == kind]
+    mapped += data
+    for i, stream in enumerate(mapped):
+        flags = "+".join(k for k, v in stream.get("disposition", {}).items() if v)
+        args += [f"-disposition:{i}", flags or "0"]
+    keep = "0" if policy["metadata"] == "copy" else "-1"
+    args += [
+        "-map_metadata",
+        keep,
+        "-map_chapters",
+        keep,
+        "-fps_mode",
+        "passthrough",
+        *options(
+            settings["encoder"], settings["quality"], target["pix_fmt"], scale_filter(video, target)
+        ),
+        "-g",
+        str(round(float(Fraction(video["fps"])) * 8)),
+        *color_args(video),
+        "-c:a",
+        "aac" if policy["audio_mode"] == "aac" else "copy",
+    ]
+    if policy["audio_mode"] == "aac":
+        for i, stream in enumerate(retained):
+            args += [f"-b:a:{i}", f"{stream['channels'] * policy['audio_kbps_per_channel']}k"]
+    return [*args, *limit, *mux_args(settings, info), str(output)]
+
+
 def verify_retention(
     original: dict[str, Any],
     encoded: dict[str, Any],
@@ -119,47 +219,47 @@ def verify_retention(
 ) -> None:
     def tags(src: dict[str, Any], dst: dict[str, Any]) -> None:
         # Muxers regenerate duration/encoder and bitrate statistics, not user metadata.
+        # Brand and vendor keys describe the container/muxer, so they change on any remux.
         ignored = {"encoder", "duration", "bps", "number_of_frames", "number_of_bytes"}
-        if settings and settings.get("container", "mkv") != "mkv":
-            ignored.update({"major_brand", "minor_version", "compatible_brands", "vendor_id"})
-        if settings and settings.get("timecode_mode") == "drop":
+        ignored |= {"major_brand", "minor_version", "compatible_brands", "vendor_id"}
+        if settings and settings.get("timecode_mode") in ("drop", "preserve"):
+            # preserve is checked once against the file-level timecode below; MOV keeps it per track only.
             ignored.add("timecode")
         actual = {k.lower(): v for k, v in dst.get("tags", {}).items()}
         for key, value in src.get("tags", {}).items():
             if key.lower() in ignored or key.lower().startswith("_statistics_"):
                 continue
-            if actual.get(key.lower()) != value:
+            # MOV/MP4 muxers omit "und" (undetermined), the default language.
+            default = "und" if key.lower() == "language" else None
+            got = actual.get(key.lower(), default)
+            # ffprobe joins a key stored in both the header and mdta atoms with ";".
+            if got != value and not (got and set(got.split(";")) == {value}):
                 raise ValueError(f"Archive metadata mismatch: {key}")
 
-    def payload(path: Path, index: int) -> str:
-        return run(
-            [
-                ffmpeg,
-                "-v",
-                "error",
-                "-nostdin",
-                "-i",
-                str(path),
-                "-map",
-                f"0:{index}",
-                "-c",
-                "copy",
-                "-f",
-                "hash",
-                "-hash",
-                "sha256",
-                "-",
-            ],
+    def payloads(path: Path, indexes: list[int]) -> list[str]:
+        # One read per file for every copied stream; per-stream passes re-read the whole source.
+        maps = [arg for index in indexes for arg in ("-map", f"0:{index}")]
+        lines = run(
+            [ffmpeg, "-v", "error", "-nostdin", "-i", str(path), *maps, "-c", "copy"]
+            + ["-f", "streamhash", "-hash", "sha256", "-"],
             86400,
-        ).strip()
+        ).splitlines()
+        # Data lines are "stream#, size, hash" (v2) or "stream#,type,ALGO=hash" (v1); keep size+hash.
+        return [line.split(",", 1)[1].strip() for line in lines if line and line[0] != "#"]
 
-    for kind in ("audio", "subtitle", "attachment"):
+    copied_pairs: list[tuple[int, int, str]] = []
+
+    for kind in ("audio", "subtitle", "attachment", "data"):
         source_streams = [s for s in original["streams"] if s["codec_type"] == kind]
+        outputs = [s for s in encoded["streams"] if s["codec_type"] == kind]
         if kind == "audio":
             source_streams = retained_audio(original, policy)
+        elif kind == "data":
+            # Timecode tracks are rewritten by -timecode and checked separately.
+            source_streams = camera_data(original, settings or {})
+            outputs = [s for s in outputs if s.get("codec_tag_string") != "tmcd"]
         elif policy[kind + "s"] == "drop":
             source_streams = []
-        outputs = [s for s in encoded["streams"] if s["codec_type"] == kind]
         if len(outputs) != len(source_streams):
             raise ValueError(f"Archive {kind} selection mismatch")
         for src, dst in zip(source_streams, outputs):
@@ -182,10 +282,16 @@ def verify_retention(
                         "extradata_hash"
                     ):
                         raise ValueError("Archive attachment content mismatch")
-                elif payload(source, src["index"]) != payload(output, dst["index"]):
-                    raise ValueError(f"Archive copied {kind} content mismatch")
+                else:
+                    copied_pairs.append((src["index"], dst["index"], kind))
             if policy["metadata"] == "copy":
                 tags(src, dst)
+    if copied_pairs:
+        before = payloads(source, [s for s, _, _ in copied_pairs])
+        after = payloads(output, [d for _, d, _ in copied_pairs])
+        for (_, _, kind), a, b in zip(copied_pairs, before, after, strict=True):
+            if a != b:
+                raise ValueError(f"Archive copied {kind} content mismatch")
     if policy["metadata"] == "copy":
         tags(original["format"], encoded["format"])
         tags(primary(original), primary(encoded))
@@ -196,6 +302,15 @@ def verify_retention(
             if any(abs(float(src[k]) - float(dst[k])) > 0.002 for k in ("start_time", "end_time")):
                 raise ValueError("Archive chapter timing mismatch")
             tags(src, dst)
+
+
+CROP_LOST = "Archive crop box differs from the source; MOV or MP4 output keeps it"
+
+
+def restore_boxes(source: Path, output: Path, settings: dict[str, Any]) -> None:
+    """Copy back what FFmpeg's MOV/MP4 muxer drops: crop box and preserved camera data."""
+    if settings.get("container", "mkv") in ("mov", "mp4"):
+        restore_camera_boxes(source, output, settings.get("data_mode") == "preserve")
 
 
 def verify_archive(
@@ -209,6 +324,12 @@ def verify_archive(
     encoded = probe(output, ffprobe)
     if abs(float(original["format"]["duration"]) - float(encoded["format"]["duration"])) > 0.5:
         raise ValueError("Archive duration mismatch")
+    if rotation(video) != rotation(primary(encoded)):
+        raise ValueError("Archive rotation mismatch")
+    if crop(video) != crop(primary(encoded)):
+        raise ValueError(CROP_LOST)
+    if settings.get("data_mode") == "preserve" and camera_boxes(source) != camera_boxes(output):
+        raise ValueError("Archive camera data descriptions differ from the source")
     policy = retention(settings)
     # Existing v1 jobs predate metadata checks; preserve their cleanup contract.
     if settings["version"] == 1:
@@ -239,7 +360,12 @@ def verify_archive(
             )["streams"][0]["nb_read_frames"]
         )
 
-    if count(output) != count(source):
+    # MOV/MP4 sample tables record exact frame counts; decoding the source only to count is slow.
+    indexed = [primary(info).get("nb_frames") for info in (encoded, original)]
+    if all(str(n).isdigit() for n in indexed):
+        if indexed[0] != indexed[1]:
+            raise ValueError("Archive frame count mismatch")
+    elif count(output) != count(source):
         raise ValueError("Archive frame count mismatch")
     run(
         [
@@ -323,11 +449,9 @@ def archive(
         if suitability["status"] == "acceptance-required":
             raise ValueError("Accept uncertain preset suitability explicitly before encoding")
     output_root.mkdir(parents=True, exist_ok=True)
-    manifest_path = output_root / "archive-manifest.json"
-    manifest: dict[str, Any] = (
-        json.loads(manifest_path.read_text())
-        if manifest_path.exists()
-        else {
+    manifest_path = output_root / MANIFEST
+    manifest: dict[str, Any] = read_manifest(output_root) or (
+        {
             "version": 1,
             "source_root": str(source_root),
             "output_root": str(output_root),
@@ -336,234 +460,181 @@ def archive(
             **({"job": job} if job is not None else {}),
         }
     )
-    if (
-        manifest["source_root"] != str(source_root)
-        or manifest["output_root"] != str(output_root)
-        or fingerprint(manifest["settings"]) != fingerprint(settings)
-        or fingerprint(manifest.get("job")) != fingerprint(job)
-    ):
+    if not manifest_owned(manifest, source_root, output_root, settings, job):
         raise ValueError(
             "Existing archive belongs to another source/settings; choose another output"
         )
-    lock = output_root / ".lock"
-    with lock.open("x") as stream:
-        stream.write(str(os.getpid()))
-    try:
-        if job is not None:
-            from .jobs import completed_deletions
+    with locked(output_root):
+        try:
+            if job is not None:
+                from .jobs import completed_deletions
 
-            completed_deletions(job)
-            manifest["suitability_acceptance"] = suitability
-        manifest["selected_sources"] = list(
-            dict.fromkeys([*manifest.get("selected_sources", []), *(str(path) for path in files)])
-        )
-        if job is not None:
-            local_job = output_root / "archive-job.json"
-            save(local_job, manifest["job"])
-            manifest["job_path"] = str(local_job)
-        manifest["last_run"] = "running"
-        manifest["hardware"] = hardware
-        save(manifest_path, manifest)
-        for file_number, path in enumerate(files, 1):
-            if stop_requested and stop_requested():
-                raise KeyboardInterrupt
-            print(f"File {file_number}/{len(files)}: {path.name}", flush=True)
-            settings = planned[str(path)]["settings"] if job is not None else manifest["settings"]
-            policy = retention(settings) if settings is not None else {}
-            output = safe(
-                output_root
-                / (str(path.relative_to(source_root)) + suffix(settings or manifest["settings"])),
-                output_root,
-            )
-            record = next((r for r in manifest["records"] if r["source"] == str(path)), None)
-            original_hash = digest(path)
-            if (
-                job is not None
-                and record
-                and record["status"] != "keep_original"
-                and (
-                    record["output"] != str(output)
-                    or fingerprint(record.get("settings")) != fingerprint(settings)
+                completed_deletions(job)
+                manifest["suitability_acceptance"] = suitability
+            manifest["selected_sources"] = list(
+                dict.fromkeys(
+                    [*manifest.get("selected_sources", []), *(str(path) for path in files)]
                 )
-            ):
-                raise ValueError("Saved record mapping/settings do not match job snapshot")
-            if job is not None and planned[str(path)]["action"] == "keep-original":
-                if record and record["source_hash"] != original_hash:
-                    raise ValueError("Original changed since saved job")
-                if not record:
-                    manifest["records"].append(
-                        {
-                            "source": str(path),
-                            "output": "",
-                            "source_hash": original_hash,
-                            "status": "keep_original",
-                            "output_hash": "",
-                            "saving": 0.0,
-                            "source_bytes": path.stat().st_size,
-                            "settings": settings,
-                            "gaps": planned[str(path)]["gaps"],
-                        }
-                    )
-                    save(manifest_path, manifest)
-                continue
-            if record:
-                record.setdefault("source_bytes", path.stat().st_size)
-                if original_hash != record["source_hash"]:
-                    raise ValueError("Original changed since saved job")
-                if record["status"] in ("verified", "not_worth_encoding"):
-                    if record["status"] == "verified" and (
-                        not output.exists() or digest(output) != record["output_hash"]
-                    ):
-                        raise ValueError("Verified archive changed/missing")
-                    print(f"Skip completed: {path.name}")
-                    continue
-            elif output.exists():
-                raise ValueError("Output exists without a manifest record; refusing overwrite")
-            if not record:
-                record = {
-                    "source": str(path),
-                    "output": str(output),
-                    "source_hash": original_hash,
-                    "status": "pending",
-                    "output_hash": "",
-                    "saving": 0.0,
-                    "source_bytes": path.stat().st_size,
-                    **({"settings": settings} if job is not None else {}),
-                }
-                manifest["records"].append(record)
-                save(manifest_path, manifest)
-            info = probe(path, ffprobe)
-            video = inspect_source(path, 0, min(1, float(info["format"]["duration"])), ffprobe)
-            target = output_video(video, settings)
-            record["capability"] = check_capability(
-                hardware, settings["encoder"], target["pix_fmt"]
             )
+            if job is not None:
+                local_job = output_root / "archive-job.json"
+                save(local_job, manifest["job"])
+                manifest["job_path"] = str(local_job)
+            manifest["last_run"] = "running"
+            manifest["hardware"] = hardware
             save(manifest_path, manifest)
-            require_capability(hardware, settings["encoder"], target["pix_fmt"])
-            gaps = stream_gaps(info, settings)
-            if gaps:
-                raise ValueError("; ".join(gaps))
-            output.parent.mkdir(parents=True, exist_ok=True)
-
-            def check_storage() -> None:
-                if not source_root.is_dir() or not path.is_file() or not output_root.is_dir():
-                    raise OSError("Source or destination disconnected; stopping batch")
-                if shutil.disk_usage(output_root).free < 1024**3:
-                    raise OSError("Low disk space (less than 1 GiB free); stopping batch")
-
-            check_storage()
-            if not output.exists():
-                temporary = safe(
-                    output.with_name(output.name + ".partial." + settings.get("container", "mkv")),
+            for file_number, path in enumerate(files, 1):
+                if stop_requested and stop_requested():
+                    raise KeyboardInterrupt
+                print(f"File {file_number}/{len(files)}: {path.name}", flush=True)
+                settings = (
+                    planned[str(path)]["settings"] if job is not None else manifest["settings"]
+                )
+                policy = retention(settings) if settings is not None else {}
+                output = safe(
+                    output_root
+                    / (
+                        str(path.relative_to(source_root))
+                        + suffix(settings or manifest["settings"])
+                    ),
                     output_root,
                 )
-                args = [
-                    ffmpeg,
-                    "-hide_banner",
-                    "-nostdin",
-                    "-v",
-                    "warning",
-                    "-y",
-                    "-i",
-                    str(path),
-                    "-map",
-                    f"0:{video['index']}",
-                ]
-                retained = retained_audio(info, policy)
-                for stream in retained:
-                    args += ["-map", f"0:{stream['index']}"]
-                for kind, spec in (("subtitles", "s"), ("attachments", "t")):
-                    if policy[kind] == "copy":
-                        args += ["-map", f"0:{spec}?", f"-c:{spec}", "copy"]
-                if policy["metadata"] == "drop":
-                    for spec in ("v", "a", "s"):
-                        args += [f"-map_metadata:s:{spec}", "-1"]
-                mapped = [video, *retained]
-                for kind in ("subtitle", "attachment"):
-                    if policy[kind + "s"] == "copy":
-                        mapped += [s for s in info["streams"] if s["codec_type"] == kind]
-                for i, stream in enumerate(mapped):
-                    flags = "+".join(k for k, v in stream.get("disposition", {}).items() if v)
-                    args += [f"-disposition:{i}", flags or "0"]
-                args += [
-                    "-map_metadata",
-                    "0" if policy["metadata"] == "copy" else "-1",
-                    "-map_chapters",
-                    "0" if policy["metadata"] == "copy" else "-1",
-                    "-fps_mode",
-                    "passthrough",
-                    *options(
-                        settings["encoder"],
-                        settings["quality"],
-                        target["pix_fmt"],
-                        scale_filter(video, target),
-                    ),
-                    "-g",
-                    str(round(float(Fraction(video["fps"])) * 8)),
-                    *color_args(video),
-                    "-c:a",
-                    "aac" if policy["audio_mode"] == "aac" else "copy",
-                ]
-                if policy["audio_mode"] == "aac":
-                    for i, stream in enumerate(retained):
-                        args += [
-                            f"-b:a:{i}",
-                            f"{stream['channels'] * policy['audio_kbps_per_channel']}k",
-                        ]
-                args += [*mux_args(settings, info), str(temporary)]
-                print(f"Encoding: {path.name}", flush=True)
-                try:
-                    from .progress import encode_progress
-
-                    encode_progress(
-                        args,
-                        float(info["format"]["duration"]),
-                        stop_requested,
-                        check_storage=check_storage,
-                        visible=bool(job and job.get("progress")),
+                record = next((r for r in manifest["records"] if r["source"] == str(path)), None)
+                original_hash = digest(path)
+                if (
+                    job is not None
+                    and record
+                    and record["status"] != "keep_original"
+                    and (
+                        record["output"] != str(output)
+                        or fingerprint(record.get("settings")) != fingerprint(settings)
                     )
-                    print("Verifying complete output...", flush=True)
-                    verify_archive(temporary, path, settings, ffmpeg, ffprobe)
-                except (RuntimeError, ValueError) as error:
-                    record.update(status="failed", error=str(error))
-                    save(manifest_path, manifest)
-                    if not job or not job.get("continue_on_error"):
-                        raise
-                    check_storage()
-                    print(f"Failed; original kept: {error}", flush=True)
+                ):
+                    raise ValueError("Saved record mapping/settings do not match job snapshot")
+                if job is not None and planned[str(path)]["action"] == "keep-original":
+                    if record and record["source_hash"] != original_hash:
+                        raise ValueError("Original changed since saved job")
+                    if not record:
+                        manifest["records"].append(
+                            {
+                                "source": str(path),
+                                "output": "",
+                                "source_hash": original_hash,
+                                "status": "keep_original",
+                                "output_hash": "",
+                                "saving": 0.0,
+                                "source_bytes": path.stat().st_size,
+                                "settings": settings,
+                                "gaps": planned[str(path)]["gaps"],
+                            }
+                        )
+                        save(manifest_path, manifest)
                     continue
-                temporary.replace(output)
-            else:
-                verify_archive(output, path, settings, ffmpeg, ffprobe)
-            if digest(path) != original_hash:
-                raise ValueError("Source changed during encoding")
-            record["saving"] = 1 - output.stat().st_size / path.stat().st_size
-            record["source_bytes"] = path.stat().st_size
-            record["output_bytes"] = output.stat().st_size
-            record["output_hash"] = digest(output)
-            record["status"] = "verified"
-            if record["saving"] < settings.get("minimum_saving", 0.1):
-                output.unlink()
-                record["status"] = "not_worth_encoding"
-                record["output_hash"] = ""
+                if record:
+                    record.setdefault("source_bytes", path.stat().st_size)
+                    if original_hash != record["source_hash"]:
+                        raise ValueError("Original changed since saved job")
+                    if record["status"] in ("verified", "not_worth_encoding"):
+                        if record["status"] == "verified" and (
+                            not output.exists() or digest(output) != record["output_hash"]
+                        ):
+                            raise ValueError("Verified archive changed/missing")
+                        print(f"Skip completed: {path.name}")
+                        continue
+                elif output.exists():
+                    raise ValueError("Output exists without a manifest record; refusing overwrite")
+                if not record:
+                    record = {
+                        "source": str(path),
+                        "output": str(output),
+                        "source_hash": original_hash,
+                        "status": "pending",
+                        "output_hash": "",
+                        "saving": 0.0,
+                        "source_bytes": path.stat().st_size,
+                        **({"settings": settings} if job is not None else {}),
+                    }
+                    manifest["records"].append(record)
+                    save(manifest_path, manifest)
+                info = probe(path, ffprobe)
+                video = inspect_source(path, 0, min(1, float(info["format"]["duration"])), ffprobe)
+                target = output_video(video, settings)  # rejects unsupported targets first
+                record["capability"] = check_capability(
+                    hardware, settings["encoder"], target["pix_fmt"]
+                )
+                save(manifest_path, manifest)
+                require_capability(hardware, settings["encoder"], target["pix_fmt"])
+                gaps = stream_gaps(info, settings)
+                if gaps:
+                    raise ValueError("; ".join(gaps))
+                output.parent.mkdir(parents=True, exist_ok=True)
+
+                def check_storage() -> None:
+                    if not source_root.is_dir() or not path.is_file() or not output_root.is_dir():
+                        raise OSError("Source or destination disconnected; stopping batch")
+                    if shutil.disk_usage(output_root).free < 1024**3:
+                        raise OSError("Low disk space (less than 1 GiB free); stopping batch")
+
+                check_storage()
+                if not output.exists():
+                    temporary = safe(
+                        output.with_name(
+                            output.name + ".partial." + settings.get("container", "mkv")
+                        ),
+                        output_root,
+                    )
+                    args = encode_command(ffmpeg, path, info, video, settings, temporary)
+                    print(f"Encoding: {path.name}", flush=True)
+                    try:
+                        from .progress import encode_progress
+
+                        encode_progress(
+                            args,
+                            float(info["format"]["duration"]),
+                            stop_requested,
+                            check_storage=check_storage,
+                            visible=bool(job and job.get("progress")),
+                        )
+                        restore_boxes(path, temporary, settings)
+                        print("Verifying complete output...", flush=True)
+                        verify_archive(temporary, path, settings, ffmpeg, ffprobe)
+                    except (RuntimeError, ValueError) as error:
+                        record.update(status="failed", error=str(error))
+                        save(manifest_path, manifest)
+                        if not job or not job.get("continue_on_error"):
+                            raise
+                        check_storage()
+                        print(f"Failed; original kept: {error}", flush=True)
+                        continue
+                    temporary.replace(output)
+                else:
+                    verify_archive(output, path, settings, ffmpeg, ffprobe)
+                if digest(path) != original_hash:
+                    raise ValueError("Source changed during encoding")
+                record["saving"] = 1 - output.stat().st_size / path.stat().st_size
+                record["source_bytes"] = path.stat().st_size
+                record["output_bytes"] = output.stat().st_size
+                record["output_hash"] = digest(output)
+                record["status"] = "verified"
+                if record["saving"] < settings.get("minimum_saving", 0.1):
+                    output.unlink()
+                    record["status"] = "not_worth_encoding"
+                    record["output_hash"] = ""
+                save(manifest_path, manifest)
+                print(f"{record['status']}: {record['saving']:.1%} saved")
+            manifest["last_run"] = "finished; inspect per-file outcomes"
             save(manifest_path, manifest)
-            print(f"{record['status']}: {record['saving']:.1%} saved")
-        manifest["last_run"] = "finished; inspect per-file outcomes"
-        save(manifest_path, manifest)
-    except (Exception, KeyboardInterrupt) as error:
-        manifest["last_run"] = (
-            "interrupted" if isinstance(error, KeyboardInterrupt) else f"stopped: {error}"
-        )
-        try:
-            save(manifest_path, manifest)
-        except OSError:
-            print("Could not save final run status; existing checkpoint retained.", flush=True)
-        raise
-    finally:
-        try:
-            refresh_summary(output_root)
+        except (Exception, KeyboardInterrupt) as error:
+            manifest["last_run"] = (
+                "interrupted" if isinstance(error, KeyboardInterrupt) else f"stopped: {error}"
+            )
+            try:
+                save(manifest_path, manifest)
+            except OSError:
+                print("Could not save final run status; existing checkpoint retained.", flush=True)
+            raise
         finally:
-            lock.unlink(missing_ok=True)
+            refresh_summary(output_root)
 
 
 def cleanup(
@@ -603,33 +674,31 @@ def cleanup(
             return
         if not reviewed or not state["eligible"]:
             raise ValueError("Job cleanup requires current replacement acceptance and --reviewed")
-        lock = output_root / ".lock"
-        with lock.open("x") as stream:
-            stream.write(str(os.getpid()))
-        try:
-            # Recheck the whole selection under the job lock before deleting any file.
-            current = inspect_acceptance(output_root, ffmpeg, ffprobe)
-            if current["binding"] != state["binding"] or current["eligible"] != state["eligible"]:
-                raise ValueError("Job acceptance changed during cleanup")
-            for item in current["eligible"]:
-                if (
-                    digest(Path(item["source"])) != item["source_hash"]
-                    or digest(Path(item["output"])) != item["output_hash"]
-                ):
-                    raise ValueError("Files changed during cleanup checks")
-            for item in current["eligible"]:
-                if selected_sources is not None and item["source"] not in selected_sources:
-                    continue
-                Path(item["source"]).unlink()
-                for record in manifest["records"]:
-                    if record["source"] == item["source"]:
-                        record["status"] = "original_deleted"
-                save(path, manifest)
-        finally:
+        with locked(output_root):
             try:
-                refresh_summary(output_root)
+                # Recheck the whole selection under the job lock before deleting any file.
+                current = inspect_acceptance(output_root, ffmpeg, ffprobe)
+                if (
+                    current["binding"] != state["binding"]
+                    or current["eligible"] != state["eligible"]
+                ):
+                    raise ValueError("Job acceptance changed during cleanup")
+                for item in current["eligible"]:
+                    if (
+                        digest(Path(item["source"])) != item["source_hash"]
+                        or digest(Path(item["output"])) != item["output_hash"]
+                    ):
+                        raise ValueError("Files changed during cleanup checks")
+                for item in current["eligible"]:
+                    if selected_sources is not None and item["source"] not in selected_sources:
+                        continue
+                    Path(item["source"]).unlink()
+                    for record in manifest["records"]:
+                        if record["source"] == item["source"]:
+                            record["status"] = "original_deleted"
+                    save(path, manifest)
             finally:
-                lock.unlink(missing_ok=True)
+                refresh_summary(output_root)
         return
     validate_settings(manifest["settings"])
     if selected_sources is not None:
@@ -648,38 +717,36 @@ def cleanup(
         return
     if not reviewed:
         raise ValueError("Explicit --reviewed is required after inspecting the archive clips")
-    lock = output_root / ".lock"
-    with lock.open("x") as stream:
-        stream.write(str(os.getpid()))
-    try:
-        # Validate the whole selection before deleting any original.
-        for record in records:
-            source = safe(Path(record["source"]), source_root)
-            output = safe(Path(record["output"]), output_root)
-            expected = output_root / (
-                str(source.relative_to(source_root)) + suffix(manifest["settings"])
-            )
-            if (
-                output != expected
-                or digest(source) != record["source_hash"]
-                or digest(output) != record["output_hash"]
-            ):
-                raise ValueError("Source/output changed or path mismatch; cleanup refused")
-            if 1 - output.stat().st_size / source.stat().st_size < manifest["settings"].get(
-                "minimum_saving", 0.1
-            ):
-                raise ValueError("Insufficient actual savings")
-            verify_archive(output, source, manifest["settings"], ffmpeg, ffprobe)
-        for record in records:
-            source = safe(Path(record["source"]), source_root)
-            output = safe(Path(record["output"]), output_root)
-            if digest(source) != record["source_hash"] or digest(output) != record["output_hash"]:
-                raise ValueError("Files changed during cleanup checks")
-            source.unlink()
-            record["status"] = "original_deleted"
-            save(path, manifest)
-    finally:
+    with locked(output_root):
         try:
-            refresh_summary(output_root)
+            # Validate the whole selection before deleting any original.
+            for record in records:
+                source = safe(Path(record["source"]), source_root)
+                output = safe(Path(record["output"]), output_root)
+                expected = output_root / (
+                    str(source.relative_to(source_root)) + suffix(manifest["settings"])
+                )
+                if (
+                    output != expected
+                    or digest(source) != record["source_hash"]
+                    or digest(output) != record["output_hash"]
+                ):
+                    raise ValueError("Source/output changed or path mismatch; cleanup refused")
+                if 1 - output.stat().st_size / source.stat().st_size < manifest["settings"].get(
+                    "minimum_saving", 0.1
+                ):
+                    raise ValueError("Insufficient actual savings")
+                verify_archive(output, source, manifest["settings"], ffmpeg, ffprobe)
+            for record in records:
+                source = safe(Path(record["source"]), source_root)
+                output = safe(Path(record["output"]), output_root)
+                if (
+                    digest(source) != record["source_hash"]
+                    or digest(output) != record["output_hash"]
+                ):
+                    raise ValueError("Files changed during cleanup checks")
+                source.unlink()
+                record["status"] = "original_deleted"
+                save(path, manifest)
         finally:
-            lock.unlink(missing_ok=True)
+            refresh_summary(output_root)
