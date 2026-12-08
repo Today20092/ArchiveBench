@@ -172,7 +172,11 @@ def test_exported_measured_preset_loads_into_standalone_settings(tmp_path):
             app.query_one("#import-preset-button", Button).scroll_visible()
             await pilot.pause()
             await pilot.click("#import-preset-button")
-            await pilot.pause()
+            # Select.Changed updates the scope summary asynchronously; slow runners need more than one pause.
+            for _ in range(50):
+                await pilot.pause()
+                if "1920" in str(app.query_one("#scope-summary", Static).content):
+                    break
             assert app.query_one("#preset", Select).value == str(path)
             assert app.query_one(TabbedContent).active == "step-settings"
             scope = str(app.query_one("#scope-summary", Static).content)

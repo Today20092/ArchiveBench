@@ -43,6 +43,7 @@ def test_navigation_keeps_current_summaries_without_rewriting(tmp_path, monkeypa
             assert str(tmp_path / "changed") in str(summary.content)
             assert not app.reviewed
             await pilot.resize_terminal(80, 25)
+            await pilot.pause()  # Textual 8 lays out the new size on the next frame.
             await pilot.click("#next")
             assert summary.region.width > 0
             assert app.query_one("#next").region.bottom <= app.size.height
