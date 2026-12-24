@@ -5,7 +5,7 @@
 ## Requirements
 
 - Windows is the tested platform. macOS/Linux and their hardware encoders remain experimental.
-- Install [uv](https://docs.astral.sh/uv/getting-started/installation/). ArchiveBench needs Python 3.11 or newer; uv can install the requested interpreter.
+- Install [uv](https://docs.astral.sh/uv/getting-started/installation/). ArchiveBench needs Python 3.15 or newer; uv can install the requested interpreter.
 - Install FFmpeg and ffprobe on PATH. Choose a full build with `libvmaf` and the software encoders you want to test. The [FFmpeg download page](https://ffmpeg.org/download.html) links to platform builds. Windows full builds are available from [Gyan](https://www.gyan.dev/ffmpeg/builds/).
 - Allow scratch space for lossless sample references, candidate clips and optional review assets. The source files remain in place.
 
@@ -16,7 +16,7 @@ The current package depends on Textual for its terminal UI; uv installs the Pyth
 Install the v0.2.0 wheel from [GitHub Releases](https://github.com/Today20092/ArchiveBench/releases/tag/v0.2.0). It includes the terminal UI, Send to installer, fixed comparisons, archive jobs and optional agent skill.
 
 ```powershell
-uv tool install --python 3.11 https://github.com/Today20092/ArchiveBench/releases/download/v0.2.0/archivebench-0.2.0-py3-none-any.whl
+uv tool install --python 3.15 https://github.com/Today20092/ArchiveBench/releases/download/v0.2.0/archivebench-0.2.0-py3-none-any.whl
 uv tool update-shell
 ```
 
@@ -42,7 +42,7 @@ This is the recommended route for agents and people modifying the tool. It inclu
 ```powershell
 git clone https://github.com/Today20092/ArchiveBench.git
 cd ArchiveBench
-uv sync --locked --python 3.11
+uv sync --locked --python 3.15
 uv run archivebench doctor
 uv run archivebench setup --config local-config.json
 uv run archivebench benchmark local-config.json --output runs/first-test
@@ -56,7 +56,7 @@ If you already have presets, open the interactive archive workflow directly:
 uv run archivebench-tui --preset-directory "D:\Archive Presets" "D:\Project"
 ```
 
-Omit the source path to start with an empty selection. See [the TUI guide](terminal-ui.md). To install persistent commands from this checkout, finish any running jobs, then run `uv tool install --python 3.11 --force .` and `uv tool update-shell`. Follow [Windows Send to](windows-send-to.md) to add or refresh the Explorer shortcuts.
+Omit the source path to start with an empty selection. See [the TUI guide](terminal-ui.md). To install persistent commands from this checkout, finish any running jobs, then run `uv tool install --python 3.15 --force .` and `uv tool update-shell`. Follow [Windows Send to](windows-send-to.md) to add or refresh the Explorer shortcuts.
 
 ## Check the environment
 

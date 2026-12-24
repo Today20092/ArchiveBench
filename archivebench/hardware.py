@@ -122,7 +122,7 @@ def _inventory(ffmpeg: str, ffprobe: str) -> dict[str, Any]:
                 ).strip()
                 or cpu
             )
-        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        except OSError, RuntimeError, subprocess.TimeoutExpired:
             pass
     if platform.system() == "Darwin":
         try:
@@ -269,7 +269,7 @@ def probe_encode(
                 and all(saved["result"].get(key) == value for key, value in request.items())
             ):
                 return {**saved["result"], "cached": True}
-        except (OSError, ValueError, KeyError, TypeError):
+        except OSError, ValueError, KeyError, TypeError:
             pass
     started = time.monotonic()
     parent = deadline.get()

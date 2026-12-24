@@ -61,7 +61,7 @@ async def clip_duration(path: Path) -> float | None:
         for value in (info["streams"][0].get("duration"), info.get("format", {}).get("duration")):
             try:
                 seconds = float(value)
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 continue
             if math.isfinite(seconds) and seconds > 0:
                 return seconds

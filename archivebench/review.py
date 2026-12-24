@@ -272,6 +272,6 @@ def saved_reviews(directory: Path) -> list[dict[str, Any]]:
                 )
                 else "invalid"
             )
-        except (ValueError, OSError, KeyError, StopIteration):
+        except ValueError, OSError, KeyError, StopIteration:
             record["status"] = "invalid"
     return records

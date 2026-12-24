@@ -89,7 +89,7 @@ def add_limits(hardware: dict[str, Any], run: Callable[..., str]) -> dict[str, A
             )
             match = re.search(r"Supported pixel formats:\s*([^\r\n]+)", text)
             formats[encoder] = match[1].split() if match else None
-        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        except OSError, RuntimeError, subprocess.TimeoutExpired:
             formats[encoder] = None
     return {
         **hardware,

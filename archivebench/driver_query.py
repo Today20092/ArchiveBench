@@ -105,7 +105,7 @@ def query_drivers(hardware: dict[str, Any], run: Callable[..., str]) -> dict[str
                 "status": "unknown",
                 "reason": "Native query process failed or crashed",
             }
-        except (OSError, ValueError):
+        except OSError, ValueError:
             result[backend] = {
                 "backend": backend,
                 "status": "unknown",
