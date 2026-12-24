@@ -136,7 +136,7 @@ def generate_stills(
                         "height": height,
                     }
                 evidence["moments"].append(moment)
-        except (OSError, ValueError, RuntimeError, TimeoutError, subprocess.TimeoutExpired):
+        except OSError, ValueError, RuntimeError, TimeoutError, subprocess.TimeoutExpired:
             evidence["status"] = "incomplete"
             evidence["note"] += (
                 " Some stills could not be completed or verified. Restore run inputs or resume with more time. Metric validation is unchanged."

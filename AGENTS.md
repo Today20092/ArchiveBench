@@ -22,7 +22,7 @@ Use the saved configuration and canonical `results.json` as the source of experi
 
 Preserve originals during benchmarking and archive encoding. After a finished job, cleanup requires current identity-bound visual/editor acceptance or explicit quality-tradeoff acceptance without inspection, followed by separate approval of the exact deletion preview. Keep hash, boundary, savings and decode checks intact.
 
-For code changes, run pytest, Ruff format/check, ty and the report math tests through the commands in [docs/development.md](docs/development.md). Pin uv to Python 3.11 for the minimum-runtime check. For report changes, rebuild the bundled JS and run the offline browser, native-still and playback checks. Keep generated media, local configs, logs and private paths out of Git.
+For code changes, run pytest, Ruff format/check, ty and the report math tests through the commands in [docs/development.md](docs/development.md). Pin uv to Python 3.15 for the minimum-runtime check. For report changes, rebuild the bundled JS and run the offline browser, native-still and playback checks. Keep generated media, local configs, logs and private paths out of Git.
 
 Before creating or merging any pull request, complete the [documentation review](docs/development.md#pull-request-documentation-review). For substantial user-facing changes, assign a documentation subagent to update the README and guides, following the documented exceptions.
 

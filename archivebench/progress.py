@@ -78,7 +78,7 @@ def encode_progress(
                             capture_output=True,
                             timeout=10,
                         )
-                    except (OSError, subprocess.TimeoutExpired):
+                    except OSError, subprocess.TimeoutExpired:
                         pass
                 if process.poll() is None:
                     process.kill()

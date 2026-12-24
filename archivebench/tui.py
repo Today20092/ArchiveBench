@@ -424,7 +424,7 @@ class ArchiveApp(App):
                 facts = preset_facts(resolve_settings(document))
                 name = document.get("name", name)
                 self.preset_rates[str(path)] = measured_rate(document)
-            except (OSError, ValueError, KeyError):
+            except OSError, ValueError, KeyError:
                 facts = ("Invalid preset", "-", "-", "-", "-")
             cells = [Text(str(value)) for value in facts]
             cells[1].stylize({"CPU": "bold #ddd6fe", "GPU": "bold #fde68a"}.get(facts[1], ""))
@@ -561,7 +561,7 @@ class ArchiveApp(App):
         for path in paths:
             try:
                 duration = await clip_duration(path)
-            except (OSError, ValueError, asyncio.TimeoutError):
+            except OSError, ValueError, asyncio.TimeoutError:
                 duration = None
             self.durations[str(path)] = duration
             self.refresh_estimates()

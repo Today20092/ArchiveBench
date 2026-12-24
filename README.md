@@ -43,7 +43,7 @@ Your hardware decides which encoders work and how fast they are. Your footage de
 Install [uv](https://docs.astral.sh/uv/) and a full FFmpeg build with `libvmaf`, with `ffmpeg` and `ffprobe` on PATH. Then run:
 
 ```powershell
-uv tool install --python 3.11 https://github.com/Today20092/ArchiveBench/releases/download/v0.2.0/archivebench-0.2.0-py3-none-any.whl
+uv tool install --python 3.15 https://github.com/Today20092/ArchiveBench/releases/download/v0.2.0/archivebench-0.2.0-py3-none-any.whl
 uv tool update-shell
 archivebench doctor
 ```

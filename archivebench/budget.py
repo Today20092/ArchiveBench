@@ -44,7 +44,7 @@ def capture(args: list[str], requested: float, cwd=None) -> subprocess.Completed
     ) as process:
         try:
             stdout, stderr = process.communicate(timeout=allowance)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+        except subprocess.TimeoutExpired, KeyboardInterrupt:
             if os.name == "nt":
                 subprocess.run(
                     ["taskkill", "/PID", str(process.pid), "/T", "/F"],

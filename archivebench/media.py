@@ -203,5 +203,5 @@ def generate_review_media(
                 status="available",
                 note="Converted browser previews. Exact measured clip is available separately.",
             )
-        except (OSError, ValueError, RuntimeError, KeyError, subprocess.TimeoutExpired):
+        except OSError, ValueError, RuntimeError, KeyError, subprocess.TimeoutExpired:
             pass

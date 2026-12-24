@@ -4,7 +4,7 @@ This walkthrough verifies packaging and local execution on Windows. It does not 
 
 ## Fresh installation outside a checkout
 
-Build a wheel with `uv build`. Create a temporary Python 3.11 environment with `uv venv --python 3.11 TEMP_ENV`, then install the wheel using `uv pip install --python TEMP_ENV/Scripts/python.exe dist/archivebench-0.2.0-py3-none-any.whl`.
+Build a wheel with `uv build`. Create a temporary Python 3.15 environment with `uv venv --python 3.15 TEMP_ENV`, then install the wheel using `uv pip install --python TEMP_ENV/Scripts/python.exe dist/archivebench-0.2.0-py3-none-any.whl`.
 
 From an unrelated working directory, run:
 
@@ -19,7 +19,7 @@ Inspect `TEMP_AGENT_SKILLS/archivebench/SKILL.md`, `agents/openai.yaml` and each
 Run the installer regression test from a source checkout:
 
 ```powershell
-uv run --python 3.11 pytest tests/test_skill.py -q
+uv run --python 3.15 pytest tests/test_skill.py -q
 ```
 
 The strict Agent Skills reference validator currently rejects the documented Claude Code extension `disable-model-invocation`. This skill includes that extension deliberately to prevent automatic invocation in Claude Code. Use the installer and client checks here to verify the distributed skill. Passing those checks does not establish compatibility with every Agent Skills client.

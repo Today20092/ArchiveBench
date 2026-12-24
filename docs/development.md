@@ -9,7 +9,7 @@ Windows is the tested platform; macOS/Linux and their hardware encoders remain e
 From the repository root:
 
 ```powershell
-uv sync --locked --python 3.11
+uv sync --locked --python 3.15
 uv run pytest -q
 uv run ruff format --check .
 uv run ruff check .
@@ -64,7 +64,7 @@ Before creating or merging a PR:
 
 ## Dependencies and licensing
 
-GitHub CI runs these checks on Windows with Python 3.11 and a checksum-verified full FFmpeg 8.1.2 build. It creates a fresh synthetic benchmark, checks the offline report and installs the built wheel in isolation. Local hardware results still need their own probes; CI does not certify a GPU or editor workflow.
+GitHub CI runs these checks on Windows with Python 3.15 and a checksum-verified full FFmpeg 8.1.2 build. It creates a fresh synthetic benchmark, checks the offline report and installs the built wheel in isolation. Local hardware results still need their own probes; CI does not certify a GPU or editor workflow.
 
 The [package manifest](../pyproject.toml) records the Python requirement and development tools. Encoder controls live in `archivebench/encoders.py`; changes affect restart fingerprints. Follow the [agent workflow](agent-workflow.md) when operating a benchmark.
 

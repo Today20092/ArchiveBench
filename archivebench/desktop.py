@@ -105,7 +105,7 @@ def window(sources: Path | list[Path], library: Path, cleanup_mode: bool = False
         if preferences.exists():
             try:
                 prior = json.loads(preferences.read_text(encoding="utf-8"))
-            except (ValueError, OSError):
+            except ValueError, OSError:
                 pass
         destination = tk.StringVar(value=str(output))
 
