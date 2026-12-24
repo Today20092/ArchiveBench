@@ -69,6 +69,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
       - run: pnpm test
+      - run: pnpm exec playwright install chromium-headless-shell
       - run: node --test report/playback.test.mjs
       - run: git diff --exit-code -- archivebench/assets/report.js
       - run: uv run tests/create_demo.py

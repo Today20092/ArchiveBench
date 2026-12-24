@@ -15,7 +15,7 @@ test('public companion references reject escaped and external paths', () => {
 
 test('paired previews really load from file and survive seek, buffer, rejection and missing files', async () => {
   const root = await mkdtemp(join(tmpdir(), 'archivebench-playback-'));
-  const browser = await chromium.launch({headless:true, ...(process.env.ARCHIVEBENCH_BROWSER ? {executablePath:process.env.ARCHIVEBENCH_BROWSER} : process.platform === 'win32' ? {channel:'msedge'} : {})});
+  const browser = await chromium.launch({headless:true, executablePath:process.env.ARCHIVEBENCH_BROWSER});
   try {
     await mkdir(join(root, 'review', 'pair'), {recursive:true});
     execFileSync('ffmpeg', ['-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=30','-t','3','-c:v','libx264','-pix_fmt','yuv420p',join(root,'review','pair','original.mp4')]);

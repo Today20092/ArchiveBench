@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 
 // Load trusted report bytes into an isolated document, never grant browser file-system access.
 const html = await readFile(process.argv[2] || 'runs/demo/benchmark-final/report.html', 'utf8');
-const browser = await chromium.launch({headless:true, executablePath:process.env.ARCHIVEBENCH_BROWSER || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+const browser = await chromium.launch({headless:true, executablePath:process.env.ARCHIVEBENCH_BROWSER});
 const context = await browser.newContext({offline:true, acceptDownloads:true});
 const page = await context.newPage(), failures = [], requests = [];
 page.on('pageerror', error => failures.push(error.message));
