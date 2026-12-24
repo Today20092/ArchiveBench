@@ -49,7 +49,7 @@ uv run archivebench benchmark runs/demo/config.json --output runs/demo/benchmark
 node report/browser-check.mjs runs/demo/benchmark-new/report.html
 ```
 
-The browser check uses installed Windows Edge by default. Set `ARCHIVEBENCH_BROWSER` to another Chromium executable when needed. It checks chart rendering, duration/target controls, export, the image divider, responsive layout and zero network requests.
+The browser checks use Playwright's bundled Chromium; install it once with `pnpm exec playwright install chromium-headless-shell`. Set `ARCHIVEBENCH_BROWSER` to another Chromium executable when needed. `browser-check.mjs` checks chart rendering, duration/target controls, export, the image divider, responsive layout and zero network requests.
 
 Synthetic examples contain no personal footage. Do not present their performance figures as real camera results. Keep generated media, local configs, logs and private paths out of Git.
 

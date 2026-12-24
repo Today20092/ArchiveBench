@@ -15,7 +15,7 @@ trial.review_stills = {status:'complete', note:'Native RGB PNG conversion cannot
 const extra = {...trial,id:'heldout-review',sample:'heldout-review',stage:'validation'};
 payload.trials.push(extra); payload.samples.push({...payload.samples[0],id:'heldout-review',stage:'validation',label:'Fresh <scene>'});
 assert.ok(evidenceTrials(payload,{trials:[trial]}).includes(extra));
-const browser = await chromium.launch({headless:true,executablePath:process.env.ARCHIVEBENCH_BROWSER || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+const browser = await chromium.launch({headless:true,executablePath:process.env.ARCHIVEBENCH_BROWSER});
 try {
   const page = await browser.newPage(); const errors=[]; page.on('pageerror',error=>errors.push(error.message));
   await page.setContent(html.replace(/(<script id="data" type="application\/json">)[\s\S]*?(<\/script>)/,(_,start,end)=>start+JSON.stringify(payload).replaceAll('<','\\u003c')+end));

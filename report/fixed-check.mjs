@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 
 const html = await readFile(process.argv[2] || 'runs/fixed-demo/benchmark/report.html','utf8');
-const browser = await chromium.launch({headless:true,executablePath:process.env.ARCHIVEBENCH_BROWSER || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+const browser = await chromium.launch({headless:true,executablePath:process.env.ARCHIVEBENCH_BROWSER});
 try {
  const context = await browser.newContext({offline:true,acceptDownloads:true});
  const page = await context.newPage(), errors=[], requests=[];
