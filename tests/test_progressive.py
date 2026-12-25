@@ -13,6 +13,7 @@ from archivebench.encoders import available_efforts, is_hardware_encoder, option
 from archivebench.presets import resolve_settings
 from archivebench.progressive import (
     build_preset_pack,
+    default_progressive_encoders,
     fast_source_fingerprint,
     hardware_matrix,
     predict_quality,
@@ -183,11 +184,21 @@ def test_progressive_scout_upgrade_refine_and_pack_library(tmp_path, monkeypatch
     archive(tmp_path, tmp_path / "out-dry", Path(saved[0]["path"]), False)
     capsys.readouterr()
 
-    # CLI matrix & pack --json smoke tests.
+    # CLI matrix, scenes & pack --json smoke tests.
     monkeypatch.setattr(sys, "argv", ["archivebench", "--json", "matrix", str(clip)])
     main()
     matrix_out = json.loads(capsys.readouterr().out)
     assert matrix_out["clips"][0]["name"] == "source.mkv"
+    assert "warnings" in matrix_out and "next" in matrix_out and "filtered_out" in matrix_out
+
+    monkeypatch.setattr(
+        sys, "argv", ["archivebench", "--json", "scenes", str(clip), "--count", "2"]
+    )
+    main()
+    scenes_out = json.loads(capsys.readouterr().out)
+    assert scenes_out["thumbnails_omitted"] is True
+    assert all("thumbnail" not in s for s in scenes_out["scenes"])
+    assert scenes_out["next"]
 
     monkeypatch.setattr(
         sys, "argv", ["archivebench", "--json", "pack", str(run_dir / "results.json")]
@@ -195,3 +206,99 @@ def test_progressive_scout_upgrade_refine_and_pack_library(tmp_path, monkeypatch
     main()
     pack_out = json.loads(capsys.readouterr().out)
     assert len(pack_out["slots"]) == 4
+    assert pack_out["next"]
+
+
+def test_default_progressive_encoders_skips_slow_research_codecs():
+    hw = {
+        "configured": [
+            "hevc_nvenc",
+            "av1_nvenc",
+            "libx265",
+            "libsvtav1",
+            "libx264",
+            "libaom-av1",
+            "librav1e",
+            "libvpx-vp9",
+        ],
+        "devices": [{"name": "NVIDIA GeForce RTX 3070 Ti", "vendor": "NVIDIA"}],
+        "inventory_errors": [],
+    }
+    clips = [{"pix_fmt": "yuv420p10le"}]
+    lanes = [{"id": "match-source", "pixel_format": "source"}]
+    picked = default_progressive_encoders(hw, clips, lanes)
+    assert "libaom-av1" not in picked
+    assert "librav1e" not in picked
+    assert "libvpx-vp9" not in picked
+    assert "hevc_nvenc" in picked
+    assert len(picked) <= 4
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_progressive_upgrade_preserves_existing_sample_starts(tmp_path, monkeypatch, capsys):
+    clip = _make_clip(tmp_path / "source.mkv", pix_fmt="yuv420p", seconds=3.0)
+    run_dir = tmp_path / "upgrade-run"
+    cache_dir = tmp_path / "upgrade-cache"
+    monkeypatch.setenv("ARCHIVEBENCH_CACHE_DIR", str(cache_dir))
+
+    base_cfg = {
+        "version": 1,
+        "strategy": "progressive",
+        "depth": "scout",
+        "budget_minutes": 3.0,
+        "variants": [
+            {
+                "id": "match-source",
+                "label": "Match source",
+                "pixel_format": "source",
+                "resolution": "original",
+            }
+        ],
+        "encoders": ["libx264"],
+        "samples": [{"path": str(clip), "label": "source.mkv", "start": 0.0, "seconds": 0.8}],
+    }
+    scout = run_progressive(base_cfg, run_dir, cache_dir=cache_dir)
+    assert scout["status"] == "completed"
+    scout_ids = {t["id"] for t in scout["trials"]}
+    scout_vmafs = {t["id"]: t["vmaf"] for t in scout["trials"]}
+
+    # Upgrade to quick in the same folder with a conflicting sample start (0.4 instead of 0.0).
+    quick_cfg = {
+        **base_cfg,
+        "depth": "quick",
+        "samples": [{"path": str(clip), "label": "changed", "start": 0.4, "seconds": 0.8}],
+    }
+    quick = run_progressive(quick_cfg, run_dir, cache_dir=cache_dir)
+    assert quick["status"] == "completed"
+    assert quick["config"]["samples"][0]["start"] == 0.0
+    assert quick["config"]["samples"][0]["label"] == "source.mkv"
+    for trial in quick["trials"]:
+        if trial["id"] in scout_ids:
+            assert trial["vmaf"] == scout_vmafs[trial["id"]]
+        assert trial["vmaf"] > 65.0
+
+    # CLI bench --json should reuse existing samples and expose numeric session_seconds.
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "archivebench",
+            "--json",
+            "bench",
+            str(clip),
+            "--output",
+            str(run_dir),
+            "--depth",
+            "quick",
+            "--encoder",
+            "libx264",
+            "--sample-seconds",
+            "0.8",
+        ],
+    )
+    main()
+    bench_out = json.loads(capsys.readouterr().out)
+    assert isinstance(bench_out["session_seconds"], (int, float))
+    assert bench_out["session_seconds"] >= 0.0
+    saved_results = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
+    assert saved_results["config"]["samples"][0]["start"] == 0.0

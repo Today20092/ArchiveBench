@@ -43,6 +43,7 @@ from .progressive import (
 from .report import write_report
 from .review import prepare_review, record_review
 from .selection import selection_defaults, selected_job
+from .telemetry import snapshot_sensors
 
 ASSETS_DIR = Path(__file__).with_name("assets")
 DEFAULT_PRESET_DIR = Path.home() / "Documents" / "ArchiveBench Presets"
@@ -83,6 +84,7 @@ class SessionState:
         preset_directory: Path | None = None,
         initial_view: str = "bench",
         initial_paths: list[Path] | None = None,
+        initial_run: Path | None = None,
         runs_root: Path | None = None,
     ) -> None:
         self.lock = threading.RLock()
@@ -99,6 +101,13 @@ class SessionState:
         self.active_run_id: str | None = None
         self.active_run_dir: Path | None = None
         self.last_result: dict[str, Any] | None = None
+        if initial_run is not None:
+            run_dir = safe(initial_run)
+            results_file = run_dir / "results.json"
+            if results_file.is_file():
+                self.active_run_dir = run_dir
+                self.active_run_id = self.register_run(run_dir)
+                self.last_result = json.loads(results_file.read_text(encoding="utf-8"))
         self.bench_thread: threading.Thread | None = None
         self.bench_stop = threading.Event()
         self.bench_running = False
@@ -326,25 +335,46 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
             token = self.headers.get("X-ArchiveBench-Token", "")
             return bool(token) and secrets.compare_digest(token, state.csrf_token)
 
+        def _index_html(self) -> bytes:
+            template = (ASSETS_DIR / "app.html").read_text(encoding="utf-8")
+            boot = {
+                "initial_view": state.initial_view,
+                "initial_paths": state.initial_paths,
+                "preset_directory": str(state.preset_dir),
+                "depths": DEPTHS,
+            }
+            boot_json = json.dumps(boot, ensure_ascii=True).replace("<", "\\u003c")
+            return (
+                template.replace("__CSRF__", state.csrf_token)
+                .replace("__BOOT__", boot_json)
+                .encode("utf-8")
+            )
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path == "/":
+                html = self._index_html()
+                self._send_headers(HTTPStatus.OK, "text/html; charset=utf-8", len(html))
+                return
+            if path in ("/assets/app.js", "/assets/report.js"):
+                asset = ASSETS_DIR / path.rsplit("/", 1)[-1]
+                if asset.is_file():
+                    self._send_headers(
+                        HTTPStatus.OK,
+                        "text/javascript; charset=utf-8",
+                        asset.stat().st_size,
+                    )
+                    return
+            self._send_headers(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", 0)
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
             query = parse_qs(parsed.query)
             try:
                 if path == "/":
-                    template = (ASSETS_DIR / "app.html").read_text(encoding="utf-8")
-                    boot = {
-                        "initial_view": state.initial_view,
-                        "initial_paths": state.initial_paths,
-                        "preset_directory": str(state.preset_dir),
-                        "depths": DEPTHS,
-                    }
-                    boot_json = json.dumps(boot, ensure_ascii=True).replace("<", "\\u003c")
-                    html = (
-                        template.replace("__CSRF__", state.csrf_token)
-                        .replace("__BOOT__", boot_json)
-                        .encode("utf-8")
-                    )
+                    html = self._index_html()
                     self._send_headers(HTTPStatus.OK, "text/html; charset=utf-8", len(html))
                     self.wfile.write(html)
                     return
@@ -375,6 +405,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                             "depths": DEPTHS,
                         }
                     payload["hardware"] = state.hardware_summary()
+                    payload["telemetry"] = snapshot_sensors()
                     self._send_json(HTTPStatus.OK, payload)
                     return
 
@@ -1070,12 +1101,14 @@ def create_server(
     preset_directory: Path | None = None,
     initial_view: str = "bench",
     initial_paths: list[Path] | None = None,
+    initial_run: Path | None = None,
     runs_root: Path | None = None,
 ) -> tuple[ThreadingHTTPServer, SessionState]:
     state = SessionState(
         preset_directory=preset_directory,
         initial_view=initial_view,
         initial_paths=initial_paths,
+        initial_run=initial_run,
         runs_root=runs_root,
     )
     server_ref: dict[str, ThreadingHTTPServer] = {}
@@ -1098,6 +1131,7 @@ def serve_ui(
     preset_directory: Path | None = None,
     initial_view: str = "bench",
     initial_paths: list[Path] | None = None,
+    initial_run: Path | None = None,
     open_browser: bool = True,
 ) -> None:
     server, state = create_server(
@@ -1106,6 +1140,7 @@ def serve_ui(
         preset_directory=preset_directory,
         initial_view=initial_view,
         initial_paths=initial_paths,
+        initial_run=initial_run,
     )
     bound_host, bound_port = server.server_address[0], server.server_address[1]
     local_host = "127.0.0.1" if bound_host in ("0.0.0.0", "::") else str(bound_host)
@@ -1134,6 +1169,9 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--preset-directory", type=Path)
     parser.add_argument(
+        "--run", type=Path, dest="run_dir", help="Preload an existing benchmark run"
+    )
+    parser.add_argument(
         "--view", choices=("bench", "library", "archive", "cleanup"), default="bench"
     )
     parser.add_argument("--no-browser", action="store_true")
@@ -1145,6 +1183,7 @@ def main() -> None:
         preset_directory=args.preset_directory,
         initial_view=args.view,
         initial_paths=args.paths,
+        initial_run=args.run_dir,
         open_browser=not args.no_browser,
     )
 

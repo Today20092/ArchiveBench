@@ -456,13 +456,39 @@ def main() -> None:
     acceptance.add_argument("--note", default="")
     acceptance.add_argument("--unmet-requirement", action="append", default=[])
     matrix = commands.add_parser(
-        "matrix", help="Inspect Hardware x Format compatibility matrix for footage"
+        "matrix",
+        help="Inspect Hardware x Format compatibility matrix for footage",
+        epilog="example: archivebench --json matrix D:\\Footage\\clip.mov",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     matrix.add_argument("sources", type=Path, nargs="+")
     matrix.add_argument("--refresh", action="store_true")
     matrix.add_argument("--probe", action="store_true")
+    matrix.add_argument(
+        "--all",
+        action="store_true",
+        dest="show_all",
+        help="Include unsupported and unknown-only encoders in output",
+    )
+    scenes_cmd = commands.add_parser(
+        "scenes",
+        help="Auto-suggest non-overlapping sample scenes from footage",
+        epilog="example: archivebench --json scenes D:\\Footage\\clip.mov --count 3",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    scenes_cmd.add_argument("sources", type=Path, nargs="+")
+    scenes_cmd.add_argument("--count", type=int, default=3)
+    scenes_cmd.add_argument("--sample-seconds", type=float, default=5.0)
+    scenes_cmd.add_argument(
+        "--thumbnails",
+        action="store_true",
+        help="Include base64 JPEG thumbnails in --json output",
+    )
     pbench = commands.add_parser(
-        "bench", help="Run, upgrade, or refine a progressive benchmark and build a Preset Pack"
+        "bench",
+        help="Run, upgrade, or refine a progressive benchmark and build a Preset Pack",
+        epilog="example: archivebench --json bench D:\\Footage\\clip.mov --output runs/scout --depth scout",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     pbench.add_argument("sources", type=Path, nargs="*")
     pbench.add_argument("--output", type=Path, required=True)
@@ -478,6 +504,11 @@ def main() -> None:
     )
     pbench.add_argument("--encoder", action="append", dest="encoders")
     pbench.add_argument(
+        "--all-encoders",
+        action="store_true",
+        help="Sweep every installed encoder instead of the smart hardware-first default set",
+    )
+    pbench.add_argument(
         "--effort", action="append", dest="efforts", choices=("fast", "balanced", "compact")
     )
     pbench.add_argument("--sample-seconds", type=float, default=5.0)
@@ -487,7 +518,10 @@ def main() -> None:
         help="Refine one point in an existing progressive run: variant:encoder:effort:quality",
     )
     pack = commands.add_parser(
-        "pack", help="Build or save a 4-slot Preset Pack from progressive benchmark results.json"
+        "pack",
+        help="Build or save a 4-slot Preset Pack from progressive benchmark results.json",
+        epilog="example: archivebench --json pack runs/scout/results.json --save D:\\ArchivePresets",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     pack.add_argument("results", type=Path)
     pack.add_argument("--save", type=Path, dest="save_dir", help="Preset library directory")
@@ -496,10 +530,16 @@ def main() -> None:
     )
     pack.add_argument("--variant", help="Optional variant id to save from")
     pack.add_argument("--overwrite", action="store_true")
-    ui = commands.add_parser("ui", help="Launch the local ArchiveBench Web UI")
+    ui = commands.add_parser(
+        "ui",
+        help="Launch the local ArchiveBench Web UI",
+        epilog="example: archivebench ui --host 0.0.0.0 --run runs/scout",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     ui.add_argument("--host", default="127.0.0.1")
     ui.add_argument("--port", type=int, default=8765)
     ui.add_argument("--preset-directory", type=Path)
+    ui.add_argument("--run", type=Path, dest="run_dir", help="Preload an existing benchmark run")
     ui.add_argument("--view", choices=("bench", "library", "archive", "cleanup"), default="bench")
     ui.add_argument("--no-browser", action="store_true")
     ui.add_argument("paths", type=Path, nargs="*")
@@ -713,6 +753,9 @@ def main() -> None:
                 value["note"] = (
                     "Hardware/FFmpeg limits exclude known unsupported formats. Remaining candidates need doctor --config CONFIG for bounded exact-format probes."
                 )
+            from .telemetry import snapshot_sensors
+
+            value["telemetry"] = snapshot_sensors()
             print(json.dumps(value, indent=2))
         elif args.command == "scan":
             print(json.dumps([str(path) for path in candidates(args.source.resolve())], indent=2))
@@ -749,10 +792,81 @@ def main() -> None:
             from .progressive import hardware_matrix
 
             value = hardware_matrix(args.sources, refresh=args.refresh, probe=args.probe)
+            warnings: list[str] = []
+            if value.get("has_422"):
+                warnings.append(
+                    "4:2:2 footage detected: some GPU/AV1 encoders cannot preserve 4:2:2. "
+                    "Pass --lane 420-10-original to explicitly compare 10-bit 4:2:0."
+                )
+            if not args.show_all:
+                keep_encoders = {
+                    cell["encoder"]
+                    for cell in value["cells"]
+                    if cell["status"] in ("verified", "candidate")
+                }
+                filtered_out = len(value["encoders"]) - len(keep_encoders)
+                value["encoders"] = [e for e in value["encoders"] if e["encoder"] in keep_encoders]
+                value["cells"] = [c for c in value["cells"] if c["encoder"] in keep_encoders]
+                value["filtered_out"] = filtered_out
+            value["warnings"] = warnings
+            value["next"] = [
+                shlex.join(
+                    [
+                        "archivebench",
+                        "--json",
+                        "bench",
+                        *(str(p) for p in args.sources),
+                        "--output",
+                        "runs/scout",
+                        "--depth",
+                        "scout",
+                    ]
+                )
+            ]
             print(json.dumps(value, indent=2))
-        elif args.command == "bench":
-            from .progressive import DEPTHS, refine_progressive, run_progressive, suggest_scenes
+        elif args.command == "scenes":
+            from .progressive import suggest_scenes
 
+            scenes = suggest_scenes(
+                args.sources,
+                count=args.count,
+                sample_seconds=args.sample_seconds,
+            )
+            thumbnails_omitted = False
+            if args.json and not args.thumbnails:
+                scenes = [{k: v for k, v in s.items() if k != "thumbnail"} for s in scenes]
+                thumbnails_omitted = True
+            payload = {
+                "scenes": scenes,
+                "thumbnails_omitted": thumbnails_omitted,
+                "next": [
+                    shlex.join(
+                        [
+                            "archivebench",
+                            "--json",
+                            "bench",
+                            *(str(p) for p in args.sources),
+                            "--output",
+                            "runs/scout",
+                            "--depth",
+                            "scout",
+                        ]
+                    )
+                ],
+            }
+            print(json.dumps(payload, indent=2))
+        elif args.command == "bench":
+            from .progressive import (
+                DEPTH_ORDER,
+                DEPTHS,
+                default_progressive_encoders,
+                hardware_matrix,
+                refine_progressive,
+                run_progressive,
+                suggest_scenes,
+            )
+
+            selected_encoders: list[str] = []
             if args.refine:
                 parts = args.refine.split(":")
                 if len(parts) != 4:
@@ -765,17 +879,41 @@ def main() -> None:
                     effort=eff_name,
                     quality=int(q_text),
                 )
+                selected_encoders = [enc_name]
             else:
                 if not args.sources:
                     raise ValueError("Supply at least one source clip or folder")
                 depth_cfg = DEPTHS[args.depth]
                 scene_count = max(1, args.scenes or int(depth_cfg["max_scenes"]))
-                with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
-                    scenes = suggest_scenes(
-                        args.sources,
-                        count=scene_count,
-                        sample_seconds=args.sample_seconds or depth_cfg["default_sample_seconds"],
-                    )
+                existing_samples = []
+                existing_results_path = args.output / "results.json"
+                if existing_results_path.is_file():
+                    try:
+                        existing = json.loads(existing_results_path.read_text(encoding="utf-8"))
+                    except OSError, ValueError:
+                        existing = {}
+                    if existing.get("strategy") == "progressive":
+                        prior = list(existing.get("config", {}).get("samples", []))
+                        resolved_sources = {p.resolve() for p in args.sources}
+                        if (
+                            len(prior) >= scene_count
+                            and prior
+                            and all(
+                                Path(s["path"]).resolve() in resolved_sources
+                                for s in prior[:scene_count]
+                            )
+                        ):
+                            existing_samples = prior
+                if existing_samples:
+                    scenes = existing_samples
+                else:
+                    with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+                        scenes = suggest_scenes(
+                            args.sources,
+                            count=scene_count,
+                            sample_seconds=args.sample_seconds
+                            or depth_cfg["default_sample_seconds"],
+                        )
                 selected_lanes = args.lanes or ["match-source"]
                 variants = []
                 for lane_id in selected_lanes:
@@ -783,6 +921,13 @@ def main() -> None:
                     if match is None:
                         raise ValueError(f"Unknown lane id: {lane_id}")
                     variants.append(dict(match))
+                if args.encoders:
+                    selected_encoders = list(args.encoders)
+                elif not args.all_encoders:
+                    with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+                        mx = hardware_matrix(args.sources, probe=False)
+                        hw_full = inventory()
+                    selected_encoders = default_progressive_encoders(hw_full, mx["clips"], variants)
                 bench_config = {
                     "version": 1,
                     "strategy": "progressive",
@@ -799,20 +944,54 @@ def main() -> None:
                         for s in scenes
                     ],
                 }
-                if args.encoders:
-                    bench_config["encoders"] = args.encoders
+                if selected_encoders:
+                    bench_config["encoders"] = selected_encoders
                 if args.efforts:
                     bench_config["efforts"] = args.efforts
                 with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
                     value = run_progressive(bench_config, args.output)
             if args.json:
+                next_cmds = [
+                    shlex.join(
+                        [
+                            "archivebench",
+                            "--json",
+                            "pack",
+                            str((args.output / "results.json").resolve()),
+                            "--save",
+                            "presets",
+                        ]
+                    )
+                ]
+                cur_depth = args.depth if not args.refine else None
+                if cur_depth in DEPTH_ORDER and DEPTH_ORDER.index(cur_depth) + 1 < len(DEPTH_ORDER):
+                    next_depth = DEPTH_ORDER[DEPTH_ORDER.index(cur_depth) + 1]
+                    next_cmds.append(
+                        shlex.join(
+                            [
+                                "archivebench",
+                                "--json",
+                                "bench",
+                                *(str(p) for p in args.sources),
+                                "--output",
+                                str(args.output.resolve()),
+                                "--depth",
+                                next_depth,
+                            ]
+                        )
+                    )
                 summary = {
                     "status": value.get("status", "completed"),
                     "output": str(args.output.resolve()),
                     "report": str((args.output / "report.html").resolve()),
                     "completed_trials": len(value.get("trials", value.get("added", []))),
+                    "session_seconds": round(float(value.get("session_seconds", 0.0)), 2),
+                    "selected_encoders": selected_encoders,
                     "validation_status": value.get("validation_status", "measured starting points"),
+                    "telemetry": value.get("telemetry"),
+                    "warnings": value.get("warnings", []),
                     "preset_pack": value.get("preset_pack"),
+                    "next": next_cmds,
                 }
                 print(json.dumps(summary, indent=2))
             else:
@@ -836,9 +1015,43 @@ def main() -> None:
                     variant=args.variant,
                     overwrite=args.overwrite,
                 )
-                print(json.dumps({"saved": saved}, indent=2))
+                next_cmds = []
+                if saved:
+                    next_cmds.append(
+                        shlex.join(
+                            [
+                                "archivebench",
+                                "--json",
+                                "job",
+                                "create",
+                                "project.json",
+                                "--source",
+                                "SOURCE",
+                                "--output",
+                                "ARCHIVE",
+                                "--preset",
+                                saved[0]["path"],
+                            ]
+                        )
+                    )
+                print(json.dumps({"saved": saved, "next": next_cmds}, indent=2))
             else:
-                print(json.dumps(built, indent=2))
+                built_out = {
+                    **built,
+                    "next": [
+                        shlex.join(
+                            [
+                                "archivebench",
+                                "--json",
+                                "pack",
+                                str(args.results.resolve()),
+                                "--save",
+                                "presets",
+                            ]
+                        )
+                    ],
+                }
+                print(json.dumps(built_out, indent=2))
         elif args.command == "ui":
             from .ui import serve_ui
 
@@ -848,6 +1061,7 @@ def main() -> None:
                 preset_directory=args.preset_directory,
                 initial_view=args.view,
                 initial_paths=args.paths,
+                initial_run=args.run_dir,
                 open_browser=not args.no_browser,
             )
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:

@@ -115,6 +115,7 @@ def test_end_to_end_bench_save_archive_and_cleanup_gates(live_server):
 
     status, app_state = _req(f"{base}/api/state")
     assert status == 200 and app_state["preset_directory"] == str(state.preset_dir)
+    assert "telemetry" in app_state
 
     status, fs_data = _req(f"{base}/api/fs?path={urllib.parse.quote(str(src_dir))}")
     assert status == 200 and any(e["name"] == "clip.mkv" for e in fs_data["entries"])
@@ -259,3 +260,36 @@ def test_end_to_end_bench_save_archive_and_cleanup_gates(live_server):
         token=tok,
     )
     assert status == 400 and clip.exists()
+
+
+def test_initial_run_preload_serves_results(tmp_path):
+    run_dir = tmp_path / "existing-run"
+    run_dir.mkdir()
+    (run_dir / "results.json").write_text(
+        json.dumps({"status": "completed", "config": {"depth": "scout"}, "trials": []}),
+        encoding="utf-8",
+    )
+    server, state = create_server(
+        host="127.0.0.1",
+        port=0,
+        preset_directory=tmp_path / "presets",
+        runs_root=tmp_path / "runs",
+        initial_run=run_dir,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        head_req = urllib.request.Request(f"{base}/", method="HEAD")
+        with urllib.request.urlopen(head_req, timeout=10) as head_resp:
+            assert head_resp.status == 200
+            assert "text/html" in head_resp.headers.get("Content-Type", "")
+        status, app_state = _req(f"{base}/api/state")
+        assert status == 200
+        assert app_state["active_run_id"] is not None
+        assert app_state["last_result"]["status"] == "completed"
+        assert "telemetry" in app_state
+    finally:
+        state.close_subscribers()
+        server.shutdown()
+        server.server_close()

@@ -887,7 +887,21 @@ function renderResults() {
   }
   const trials = result.trials || [];
   const depth = result.config?.depth || 'quick';
-  $('bench-results-meta').textContent = `${plural(trials.length, 'trial')} at ${depth} depth · ${String(result.status).replaceAll('_', ' ')}. Validation: ${result.validation_status || 'measured starting points'}.`;
+  const tel = result.telemetry;
+  let telNote = '';
+  if (tel?.available) {
+    const parts = [];
+    if (tel.peak_gpu_temp_c != null) parts.push(`peak GPU ${tel.peak_gpu_temp_c}°C`);
+    if (tel.peak_gpu_power_w != null) parts.push(`${tel.peak_gpu_power_w} W`);
+    if (tel.peak_cpu_temp_c != null) parts.push(`peak CPU ${tel.peak_cpu_temp_c}°C`);
+    parts.push(
+      tel.throttled
+        ? `throttled (${(tel.throttle_reasons || []).join(', ')})`
+        : 'no throttling observed',
+    );
+    telNote = ` Telemetry: ${parts.join(' · ')}.`;
+  }
+  $('bench-results-meta').textContent = `${plural(trials.length, 'trial')} at ${depth} depth · ${String(result.status).replaceAll('_', ' ')}. Validation: ${result.validation_status || 'measured starting points'}.${telNote}`;
 
   // Deeper levels only: the current depth and anything shallower are already done.
   const current = DEPTH_ORDER.indexOf(depth);
