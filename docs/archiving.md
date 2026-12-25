@@ -1,6 +1,6 @@
 # Archive files and review cleanup
 
-Reusable jobs enforce explicit suitability consent outside a preset's historical footage scope. Run `archivebench job inspect JOB.json` first. If it reports `acceptance-required`, explicitly accept that uncertainty with `archivebench job inspect JOB.json --accept-uncertain-suitability`, then use `archivebench job run JOB.json --execute`. The TUI Settings checkbox records the same decision for new and saved jobs. This consent is separate from actual visual/editor review, replacement acceptance and deletion approval.
+Reusable jobs enforce explicit suitability consent outside a preset's historical footage scope. Run `archivebench job inspect JOB.json` first. If it reports `acceptance-required`, explicitly accept that uncertainty with `archivebench job inspect JOB.json --accept-uncertain-suitability`, then use `archivebench job run JOB.json --execute`. The Web UI suitability checkbox records the same decision before encoding. This consent is separate from actual visual/editor review, replacement acceptance and deletion approval.
 
 The consent-only `suitability-acceptance.json` records the immutable job, probed footage characteristics, source sizes and modification times; changes invalidate it. This is a stat/probe binding, not a content-hash attestation. Original/archive integrity and cleanup still require their existing hash checks. The manifest and offline summary record the executed suitability decision. Old saved jobs require an explicit decision when none is recorded.
 
@@ -8,7 +8,7 @@ Rejected preflights probe up to four bundled alternatives on the selected footag
 
 After approved cleanup of completed files, the same saved job can resume unfinished files. Deleted-original records remain in its immutable selection and history; preflight and execution recheck their replacement path, settings and hash before skipping them. Changed/missing replacements or other missing originals stop resume. Matching suitability consent for the remaining unchanged files survives approved cleanup.
 
-Use [the terminal UI](terminal-ui.md) to select clips, choose a destination and preset, review output policies, and run or resume a job. [Windows Send to](windows-send-to.md) opens the same UI. The [legacy desktop workflow](archive-desktop.md) remains available, including the separate cleanup selector. Existing presets without a container still default to MKV; the text below describes those defaults.
+Use [the Web UI](web-ui.md) to select clips, choose a destination and preset, review output policies, and run or resume a job. [Windows Send to](windows-send-to.md) opens the same UI. The [legacy desktop workflow](archive-desktop.md) remains available with `--legacy`. Existing presets without a container still default to MKV; the text below describes those defaults.
 
 For reusable folder jobs, follow [editor reopening and replacement acceptance](editor-acceptance.md). The job workflow requires an identity-bound replacement decision: actual visual/editor attestations or explicit quality-tradeoff acceptance without inspection, followed by separate cleanup approval after processing ends. Legacy manifests keep their existing documented handling.
 

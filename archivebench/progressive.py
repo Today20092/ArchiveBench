@@ -1,0 +1,2083 @@
+"""Unified progressive benchmark engine, measurement cache, scene hints, and Preset Packs."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable
+from datetime import datetime, timezone
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+from . import core
+from .archive import candidates, safe
+from .budget import deadline
+from .encoders import EFFORTS, SPECS, available_efforts, is_hardware_encoder, options
+from .formats import VARIANT_PRESETS, format_variants, output_video
+from .hardware import availability, inventory, probe_encode
+from .hardware_limits import check_capability
+from .presets import make_preset, resolve_settings
+from .validation import validation_sections
+
+DEPTHS: dict[str, dict[str, Any]] = {
+    "scout": {
+        "label": "Scout",
+        "budget_minutes": 3.0,
+        "subsample": 4,
+        "include_ssim": False,
+        "count_frames": False,
+        "efforts": ["balanced"],
+        "anchors_per_encoder": 2,
+        "predict_targets": [],
+        "max_scenes": 1,
+        "validate_holdouts": False,
+        "default_sample_seconds": 5.0,
+    },
+    "quick": {
+        "label": "Quick",
+        "budget_minutes": 10.0,
+        "subsample": 4,
+        "include_ssim": False,
+        "count_frames": False,
+        "efforts": ["balanced"],
+        "anchors_per_encoder": 2,
+        "predict_targets": [88.0, 93.0, 96.0],
+        "max_scenes": 1,
+        "validate_holdouts": False,
+        "default_sample_seconds": 5.0,
+    },
+    "standard": {
+        "label": "Standard",
+        "budget_minutes": 20.0,
+        "subsample": 2,
+        "include_ssim": True,
+        "count_frames": False,
+        "efforts": ["fast", "balanced", "compact"],
+        "anchors_per_encoder": 2,
+        "predict_targets": [88.0, 93.0, 96.0],
+        "max_scenes": 3,
+        "validate_holdouts": False,
+        "default_sample_seconds": 6.0,
+    },
+    "thorough": {
+        "label": "Thorough",
+        "budget_minutes": 45.0,
+        "subsample": 1,
+        "include_ssim": True,
+        "count_frames": True,
+        "efforts": ["fast", "balanced", "compact"],
+        "anchors_per_encoder": 2,
+        "predict_targets": [88.0, 93.0, 96.0],
+        "max_scenes": 3,
+        "validate_holdouts": True,
+        "default_sample_seconds": 6.0,
+    },
+}
+
+DEPTH_ORDER = ("scout", "quick", "standard", "thorough")
+
+PREFERRED_ENCODER_ORDER = (
+    "hevc_nvenc",
+    "av1_nvenc",
+    "h264_nvenc",
+    "hevc_qsv",
+    "av1_qsv",
+    "h264_qsv",
+    "hevc_amf",
+    "av1_amf",
+    "h264_amf",
+    "hevc_videotoolbox",
+    "h264_videotoolbox",
+    "hevc_vaapi",
+    "av1_vaapi",
+    "h264_vaapi",
+    "vp9_qsv",
+    "vp9_vaapi",
+    "libx265",
+    "libsvtav1",
+    "libx264",
+    "libvpx-vp9",
+    "libaom-av1",
+    "librav1e",
+)
+
+PACK_SLOTS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "max_quality",
+        "label": "Quality priority",
+        "description": "Smallest measured encode reaching VMAF 96 or higher.",
+        "target_vmaf": 96.0,
+    },
+    {
+        "id": "balanced",
+        "label": "Balanced everyday",
+        "description": "Best size-to-speed balance at VMAF 93 or higher.",
+        "target_vmaf": 93.0,
+    },
+    {
+        "id": "smallest",
+        "label": "Smallest storage",
+        "description": "Lowest measured video size at VMAF 88 or higher.",
+        "target_vmaf": 88.0,
+    },
+    {
+        "id": "fastest",
+        "label": "Fastest encode",
+        "description": "Fastest measured encoder reaching VMAF 90 or higher.",
+        "target_vmaf": 90.0,
+    },
+)
+
+FAST_CHUNK = 1024 * 1024
+
+
+def _encoder_sort_key(name: str) -> tuple[int, int, str]:
+    hw = 0 if is_hardware_encoder(name) else 1
+    try:
+        rank = PREFERRED_ENCODER_ORDER.index(name)
+    except ValueError:
+        rank = len(PREFERRED_ENCODER_ORDER)
+    return (hw, rank, name)
+
+
+def fast_source_fingerprint(path: Path) -> str:
+    """Fast content hash over file size plus first, middle, and last 1 MiB (mtime-independent)."""
+    resolved = path.resolve()
+    size = resolved.stat().st_size
+    hasher = hashlib.sha256()
+    hasher.update(f"archivebench-fast-v1:{size}:".encode())
+    with resolved.open("rb") as stream:
+        if size <= FAST_CHUNK * 3:
+            while block := stream.read(FAST_CHUNK):
+                hasher.update(block)
+        else:
+            hasher.update(stream.read(FAST_CHUNK))
+            stream.seek(max(0, size // 2 - FAST_CHUNK // 2))
+            hasher.update(stream.read(FAST_CHUNK))
+            stream.seek(max(0, size - FAST_CHUNK))
+            hasher.update(stream.read(FAST_CHUNK))
+    return hasher.hexdigest()
+
+
+def anchor_qualities(encoder: str, count: int = 2) -> list[int]:
+    """Return spaced anchor quality controls bracketing typical archive VMAF targets."""
+    _, initial, low, high, _ = SPECS[encoder]
+    if encoder.endswith("_videotoolbox"):
+        pairs = [min(high, initial + 10), max(low, initial - 10)]
+    else:
+        pairs = [max(low, initial - 4), min(high, initial + 6)]
+    unique = list(dict.fromkeys(pairs))
+    if count <= 1:
+        return [initial]
+    if len(unique) < 2:
+        return unique
+    return unique[:count]
+
+
+def predict_quality(
+    points: list[tuple[int, float]],
+    target_vmaf: float,
+    low: int,
+    high: int,
+    *,
+    inverted: bool = False,
+) -> int | None:
+    """Curve-fit next integer quality control toward target_vmaf from measured (quality, vmaf) pairs.
+
+    Never fabricates metrics; returns None if already satisfied, duplicate, or insufficient data.
+    """
+    if len(points) < 2:
+        return None
+    buckets: dict[int, list[float]] = {}
+    for quality, vmaf in points:
+        if math.isfinite(vmaf):
+            buckets.setdefault(int(quality), []).append(float(vmaf))
+    if len(buckets) < 2:
+        return None
+    ordered = sorted((q, statistics.mean(vs)) for q, vs in buckets.items())
+    measured_qs = {q for q, _ in ordered}
+
+    # Check if already very close to target.
+    closest_q, closest_v = min(ordered, key=lambda item: abs(item[1] - target_vmaf))
+    if abs(closest_v - target_vmaf) <= 0.5:
+        return None
+
+    # 1. Look for tightest bracketing pair spanning target_vmaf.
+    brackets: list[tuple[int, float, int, float]] = []
+    for (q1, v1), (q2, v2) in zip(ordered, ordered[1:]):
+        if min(v1, v2) <= target_vmaf <= max(v1, v2) and (q2 - q1) > 1:
+            brackets.append((q1, v1, q2, v2))
+
+    raw: float | None = None
+    active_bracket: tuple[int, int] | None = None
+    if brackets:
+        q1, v1, q2, v2 = min(brackets, key=lambda b: (b[2] - b[0], abs(b[3] - b[1])))
+        active_bracket = (q1, q2)
+        if v2 == v1:
+            raw = (q1 + q2) / 2
+        else:
+            raw = q1 + (target_vmaf - v1) * (q2 - q1) / (v2 - v1)
+    else:
+        # 2. Clamped linear extrapolation (max +/-10 step).
+        # Pick boundary pair on the side closest to target_vmaf.
+        if all(target_vmaf > v for _, v in ordered):
+            (q1, v1), (q2, v2) = ordered[0], ordered[1]
+            anchor_q, anchor_v = ordered[-1] if inverted else ordered[0]
+        else:
+            (q1, v1), (q2, v2) = ordered[-2], ordered[-1]
+            anchor_q, anchor_v = ordered[0] if inverted else ordered[-1]
+        if v2 != v1:
+            slope = (q2 - q1) / (v2 - v1)
+            expected_positive = inverted
+            if (slope > 0) == expected_positive:
+                delta = (target_vmaf - anchor_v) * slope
+            else:
+                # Noisy/flat slope: safe fixed step in the correct quality direction.
+                step = 4.0 if (target_vmaf > anchor_v) == inverted else -4.0
+                delta = step
+        else:
+            step = 4.0 if (target_vmaf > anchor_v) == inverted else -4.0
+            delta = step
+        delta = max(-10.0, min(10.0, delta))
+        raw = anchor_q + delta
+
+    candidate = max(low, min(high, round(raw)))
+    if candidate not in measured_qs:
+        return candidate
+
+    # Avoid duplicates: pick adjacent unmeasured integer inside bracket or toward target.
+    if active_bracket is not None:
+        q1, q2 = active_bracket
+        inner = [q for q in range(q1 + 1, q2) if q not in measured_qs]
+        if inner:
+            return min(inner, key=lambda q: abs(q - raw))
+        return None
+
+    if abs(closest_v - target_vmaf) <= 1.5:
+        return None
+    direction = 1 if ((target_vmaf > closest_v) == inverted) else -1
+    for step_size in range(1, 3):
+        neighbor = candidate + direction * step_size
+        if low <= neighbor <= high and neighbor not in measured_qs:
+            return neighbor
+    return None
+
+
+def _default_cache_dir(cache_dir: Path | None = None) -> Path:
+    if cache_dir is not None:
+        return cache_dir
+    override = os.environ.get("ARCHIVEBENCH_CACHE_DIR")
+    if override:
+        return Path(override)
+    base = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".cache"))
+    return base / "ArchiveBench" / "measurements"
+
+
+def _cache_base_key(
+    *,
+    ref_sha: str,
+    target: dict[str, Any],
+    encoder: str,
+    effort: str,
+    quality: int,
+    tools: dict[str, Any],
+    environment: dict[str, Any],
+) -> str:
+    controls = options(encoder, quality, target["pix_fmt"], effort=effort)
+    return core.fingerprint(
+        {
+            "protocol": 1,
+            "reference_sha": ref_sha,
+            "target": {
+                "pix_fmt": target["pix_fmt"],
+                "width": target["width"],
+                "height": target["height"],
+            },
+            "encoder": encoder,
+            "effort": effort,
+            "quality": quality,
+            "controls": controls,
+            "tools": tools,
+            "environment": environment,
+        }
+    )
+
+
+def _lookup_cache(
+    cache_dir: Path,
+    base_key: str,
+    subsample: int,
+    include_ssim: bool,
+) -> dict[str, Any] | None:
+    bucket = cache_dir / base_key[:2]
+    if not bucket.is_dir():
+        return None
+    matches: list[tuple[int, int, dict[str, Any]]] = []
+    for path in bucket.glob(f"{base_key}-s*-m*.json"):
+        match = re.fullmatch(re.escape(base_key) + r"-s(\d+)-m([01])\.json", path.name)
+        if not match:
+            continue
+        cached_sub = int(match.group(1))
+        cached_ssim = bool(int(match.group(2)))
+        if cached_sub <= subsample and (cached_ssim or not include_ssim):
+            try:
+                entry = json.loads(path.read_text(encoding="utf-8"))
+                if entry.get("base_key") == base_key:
+                    matches.append((cached_sub, int(not cached_ssim), entry))
+            except OSError, ValueError, KeyError, TypeError:
+                continue
+    if not matches:
+        return None
+    matches.sort(key=lambda item: (item[0] != subsample, item[0], item[1]))
+    return matches[0][2]
+
+
+def _write_cache(
+    cache_dir: Path,
+    base_key: str,
+    subsample: int,
+    include_ssim: bool,
+    entry: dict[str, Any],
+) -> None:
+    try:
+        bucket = cache_dir / base_key[:2]
+        bucket.mkdir(parents=True, exist_ok=True)
+        dest = bucket / f"{base_key}-s{subsample}-m{int(include_ssim)}.json"
+        payload = {
+            **entry,
+            "base_key": base_key,
+            "subsample": subsample,
+            "include_ssim": include_ssim,
+        }
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=bucket, delete=False
+        ) as stream:
+            tmp = Path(stream.name)
+            json.dump(payload, stream, allow_nan=False)
+        try:
+            tmp.replace(dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _expand_sources(paths: list[Path]) -> list[Path]:
+    expanded: list[Path] = []
+    for raw in paths:
+        path = safe(Path(raw))
+        if path.is_dir():
+            expanded.extend(candidates(path))
+        elif path.is_file():
+            expanded.append(path)
+        else:
+            raise ValueError(f"Source path not found: {raw}")
+    unique = list(dict.fromkeys(expanded))
+    if not unique:
+        raise ValueError("No eligible video clips found")
+    return unique
+
+
+def _clip_summary(path: Path, video: dict[str, Any], info: dict[str, Any]) -> dict[str, Any]:
+    fps_raw = video.get("avg_frame_rate", "0/1")
+    try:
+        fps = float(Fraction(fps_raw))
+    except ValueError, ZeroDivisionError:
+        fps = 0.0
+    duration = float(info.get("format", {}).get("duration") or video.get("duration") or 0.0)
+    return {
+        "path": str(path),
+        "name": path.name,
+        "codec": video.get("codec_name", "unknown"),
+        "width": video.get("width", 0),
+        "height": video.get("height", 0),
+        "pix_fmt": video.get("pix_fmt", "unknown"),
+        "fps": fps_raw,
+        "fps_value": round(fps, 3),
+        "duration": duration,
+        "size_bytes": path.stat().st_size,
+        "is_422": "422" in str(video.get("pix_fmt", "")),
+        "is_10bit": "10" in str(video.get("pix_fmt", "")),
+    }
+
+
+def _candidate_lanes(clips: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    has_422 = any(clip["is_422"] for clip in clips)
+    lanes: list[dict[str, Any]] = []
+    for preset in VARIANT_PRESETS:
+        lane: dict[str, Any] = dict(preset)
+        lane["recommended_opt_in"] = False
+        lane["note"] = ""
+        if lane["id"] == "match-source":
+            lane["note"] = "Preserves each clip's native chroma, bit depth, and resolution."
+        elif lane["id"] == "420-10-original" and has_422:
+            lane["recommended_opt_in"] = True
+            lane["note"] = (
+                "Explicit opt-in: 4:2:2 camera footage sidelines most GPU encoders and SVT-AV1. "
+                "Converting to 10-bit 4:2:0 unlocks hardware acceleration; ArchiveBench never converts silently."
+            )
+        elif lane["id"] == "420-10-original":
+            lane["note"] = "10-bit 4:2:0 at original resolution."
+        elif lane["id"] == "420-10-1080p":
+            lane["note"] = "10-bit 4:2:0 capped at 1080p (never upscales)."
+        elif lane["id"] == "420-8-1080p":
+            lane["note"] = "8-bit 4:2:0 capped at 1080p for smallest legacy files."
+        lanes.append(lane)
+    return lanes
+
+
+def hardware_matrix(
+    paths: list[Path],
+    *,
+    refresh: bool = False,
+    probe: bool = False,
+    ffmpeg: str = "ffmpeg",
+    ffprobe: str = "ffprobe",
+) -> dict[str, Any]:
+    """Build a Hardware x Format compatibility matrix without silently converting footage."""
+    sources = _expand_sources(paths)
+    hardware = inventory(ffmpeg, ffprobe)
+    clips: list[dict[str, Any]] = []
+    raw_videos: dict[str, dict[str, Any]] = {}
+    for src in sources:
+        info = core.probe(src, ffprobe)
+        video = core.primary(info)
+        clips.append(_clip_summary(src, video, info))
+        raw_videos[str(src)] = video
+
+    lanes = _candidate_lanes(clips)
+    encoders = sorted(hardware["configured"], key=_encoder_sort_key)
+    probe_end = time.monotonic() + 30.0
+    cells: list[dict[str, Any]] = []
+    for lane in lanes:
+        for encoder in encoders:
+            statuses: list[str] = []
+            reasons: list[str] = []
+            target_formats: list[str] = []
+            for clip in clips:
+                video = raw_videos[clip["path"]]
+                try:
+                    target = output_video(video, {**lane, "encoder": encoder})
+                    target_formats.append(target["pix_fmt"])
+                    cap = check_capability(hardware, encoder, target["pix_fmt"])
+                    status = cap["status"]
+                    reason = cap["reason"]
+                    if probe and status != "unsupported" and time.monotonic() < probe_end:
+                        result = probe_encode(
+                            hardware,
+                            encoder,
+                            SPECS[encoder][1],
+                            target,
+                            refresh=refresh,
+                        )
+                        status = result["status"]
+                        reason = result.get("reason", reason)
+                    statuses.append(status)
+                    reasons.append(reason)
+                except ValueError as error:
+                    statuses.append("unsupported")
+                    reasons.append(str(error))
+            if all(s == "verified" for s in statuses):
+                overall = "verified"
+            elif any(s == "unsupported" for s in statuses):
+                overall = "unsupported"
+            elif all(s == "candidate" for s in statuses):
+                overall = "candidate"
+            else:
+                overall = "unknown"
+            cells.append(
+                {
+                    "lane": lane["id"],
+                    "encoder": encoder,
+                    "codec": SPECS[encoder][0],
+                    "hardware": is_hardware_encoder(encoder),
+                    "efforts": available_efforts(encoder),
+                    "target_formats": sorted(set(target_formats)),
+                    "status": overall,
+                    "reason": reasons[0] if reasons else "",
+                }
+            )
+    return {
+        "clips": clips,
+        "has_422": any(clip["is_422"] for clip in clips),
+        "hardware": {
+            "platform": hardware["platform"],
+            "cpu": hardware["cpu"],
+            "logical_cpus": hardware["logical_cpus"],
+            "gpu_names": list(dict.fromkeys(d["name"] for d in hardware["devices"])),
+            "configured": encoders,
+            "libvmaf": hardware["libvmaf"],
+        },
+        "lanes": lanes,
+        "encoders": [
+            {
+                "encoder": e,
+                "codec": SPECS[e][0],
+                "hardware": is_hardware_encoder(e),
+                "efforts": available_efforts(e),
+                "default_quality": SPECS[e][1],
+                "range": [SPECS[e][2], SPECS[e][3]],
+            }
+            for e in encoders
+        ],
+        "cells": cells,
+        "note": (
+            "Match source preserves exact chroma and bit depth. "
+            "Hardware support is inferred from driver/FFmpeg tables unless probed."
+        ),
+    }
+
+
+def _thumbnail_data_url(ffmpeg: str, path: Path, start: float) -> str:
+    try:
+        with tempfile.TemporaryDirectory(prefix="archivebench-thumb-") as scratch:
+            out = Path(scratch) / "thumb.jpg"
+            core.run(
+                [
+                    ffmpeg,
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-ss",
+                    f"{start:.3f}",
+                    "-i",
+                    str(path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=320:-2",
+                    "-q:v",
+                    "5",
+                    str(out),
+                ],
+                timeout=10,
+            )
+            if out.is_file():
+                return "data:image/jpeg;base64," + base64.b64encode(out.read_bytes()).decode()
+    except OSError, RuntimeError, subprocess.TimeoutExpired:
+        pass
+    return ""
+
+
+def _pick_starts_from_packets(
+    ffprobe: str, path: Path, duration: float, sample_seconds: float, count: int
+) -> list[tuple[float, str]]:
+    if duration < sample_seconds * max(2, count) * 1.1:
+        max_start = max(0.0, duration - sample_seconds)
+        if count == 1 or max_start <= 0.1:
+            return [(0.0, "representative")]
+        positions = [max_start * i / (count - 1) for i in range(count)]
+        labels = ["opening", "mid-clip", "closing"]
+        return [(round(pos, 2), labels[i % len(labels)]) for i, pos in enumerate(positions)]
+    bins: dict[int, int] = {}
+    try:
+        raw = core.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time,size",
+                "-of",
+                "csv=p=0",
+                str(path),
+            ],
+            timeout=10,
+        )
+        max_bin = max(0, int((duration - sample_seconds) // sample_seconds))
+        for line in raw.splitlines():
+            parts = line.strip().split(",")
+            if len(parts) < 2:
+                continue
+            try:
+                pts = float(parts[0])
+                size = int(parts[1])
+            except ValueError:
+                continue
+            index = int(pts // sample_seconds)
+            if 0 <= index <= max_bin:
+                bins[index] = bins.get(index, 0) + size
+    except OSError, RuntimeError, subprocess.TimeoutExpired:
+        bins = {}
+
+    if len(bins) >= count:
+        ranked = sorted(bins.items(), key=lambda kv: kv[1])
+        chosen: list[tuple[int, str]] = []
+
+        def non_overlapping(idx: int) -> bool:
+            return all(abs(idx - other) >= 1 for other, _ in chosen)
+
+        # High motion/detail peak.
+        for idx, _ in reversed(ranked):
+            if non_overlapping(idx):
+                chosen.append((idx, "high-motion"))
+                break
+        # Quiet / dark valley.
+        if len(chosen) < count:
+            for idx, _ in ranked:
+                if non_overlapping(idx):
+                    chosen.append((idx, "quiet-dark"))
+                    break
+        # Representative median window.
+        if len(chosen) < count:
+            median_size = statistics.median(val for _, val in ranked)
+            for idx, _ in sorted(ranked, key=lambda kv: abs(kv[1] - median_size)):
+                if non_overlapping(idx):
+                    chosen.append((idx, "representative"))
+                    break
+        if chosen:
+            return [
+                (round(min(max(0.0, duration - sample_seconds), idx * sample_seconds), 2), role)
+                for idx, role in chosen[:count]
+            ]
+
+    # Fallback: evenly spaced representative points.
+    max_start = max(0.0, duration - sample_seconds)
+    fractions = (
+        [0.15, 0.5, 0.8][:count] if count <= 3 else [i / max(1, count - 1) for i in range(count)]
+    )
+    roles = ["high-motion", "representative", "quiet-dark"]
+    return [(round(max_start * frac, 2), roles[i % len(roles)]) for i, frac in enumerate(fractions)]
+
+
+def suggest_scenes(
+    paths: list[Path],
+    *,
+    count: int = 3,
+    sample_seconds: float = 5.0,
+    ffmpeg: str = "ffmpeg",
+    ffprobe: str = "ffprobe",
+) -> list[dict[str, Any]]:
+    """Suggest up to `count` non-overlapping sample intervals with small JPEG thumbnails."""
+    sources = _expand_sources(paths)
+    count = max(1, min(6, int(count)))
+    sample_seconds = max(0.5, min(60.0, float(sample_seconds)))
+    suggestions: list[dict[str, Any]] = []
+
+    if len(sources) == 1:
+        src = sources[0]
+        info = core.probe(src, ffprobe)
+        video = core.primary(info)
+        duration = float(info.get("format", {}).get("duration") or 0.0)
+        length = min(sample_seconds, max(0.2, duration - 0.05)) if duration > 0 else sample_seconds
+        picks = _pick_starts_from_packets(ffprobe, src, duration, length, count)
+        for i, (start, role) in enumerate(picks, 1):
+            suggestions.append(
+                {
+                    "id": f"scene-{i}",
+                    "path": str(src),
+                    "label": f"{src.name} ({role})",
+                    "role": role,
+                    "start": start,
+                    "seconds": round(length, 2),
+                    "duration": round(duration, 2),
+                    "pix_fmt": video.get("pix_fmt", "unknown"),
+                    "thumbnail": _thumbnail_data_url(ffmpeg, src, start),
+                }
+            )
+        return suggestions
+
+    per_clip = max(1, math.ceil(count / len(sources)))
+    for src in sources:
+        if len(suggestions) >= count:
+            break
+        info = core.probe(src, ffprobe)
+        video = core.primary(info)
+        duration = float(info.get("format", {}).get("duration") or 0.0)
+        length = min(sample_seconds, max(0.2, duration - 0.05)) if duration > 0 else sample_seconds
+        take = min(per_clip, count - len(suggestions))
+        picks = _pick_starts_from_packets(ffprobe, src, duration, length, take)
+        for start, role in picks:
+            suggestions.append(
+                {
+                    "id": f"scene-{len(suggestions) + 1}",
+                    "path": str(src),
+                    "label": f"{src.name} ({role})",
+                    "role": role,
+                    "start": start,
+                    "seconds": round(length, 2),
+                    "duration": round(duration, 2),
+                    "pix_fmt": video.get("pix_fmt", "unknown"),
+                    "thumbnail": _thumbnail_data_url(ffmpeg, src, start),
+                }
+            )
+    return suggestions
+
+
+def _config_key(trial: dict[str, Any]) -> tuple[str, str, str, int]:
+    return (
+        trial.get("variant", "legacy"),
+        trial["encoder"],
+        trial.get("effort", "balanced"),
+        int(trial["quality"]),
+    )
+
+
+def _frontier_keys(rows: list[dict[str, Any]]) -> set[tuple[str, str, str, int]]:
+    return {
+        _config_key(row)
+        for row in rows
+        if not any(
+            other["variant"] == row["variant"]
+            and other["sample"] == row["sample"]
+            and other["bytes"] <= row["bytes"]
+            and other["encode_seconds"] <= row["encode_seconds"]
+            and other["vmaf"] >= row["vmaf"]
+            and (
+                other["bytes"] < row["bytes"]
+                or other["encode_seconds"] < row["encode_seconds"]
+                or other["vmaf"] > row["vmaf"]
+            )
+            for other in rows
+        )
+    }
+
+
+def _aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
+    tuning_samples = [s for s in result.get("samples", []) if s.get("stage", "tuning") == "tuning"]
+    sample_map = {s["id"]: s for s in tuning_samples}
+    groups: dict[tuple[str, str, str, int], dict[str, dict[str, Any]]] = {}
+    for trial in result.get("trials", []):
+        if trial.get("stage", "tuning") != "tuning":
+            continue
+        if trial["sample"] not in sample_map:
+            continue
+        groups.setdefault(_config_key(trial), {})[trial["sample"]] = trial
+    rows: list[dict[str, Any]] = []
+    for (variant, encoder, effort, quality), by_sample in groups.items():
+        trials = list(by_sample.values())
+        seconds = sum(sample_map[sid]["seconds"] for sid in by_sample)
+        total_bytes = sum(t["bytes"] for t in trials)
+        total_encode = sum(t["encode_seconds"] for t in trials)
+        min_vmaf = min(t["vmaf"] for t in trials)
+        p5_vals = [t["vmaf_p5"] for t in trials if t.get("vmaf_p5") is not None]
+        ssim_vals = [t["ssim"] for t in trials if t.get("ssim") is not None]
+        validation = [
+            t
+            for t in result.get("trials", [])
+            if t.get("stage") == "validation"
+            and t.get("variant") == variant
+            and t["encoder"] == encoder
+            and t.get("effort", "balanced") == effort
+            and int(t["quality"]) == quality
+        ]
+        val_req = int(result.get("validation_required", 0))
+        shortlisted = next(
+            (
+                c
+                for c in result.get("validation_shortlist", [])
+                if c.get("variant") == variant
+                and c.get("encoder") == encoder
+                and c.get("effort", "balanced") == effort
+                and int(c.get("quality", -1)) == quality
+            ),
+            None,
+        )
+        if (
+            shortlisted
+            and shortlisted.get("evidence_status") == "validated"
+            and val_req > 0
+            and len(validation) >= val_req
+        ):
+            evidence_status = "validated"
+        elif shortlisted and shortlisted.get("evidence_status") == "failed":
+            evidence_status = "failed"
+        else:
+            evidence_status = "measured starting point"
+        rows.append(
+            {
+                "variant": variant,
+                "variant_label": trials[0].get("variant_label", variant),
+                "encoder": encoder,
+                "codec": SPECS[encoder][0],
+                "effort": effort,
+                "quality": quality,
+                "resolution": trials[0].get("resolution", "original"),
+                "pixel_format": trials[0].get("pixel_format", "source"),
+                "complete": len(by_sample) == len(tuning_samples) and bool(tuning_samples),
+                "coverage": len(by_sample),
+                "expected": len(tuning_samples),
+                "sample_seconds": seconds,
+                "bytes": total_bytes,
+                "encode_seconds": total_encode,
+                "video_bytes_per_second": total_bytes / seconds if seconds > 0 else None,
+                "encode_seconds_per_second": total_encode / seconds if seconds > 0 else None,
+                "vmaf": min_vmaf,
+                "vmaf_p5": min(p5_vals) if p5_vals else None,
+                "ssim": min(ssim_vals) if ssim_vals else None,
+                "validation_coverage": len(validation),
+                "validation_expected": val_req,
+                "validation_vmaf": min(t["vmaf"] for t in validation) if validation else None,
+                "evidence_status": evidence_status,
+                "trials": trials,
+            }
+        )
+    return rows
+
+
+def _make_slot_preset(
+    result: dict[str, Any], row: dict[str, Any], slot: dict[str, Any], met_tier: bool
+) -> dict[str, Any]:
+    config = result["config"]
+    variant = next(
+        (v for v in format_variants(config) if v["id"] == row["variant"]),
+        {
+            "id": row["variant"],
+            "label": row["variant_label"],
+            "pixel_format": row["pixel_format"],
+            "resolution": row["resolution"],
+        },
+    )
+    settings: dict[str, Any] = {
+        "version": 2,
+        "type": "archive-settings",
+        "encoder": row["encoder"],
+        "quality": int(row["quality"]),
+        "pixel_format": "source" if variant["pixel_format"] == "source" else row["pixel_format"],
+        "resolution": row["resolution"],
+        "variant": variant["id"],
+        "variant_label": variant["label"],
+        "measured_pixel_format": row["pixel_format"],
+        "measured_width": row["trials"][0].get("width"),
+        "measured_height": row["trials"][0].get("height"),
+        "minimum_saving": 0.1,
+        "audio_mode": config.get("audio_mode", "copy"),
+        "drop_audio_tracks": config.get("drop_audio_tracks", []),
+        "audio_kbps_per_channel": config.get("audio_kbps_per_channel", 192),
+        "subtitles": config.get("subtitles", "copy"),
+        "attachments": config.get("attachments", "copy"),
+        "metadata": config.get("metadata", "copy"),
+        "benchmark_identity": result.get("identity"),
+        "source_sample": row["trials"][0]["sample"],
+        "vmaf": row["vmaf"],
+        "evidence_status": row["evidence_status"],
+        "validated": row["evidence_status"] == "validated",
+    }
+    if row["effort"] != "balanced":
+        settings["effort"] = row["effort"]
+
+    codec = SPECS[row["encoder"]][0].upper()
+    hardware = (
+        "CPU"
+        if not is_hardware_encoder(row["encoder"])
+        else row["encoder"].rsplit("_", 1)[-1].upper()
+    )
+    effort_tag = f", {row['effort']}" if row["effort"] != "balanced" else ""
+    tier_note = (
+        f"Meets VMAF {slot['target_vmaf']:.0f} target on measured samples."
+        if met_tier
+        else f"Best available fallback (did not reach VMAF {slot['target_vmaf']:.0f} target on measured samples)."
+    )
+    name = f"{slot['label']} ({codec} / {row['encoder']} q{row['quality']}{effort_tag})"
+    description = (
+        f"{codec} via {row['encoder']} ({hardware}{effort_tag}), Q{row['quality']}, "
+        f"measured weakest VMAF {row['vmaf']:.2f}. {tier_note} "
+        f"Evidence: {row['evidence_status']}; visual review remains separate."
+    )
+    preset = make_preset(settings, name=name, description=description)
+    env = result.get("environment", {})
+    preset["scope"]["environment"] = {
+        k: env[k] for k in ("platform", "cpu", "logical_cpus", "gpu_names") if k in env
+    }
+    for tool_name in ("ffmpeg", "ffprobe"):
+        if tool_name in result.get("tools", {}):
+            preset["scope"]["environment"][tool_name] = result["tools"][tool_name]
+    tuning_samples = [s for s in result.get("samples", []) if s.get("stage", "tuning") == "tuning"]
+    preset["scope"]["footage"] = [
+        {
+            k: s["video"][k]
+            for k in (
+                "width",
+                "height",
+                "pix_fmt",
+                "fps",
+                "color_space",
+                "color_transfer",
+                "color_primaries",
+            )
+            if k in s.get("video", {}) and s["video"][k] is not None
+        }
+        for s in tuning_samples
+    ]
+    preset["evidence"]["benchmark_identity"] = result.get("identity")
+    preset["evidence"]["measurement_status"] = row["evidence_status"]
+    preset["evidence"]["visual_status"] = "unreviewed"
+    preset["evidence"]["estimates"] = {
+        "basis": "measured" if row["sample_seconds"] > 0 else "unknown",
+        "video_bytes_per_second": row["video_bytes_per_second"],
+        "encode_seconds_per_second": row["encode_seconds_per_second"],
+        "coverage": [
+            {
+                "source_id": s.get("source_id", s["id"]),
+                "seconds": s["seconds"],
+                "source_seconds": s.get("source_seconds"),
+            }
+            for s in tuning_samples
+            if any(t["sample"] == s["id"] for t in row["trials"])
+        ],
+        "exclusions": ["retained streams", "verification", "untested footage"],
+    }
+    return preset
+
+
+def _select_pack_slots(result: dict[str, Any], rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    complete_rows = [r for r in rows if r["complete"]]
+    pool = complete_rows if complete_rows else rows
+    if not pool:
+        return []
+    slots: list[dict[str, Any]] = []
+    min_bytes = max(1.0, min(r["bytes"] for r in pool))
+    min_time = max(0.001, min(r["encode_seconds"] for r in pool))
+    for slot in PACK_SLOTS:
+        target = slot["target_vmaf"]
+        qualifying = [r for r in pool if r["vmaf"] >= target]
+        met_tier = bool(qualifying)
+        candidates_pool = qualifying if qualifying else pool
+        if slot["id"] == "max_quality":
+            chosen = (
+                min(candidates_pool, key=lambda r: (r["bytes"], r["encode_seconds"], r["encoder"]))
+                if met_tier
+                else max(candidates_pool, key=lambda r: (r["vmaf"], -r["bytes"]))
+            )
+        elif slot["id"] == "balanced":
+            chosen = (
+                min(
+                    candidates_pool,
+                    key=lambda r: (
+                        (r["bytes"] / min_bytes) * (max(0.001, r["encode_seconds"]) / min_time),
+                        -r["vmaf"],
+                    ),
+                )
+                if met_tier
+                else min(candidates_pool, key=lambda r: (abs(r["vmaf"] - target), r["bytes"]))
+            )
+        elif slot["id"] == "smallest":
+            chosen = min(
+                candidates_pool, key=lambda r: (r["bytes"], -r["vmaf"], r["encode_seconds"])
+            )
+        else:  # fastest
+            chosen = min(
+                candidates_pool, key=lambda r: (r["encode_seconds"], r["bytes"], -r["vmaf"])
+            )
+
+        preset = _make_slot_preset(result, chosen, slot, met_tier)
+        orig_bps = statistics.mean(
+            [s["original_bps"] for s in result.get("samples", []) if s.get("original_bps", 0) > 0]
+            or [0.0]
+        )
+        est_saving = None
+        if orig_bps > 0 and chosen["video_bytes_per_second"] is not None:
+            est_saving = round((1.0 - (chosen["video_bytes_per_second"] * 8) / orig_bps) * 100, 1)
+        slots.append(
+            {
+                "id": slot["id"],
+                "label": slot["label"],
+                "description": slot["description"],
+                "target_vmaf": target,
+                "met_tier": met_tier,
+                "variant": chosen["variant"],
+                "variant_label": chosen["variant_label"],
+                "encoder": chosen["encoder"],
+                "codec": chosen["codec"],
+                "hardware": is_hardware_encoder(chosen["encoder"]),
+                "effort": chosen["effort"],
+                "quality": chosen["quality"],
+                "pixel_format": chosen["pixel_format"],
+                "resolution": chosen["resolution"],
+                "vmaf": round(chosen["vmaf"], 2),
+                "vmaf_p5": round(chosen["vmaf_p5"], 2) if chosen["vmaf_p5"] is not None else None,
+                "ssim": round(chosen["ssim"], 4) if chosen["ssim"] is not None else None,
+                "bytes": chosen["bytes"],
+                "encode_seconds": round(chosen["encode_seconds"], 3),
+                "video_bytes_per_second": chosen["video_bytes_per_second"],
+                "encode_seconds_per_second": chosen["encode_seconds_per_second"],
+                "estimated_saving_percent": est_saving,
+                "evidence_status": chosen["evidence_status"],
+                "complete": chosen["complete"],
+                "note": (
+                    f"Meets VMAF {target:.0f}"
+                    if met_tier
+                    else f"Did not reach VMAF {target:.0f}; closest measured fallback"
+                ),
+                "preset": preset,
+            }
+        )
+    return slots
+
+
+def build_preset_pack(result: dict[str, Any]) -> dict[str, Any]:
+    """Build 4-slot goal-based Preset Packs per variant and overall from benchmark results."""
+    rows = _aggregate_configs(result)
+    by_variant: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_variant.setdefault(row["variant"], []).append(row)
+    variant_packs = {
+        variant: _select_pack_slots(result, vrows) for variant, vrows in by_variant.items()
+    }
+    return {
+        "version": 1,
+        "depth": result.get("config", {}).get("depth", "custom"),
+        "benchmark_identity": result.get("identity"),
+        "slots": _select_pack_slots(result, rows),
+        "variants": variant_packs,
+    }
+
+
+def _slug(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", value.casefold()).strip("-") or "preset"
+
+
+def save_pack_to_library(
+    pack: dict[str, Any],
+    library_dir: Path,
+    *,
+    slots: list[str] | None = None,
+    variant: str | None = None,
+    overwrite: bool = False,
+) -> list[dict[str, Any]]:
+    """Validate and write selected Preset Pack slots as portable archive-preset JSON files."""
+    dest_dir = safe(library_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    source_slots = pack.get("variants", {}).get(variant, []) if variant else pack.get("slots", [])
+    wanted = set(slots) if slots else None
+    saved: list[dict[str, Any]] = []
+    for slot in source_slots:
+        if wanted is not None and slot["id"] not in wanted:
+            continue
+        preset = slot["preset"]
+        resolve_settings(preset)
+        effort = slot.get("effort", "balanced")
+        effort_part = f"-{_slug(effort)}" if effort != "balanced" else ""
+        variant_part = (
+            f"-{_slug(slot['variant'])}"
+            if slot.get("variant") not in (None, "match-source", "legacy")
+            else ""
+        )
+        stem = f"{_slug(slot['id'])}{variant_part}-{_slug(slot['encoder'])}{effort_part}-q{int(slot['quality'])}"
+        path = dest_dir / f"{stem}.json"
+        if not overwrite and path.exists():
+            suffix_num = 2
+            while (dest_dir / f"{stem}-{suffix_num}.json").exists():
+                suffix_num += 1
+            path = dest_dir / f"{stem}-{suffix_num}.json"
+        core.save(path, preset)
+        saved.append(
+            {"id": slot["id"], "label": slot["label"], "name": preset["name"], "path": str(path)}
+        )
+    return saved
+
+
+def _measure_trial(
+    *,
+    result: dict[str, Any],
+    output: Path,
+    cache_dir: Path,
+    sample_id: str,
+    sample: dict[str, Any],
+    video: dict[str, Any],
+    reference: Path,
+    ref_sha: str,
+    variant: dict[str, Any],
+    target: dict[str, Any],
+    encoder: str,
+    effort: str,
+    quality: int,
+    stage: str,
+    subsample: int,
+    include_ssim: bool,
+    count_frames: bool,
+    hardware: dict[str, Any],
+    work_end: float,
+    emit: Callable[[dict[str, Any]], None],
+) -> dict[str, Any]:
+    ffmpeg = result["config"].get("ffmpeg", "ffmpeg")
+    ffprobe = result["config"].get("ffprobe", "ffprobe")
+    source_path = Path(sample["path"]).resolve()
+    effort_tag = f"-{effort}" if effort != "balanced" else ""
+    trial_id = f"{variant['id']}-{stage}-{sample_id}-{encoder}{effort_tag}-q{quality}"
+    directory = output / variant["id"] / sample_id / f"{encoder}-{effort}-q{quality}"
+    directory.mkdir(parents=True, exist_ok=True)
+    encoded = directory / "encoded.mkv"
+    temporary = directory / "encoded.partial.mkv"
+    base_key = _cache_base_key(
+        ref_sha=ref_sha,
+        target=target,
+        encoder=encoder,
+        effort=effort,
+        quality=quality,
+        tools=result["tools"],
+        environment=result["environment"],
+    )
+
+    # 1. Check existing trial in this run (for in-place depth upgrades).
+    existing = next(
+        (
+            t
+            for t in result["trials"]
+            if t.get("stage", "tuning") == stage
+            and t.get("variant") == variant["id"]
+            and t["sample"] == sample_id
+            and t["encoder"] == encoder
+            and t.get("effort", "balanced") == effort
+            and int(t["quality"]) == quality
+        ),
+        None,
+    )
+    if existing is not None:
+        existing_sub = int(existing.get("subsample", 1))
+        existing_ssim = existing.get("ssim") is not None
+        if (
+            Path(existing["output"]).is_file()
+            and core.digest(Path(existing["output"])) == existing["sha256"]
+        ):
+            if existing_sub <= subsample and (existing_ssim or not include_ssim):
+                return existing
+            # Reuse verified encode, only re-score at higher precision!
+            emit(
+                {
+                    "type": "progress",
+                    "stage": "rescoring",
+                    "trial_id": trial_id,
+                    "reused_encode": True,
+                }
+            )
+            scoring_start = time.monotonic()
+            threads = result.get("scoring_threads", os.cpu_count() or 1)
+            measured = core.score(
+                ffmpeg,
+                Path(existing["output"]),
+                reference,
+                video,
+                target["pix_fmt"],
+                directory,
+                subsample,
+                max(1.0, work_end - time.monotonic()),
+                ffprobe,
+                threads=threads,
+                include_ssim=include_ssim,
+                count_frames=count_frames,
+            )
+            scoring_seconds = time.monotonic() - scoring_start
+            existing.update(
+                **measured,
+                subsample=subsample,
+                scoring_seconds=scoring_seconds,
+                reused_encode=True,
+                cache_hit="upgrade-rescore",
+            )
+            _write_cache(
+                cache_dir,
+                base_key,
+                subsample,
+                include_ssim,
+                {
+                    "sha256": existing["sha256"],
+                    "bytes": existing["bytes"],
+                    "encode_seconds": existing["encode_seconds"],
+                    "timings": existing.get("timings", [existing["encode_seconds"]]),
+                    "preview": existing.get("preview", ""),
+                    "output": existing["output"],
+                    "scoring_seconds": scoring_seconds,
+                    **measured,
+                },
+            )
+            emit({"type": "trial", "trial": existing, "cache_hit": "upgrade-rescore"})
+            return existing
+
+    # 2. Check cross-run content-addressed cache.
+    cached = _lookup_cache(cache_dir, base_key, subsample, include_ssim)
+    if cached is not None:
+        cached_out = Path(cached["output"]) if cached.get("output") else None
+        if (
+            cached_out is not None
+            and cached_out.is_file()
+            and core.digest(cached_out) == cached["sha256"]
+        ):
+            if cached_out.resolve() != encoded.resolve():
+                shutil.copy2(cached_out, encoded)
+            trial = {
+                "id": trial_id,
+                "sample": sample_id,
+                "variant": variant["id"],
+                "variant_label": variant["label"],
+                "encoder": encoder,
+                "effort": effort,
+                "quality": quality,
+                "stage": stage,
+                "pixel_format": target["pix_fmt"],
+                "width": target["width"],
+                "height": target["height"],
+                "resolution": variant["resolution"],
+                "output": str(encoded),
+                "sha256": cached["sha256"],
+                "bytes": cached["bytes"],
+                "encode_seconds": cached["encode_seconds"],
+                "timings": cached.get("timings", [cached["encode_seconds"]]),
+                "preparation_seconds": 0.0,
+                "scoring_seconds": cached.get("scoring_seconds", 0.0),
+                "subsample": cached.get("subsample", subsample),
+                "preview": cached.get("preview", ""),
+                "cache_hit": "cache",
+                "vmaf": cached["vmaf"],
+                "vmaf_p5": cached["vmaf_p5"],
+                "ssim": cached.get("ssim"),
+                "vmaf_frames": cached.get("vmaf_frames", []),
+            }
+            trial["work_seconds"] = 0.0
+            result["trials"].append(trial)
+            emit({"type": "trial", "trial": trial, "cache_hit": "cache"})
+            return trial
+
+    # 3. Fresh encode + validate + score.
+    tick = time.monotonic()
+    emit(
+        {
+            "type": "progress",
+            "stage": "encode",
+            "trial_id": trial_id,
+            "encoder": encoder,
+            "effort": effort,
+            "quality": quality,
+        }
+    )
+    encode_start = time.monotonic()
+    core.run(
+        core.encode_args(
+            ffmpeg,
+            source_path,
+            sample["start"],
+            video["frames"],
+            temporary,
+            encoder,
+            quality,
+            target["pix_fmt"],
+            video,
+            target,
+            hardware,
+            effort=effort,
+        ),
+        max(1.0, work_end - time.monotonic()),
+    )
+    encode_seconds = time.monotonic() - encode_start
+    core.validate_output(temporary, target, encoder, target["pix_fmt"], ffprobe)
+
+    emit({"type": "progress", "stage": "scoring", "trial_id": trial_id, "subsample": subsample})
+    scoring_start = time.monotonic()
+    threads = result.get("scoring_threads", os.cpu_count() or 1)
+    result.setdefault("scoring_threads", threads)
+    measured = core.score(
+        ffmpeg,
+        temporary,
+        reference,
+        video,
+        target["pix_fmt"],
+        directory,
+        subsample,
+        max(1.0, work_end - time.monotonic()),
+        ffprobe,
+        threads=threads,
+        include_ssim=include_ssim,
+        count_frames=count_frames,
+    )
+    scoring_seconds = time.monotonic() - scoring_start
+    temporary.replace(encoded)
+    sha256 = core.digest(encoded)
+    preview_url = core.preview(ffmpeg, encoded, directory / "preview.jpg")
+    trial = {
+        "id": trial_id,
+        "sample": sample_id,
+        "variant": variant["id"],
+        "variant_label": variant["label"],
+        "encoder": encoder,
+        "effort": effort,
+        "quality": quality,
+        "stage": stage,
+        "pixel_format": target["pix_fmt"],
+        "width": target["width"],
+        "height": target["height"],
+        "resolution": variant["resolution"],
+        "output": str(encoded),
+        "sha256": sha256,
+        "bytes": encoded.stat().st_size,
+        "encode_seconds": encode_seconds,
+        "timings": [encode_seconds],
+        "preparation_seconds": max(0.0, encode_start - tick),
+        "scoring_seconds": scoring_seconds,
+        "scoring_threads": threads,
+        "subsample": subsample,
+        "preview": preview_url,
+        "cache_hit": "miss",
+        "work_seconds": time.monotonic() - tick,
+        **measured,
+    }
+    result["trials"].append(trial)
+    _write_cache(
+        cache_dir,
+        base_key,
+        subsample,
+        include_ssim,
+        {
+            "sha256": sha256,
+            "bytes": trial["bytes"],
+            "encode_seconds": encode_seconds,
+            "timings": trial["timings"],
+            "preview": preview_url,
+            "output": str(encoded),
+            "scoring_seconds": scoring_seconds,
+            **measured,
+        },
+    )
+    emit({"type": "trial", "trial": trial, "cache_hit": "miss"})
+    return trial
+
+
+def run_progressive(
+    config: dict[str, Any],
+    output: Path,
+    *,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Run or upgrade a progressive benchmark inside one reusable output directory."""
+    started = time.monotonic()
+    depth_name = str(config.get("depth", "quick"))
+    if depth_name not in DEPTHS:
+        raise ValueError(f"Unsupported depth: {depth_name}. Choose from {', '.join(DEPTH_ORDER)}")
+    depth = DEPTHS[depth_name]
+    budget_minutes = float(config.get("budget_minutes", depth["budget_minutes"]))
+    if not 0 < budget_minutes < float("inf"):
+        raise ValueError("Set a positive finite time budget")
+    budget_seconds = budget_minutes * 60
+    output = output.resolve()
+    sources_cfg = list(config.get("samples", []))
+    if not sources_cfg:
+        raise ValueError("Select at least one sample")
+    if any(Path(s["path"]).resolve().is_relative_to(output) for s in sources_cfg):
+        raise ValueError("Run output folder contains a selected source")
+    output.mkdir(parents=True, exist_ok=True)
+    cache_root = _default_cache_dir(cache_dir)
+
+    def emit(event: dict[str, Any]) -> None:
+        if on_event is not None:
+            on_event({**event, "elapsed_seconds": round(time.monotonic() - started, 2)})
+
+    def stopped() -> bool:
+        return stop_requested() if stop_requested is not None else False
+
+    with core.locked(output):
+        end = started + budget_seconds
+        reserve = min(45.0, budget_seconds * 0.12)
+        work_end = end - reserve
+        token = deadline.set(work_end)
+        result_path = output / "results.json"
+        progress_path = output / "progress.json"
+        ffmpeg = config.get("ffmpeg", "ffmpeg")
+        ffprobe = config.get("ffprobe", "ffprobe")
+
+        normalized_config = {
+            **config,
+            "version": 1,
+            "strategy": "progressive",
+            "mode": "thorough" if depth_name == "thorough" else "quick",
+            "profile": config.get("profile", "compact"),
+            "depth": depth_name,
+            "budget_minutes": budget_minutes,
+            "subsample": depth["subsample"],
+            "include_ssim": depth["include_ssim"],
+            "count_frames": depth["count_frames"],
+            "variants": format_variants(config),
+            "efforts": list(config.get("efforts") or depth["efforts"]),
+            "predict_targets": list(config.get("predict_targets", depth["predict_targets"])),
+            "target_vmafs": list(config.get("predict_targets", depth["predict_targets"])) or [93.0],
+        }
+        for effort in normalized_config["efforts"]:
+            if effort not in EFFORTS:
+                raise ValueError(f"Unsupported effort profile: {effort}")
+
+        result: dict[str, Any]
+        if result_path.exists():
+            existing_result = json.loads(result_path.read_text(encoding="utf-8"))
+            if existing_result.get("strategy") != "progressive":
+                raise ValueError(
+                    "Existing run folder uses a different strategy; choose a new output folder"
+                )
+            result = existing_result
+            result["config"] = normalized_config
+            result["status"] = "running"
+        else:
+            result = {
+                "version": 1,
+                "identity": None,
+                "config": normalized_config,
+                "tools": {},
+                "environment": {},
+                "samples": [],
+                "trials": [],
+                "screening": [],
+                "skipped": [],
+                "status": "running",
+                "strategy": "progressive",
+                "depth_history": [],
+                "validation_status": "not requested; measured starting points",
+                "timing_scope": "Sequential measured encodes; fast source fingerprint + lossless reference SHA-256 verification.",
+                "budget_scope": "wall clock including preparation, scoring, preset pack and report",
+            }
+
+        def publish(stage: str, **details: Any) -> None:
+            payload = {
+                "status": result["status"],
+                "stage": stage,
+                "depth": depth_name,
+                "completed_trials": len(result["trials"]),
+                "skipped_count": len(result["skipped"]),
+                "elapsed_seconds": round(time.monotonic() - started, 2),
+                "remaining_seconds": round(max(0.0, end - time.monotonic()), 2),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                **details,
+            }
+            core.save(progress_path, payload)
+            core.save(result_path, result)
+            emit({"type": "progress", **payload})
+
+        try:
+            publish("initialization")
+            versions = core.toolchain(ffmpeg, ffprobe)
+            source_fps: dict[str, str] = {}
+            for sample in sources_cfg:
+                src_path = Path(sample["path"]).resolve()
+                if str(src_path) not in source_fps:
+                    source_fps[str(src_path)] = fast_source_fingerprint(src_path)
+
+            hardware = inventory(ffmpeg, ffprobe)
+            environment = core.machine(hardware)
+            if result.get("tools") and result["tools"] != versions:
+                raise ValueError("Toolchain changed since prior run; choose a new output folder")
+            if result.get("environment") and result["environment"] != environment:
+                raise ValueError(
+                    "Machine/hardware changed since prior run; choose a new output folder"
+                )
+            prior_sources = result.get("source_fingerprints", {})
+            for src_key, fp in source_fps.items():
+                if src_key in prior_sources and prior_sources[src_key] != fp:
+                    raise ValueError(
+                        "Source footage changed since prior run; choose a new output folder"
+                    )
+
+            identity = core.fingerprint(
+                {
+                    "strategy": "progressive",
+                    "sources": source_fps,
+                    "tools": versions,
+                    "environment": environment,
+                    "adapters": SPECS,
+                    "samples": [
+                        {k: s[k] for k in ("path", "start", "seconds") if k in s}
+                        for s in sources_cfg
+                    ],
+                }
+            )
+            result.update(
+                identity=identity,
+                tools=versions,
+                environment=environment,
+                source_fingerprints={**prior_sources, **source_fps},
+            )
+            if depth_name not in result.setdefault("depth_history", []):
+                result["depth_history"].append(depth_name)
+
+            # Determine encoders (hardware first).
+            requested_encoders = config.get("encoders") or hardware["configured"]
+            unknown_enc = [e for e in requested_encoders if e not in SPECS]
+            if unknown_enc:
+                raise ValueError(f"Unsupported encoder(s): {unknown_enc}")
+            encoders = sorted(dict.fromkeys(requested_encoders), key=_encoder_sort_key)
+            variants = normalized_config["variants"]
+
+            # Prepare tuning samples & lossless references.
+            publish("preparation")
+            contexts: dict[str, dict[str, Any]] = {}
+            references: dict[str, tuple[Path, str]] = {}
+            source_id_map = {
+                k: f"source-{i + 1}" for i, k in enumerate(result["source_fingerprints"])
+            }
+            for idx, sample in enumerate(sources_cfg, 1):
+                if stopped() or time.monotonic() >= work_end:
+                    break
+                sample_id = f"sample-{idx}"
+                src_path = Path(sample["path"]).resolve()
+                video = core.inspect_source(
+                    src_path, float(sample["start"]), float(sample["seconds"]), ffprobe
+                )
+                ref_dir = output / sample_id
+                ref_path = core.sample_reference(
+                    ref_dir,
+                    src_path,
+                    float(sample["start"]),
+                    video,
+                    ffmpeg,
+                    max(1.0, work_end - time.monotonic()),
+                )
+                ref_sha = core.reference_sha(ref_path)
+                if ref_sha is None:
+                    raise ValueError(f"Reference verification failed for {sample_id}")
+                contexts[sample_id] = video
+                references[sample_id] = (ref_path, ref_sha)
+                if not any(s["id"] == sample_id for s in result["samples"]):
+                    result["samples"].append(
+                        {
+                            "id": sample_id,
+                            "source_id": source_id_map[str(src_path)],
+                            "source_seconds": video["duration"],
+                            "stage": "tuning",
+                            "label": sample.get("label", src_path.name),
+                            "start": float(sample["start"]),
+                            "seconds": video["frames"] / float(Fraction(video["fps"])),
+                            "video": video,
+                            "original_bps": float(video.get("bit_rate", 0)),
+                            "preview": core.preview(ffmpeg, ref_path, ref_dir / "original.jpg"),
+                        }
+                    )
+
+            # Bounded capability checks (hardware first).
+            publish("capability checks")
+            cap_config = {
+                **normalized_config,
+                "strategy": "fixed",
+                "encoders": encoders,
+                "fixed_settings": {e: [SPECS[e][1]] for e in encoders},
+            }
+            caps = availability(
+                cap_config,
+                seconds=min(30.0, max(1.0, work_end - time.monotonic())),
+                hardware=hardware,
+            )
+            result["capabilities"] = caps
+            unsupported_pairs = {
+                (r["variant"], r["encoder"])
+                for r in caps.get("checks", [])
+                if r.get("status") == "unsupported"
+            }
+
+            subsample = int(depth["subsample"])
+            include_ssim = bool(depth["include_ssim"])
+            count_frames = bool(depth["count_frames"])
+            active_sample_ids = list(contexts.keys())
+            first_sample = active_sample_ids[0] if active_sample_ids else None
+            blocked: set[tuple[str, str]] = set(unsupported_pairs)
+
+            for variant, encoder in ((v["id"], e) for v in variants for e in encoders):
+                if (variant, encoder) in unsupported_pairs:
+                    reason = next(
+                        (
+                            r.get("reason", "Unsupported format")
+                            for r in caps.get("checks", [])
+                            if r["variant"] == variant
+                            and r["encoder"] == encoder
+                            and r["status"] == "unsupported"
+                        ),
+                        "Unsupported format",
+                    )
+                    if not any(
+                        s.get("variant") == variant
+                        and s.get("encoder") == encoder
+                        and s.get("stage") == "capability"
+                        for s in result["skipped"]
+                    ):
+                        entry = {
+                            "stage": "capability",
+                            "variant": variant,
+                            "encoder": encoder,
+                            "reason": reason,
+                        }
+                        result["skipped"].append(entry)
+                        emit({"type": "skipped", **entry})
+
+            def attempt_trial(
+                sample_id: str,
+                variant: dict[str, Any],
+                encoder: str,
+                effort: str,
+                quality: int,
+                stage: str = "tuning",
+            ) -> bool:
+                if stopped() or time.monotonic() >= work_end:
+                    return False
+                if (variant["id"], encoder) in blocked and stage == "tuning":
+                    return False
+                video = contexts[sample_id]
+                sample = sources_cfg[int(sample_id.split("-")[-1]) - 1]
+                ref_path, ref_sha = references[sample_id]
+                try:
+                    target = output_video(video, {**variant, "encoder": encoder})
+                    _measure_trial(
+                        result=result,
+                        output=output,
+                        cache_dir=cache_root,
+                        sample_id=sample_id,
+                        sample=sample,
+                        video=video,
+                        reference=ref_path,
+                        ref_sha=ref_sha,
+                        variant=variant,
+                        target=target,
+                        encoder=encoder,
+                        effort=effort,
+                        quality=quality,
+                        stage=stage,
+                        subsample=subsample,
+                        include_ssim=include_ssim,
+                        count_frames=count_frames,
+                        hardware=hardware,
+                        work_end=work_end,
+                        emit=emit,
+                    )
+                    core.save(result_path, result)
+                    return True
+                except subprocess.TimeoutExpired:
+                    return False
+                except (ValueError, RuntimeError) as error:
+                    entry = {
+                        "stage": stage,
+                        "sample": sample_id,
+                        "variant": variant["id"],
+                        "encoder": encoder,
+                        "effort": effort,
+                        "quality": quality,
+                        "reason": str(error),
+                    }
+                    result["skipped"].append(entry)
+                    emit({"type": "skipped", **entry})
+                    if "preserve requested" in str(error) or "No capable devices" in str(error):
+                        blocked.add((variant["id"], encoder))
+                    return False
+
+            # Phase A: Spaced anchor encodes on first scene (balanced effort, hardware first).
+            if first_sample is not None:
+                publish("anchors")
+                for position in range(int(depth["anchors_per_encoder"])):
+                    if stopped() or time.monotonic() >= work_end:
+                        break
+                    for variant in variants:
+                        for encoder in encoders:
+                            if stopped() or time.monotonic() >= work_end:
+                                break
+                            anchors = anchor_qualities(encoder, int(depth["anchors_per_encoder"]))
+                            if position < len(anchors):
+                                attempt_trial(
+                                    first_sample, variant, encoder, "balanced", anchors[position]
+                                )
+
+            # Phase B: 1-shot curve-fit predictions on first scene.
+            targets = normalized_config["predict_targets"]
+            if (
+                first_sample is not None
+                and targets
+                and not stopped()
+                and time.monotonic() < work_end
+            ):
+                publish("predictions")
+                for target_vmaf in targets:
+                    if stopped() or time.monotonic() >= work_end:
+                        break
+                    for variant in variants:
+                        for encoder in encoders:
+                            if stopped() or time.monotonic() >= work_end:
+                                break
+                            if (variant["id"], encoder) in blocked:
+                                continue
+                            points = [
+                                (int(t["quality"]), float(t["vmaf"]))
+                                for t in result["trials"]
+                                if t.get("stage", "tuning") == "tuning"
+                                and t["sample"] == first_sample
+                                and t["variant"] == variant["id"]
+                                and t["encoder"] == encoder
+                                and t.get("effort", "balanced") == "balanced"
+                            ]
+                            _, _, low, high, _ = SPECS[encoder]
+                            pred = predict_quality(
+                                points,
+                                float(target_vmaf),
+                                low,
+                                high,
+                                inverted=encoder.endswith("_videotoolbox"),
+                            )
+                            if pred is not None:
+                                attempt_trial(first_sample, variant, encoder, "balanced", pred)
+
+            # Phase C: Extra effort profiles on frontier/winning encoders only.
+            extra_efforts = [e for e in normalized_config["efforts"] if e != "balanced"]
+            if (
+                first_sample is not None
+                and extra_efforts
+                and not stopped()
+                and time.monotonic() < work_end
+            ):
+                publish("efforts")
+                first_trials = [
+                    t
+                    for t in result["trials"]
+                    if t.get("stage", "tuning") == "tuning" and t["sample"] == first_sample
+                ]
+                frontier = _frontier_keys(first_trials)
+                winning_pairs = list(dict.fromkeys((v, e) for v, e, _, _ in frontier))
+                for variant_id, encoder in winning_pairs:
+                    if stopped() or time.monotonic() >= work_end:
+                        break
+                    variant = next((v for v in variants if v["id"] == variant_id), None)
+                    if variant is None:
+                        continue
+                    allowed = available_efforts(encoder)
+                    for effort in extra_efforts:
+                        if stopped() or time.monotonic() >= work_end:
+                            break
+                        if effort not in allowed:
+                            continue
+                        # Pick anchor from best balanced trial near VMAF 93 (or median balanced quality).
+                        balanced = [
+                            t
+                            for t in first_trials
+                            if t["variant"] == variant_id
+                            and t["encoder"] == encoder
+                            and t.get("effort", "balanced") == "balanced"
+                        ]
+                        if not balanced:
+                            continue
+                        seed_q = int(min(balanced, key=lambda t: abs(t["vmaf"] - 93.0))["quality"])
+                        attempt_trial(first_sample, variant, encoder, effort, seed_q)
+                        if targets and not stopped() and time.monotonic() < work_end:
+                            anchors = anchor_qualities(encoder, 2)
+                            second_q = next((q for q in anchors if q != seed_q), None)
+                            if second_q is not None:
+                                attempt_trial(first_sample, variant, encoder, effort, second_q)
+                            pts = [
+                                (int(t["quality"]), float(t["vmaf"]))
+                                for t in result["trials"]
+                                if t.get("stage", "tuning") == "tuning"
+                                and t["sample"] == first_sample
+                                and t["variant"] == variant_id
+                                and t["encoder"] == encoder
+                                and t.get("effort", "balanced") == effort
+                            ]
+                            _, _, low, high, _ = SPECS[encoder]
+                            pred = predict_quality(
+                                pts,
+                                93.0,
+                                low,
+                                high,
+                                inverted=encoder.endswith("_videotoolbox"),
+                            )
+                            if pred is not None:
+                                attempt_trial(first_sample, variant, encoder, effort, pred)
+
+            # Phase D: Additional scenes check scene-1 frontier configs.
+            if len(active_sample_ids) > 1 and not stopped() and time.monotonic() < work_end:
+                publish("multi_scene")
+                first_trials = [
+                    t
+                    for t in result["trials"]
+                    if t.get("stage", "tuning") == "tuning" and t["sample"] == first_sample
+                ]
+                frontier = _frontier_keys(first_trials)
+                for sample_id in active_sample_ids[1:]:
+                    for variant_id, encoder, effort, quality in sorted(frontier):
+                        if stopped() or time.monotonic() >= work_end:
+                            break
+                        variant = next((v for v in variants if v["id"] == variant_id), None)
+                        if variant is not None:
+                            attempt_trial(sample_id, variant, encoder, effort, quality)
+
+            # Phase E: Fresh holdout validation (thorough tier only).
+            if depth["validate_holdouts"] and not stopped() and time.monotonic() < work_end:
+                publish("validation")
+                durations = {
+                    str(Path(s["path"]).resolve()): float(
+                        core.probe(Path(s["path"]).resolve(), ffprobe)["format"]["duration"]
+                    )
+                    for s in sources_cfg
+                }
+                proposals = validation_sections(sources_cfg, durations)
+                if any("unavailable" in p for p in proposals):
+                    result["validation_status"] = (
+                        "unavailable: insufficient non-overlapping footage"
+                    )
+                    result["validation_required"] = 0
+                else:
+                    result["config"]["validation_samples"] = proposals
+                    result["validation_required"] = len(proposals)
+                    val_refs: dict[str, tuple[Path, str, dict[str, Any], dict[str, Any]]] = {}
+                    for vidx, section in enumerate(proposals, 1):
+                        vid = f"validation-{vidx}"
+                        vpath = Path(section["path"]).resolve()
+                        vvideo = core.inspect_source(
+                            vpath, float(section["start"]), float(section["seconds"]), ffprobe
+                        )
+                        vref_dir = output / vid
+                        vref = core.sample_reference(
+                            vref_dir,
+                            vpath,
+                            float(section["start"]),
+                            vvideo,
+                            ffmpeg,
+                            max(1.0, work_end - time.monotonic()),
+                        )
+                        vref_sha = core.reference_sha(vref)
+                        if vref_sha is None:
+                            continue
+                        val_refs[vid] = (vref, vref_sha, vvideo, section)
+                        if not any(s["id"] == vid for s in result["samples"]):
+                            result["samples"].append(
+                                {
+                                    "id": vid,
+                                    "source_id": source_id_map.get(str(vpath), vid),
+                                    "source_seconds": vvideo["duration"],
+                                    "stage": "validation",
+                                    "label": f"{vpath.name} (holdout)",
+                                    "start": float(section["start"]),
+                                    "seconds": vvideo["frames"] / float(Fraction(vvideo["fps"])),
+                                    "video": vvideo,
+                                    "original_bps": float(vvideo.get("bit_rate", 0)),
+                                    "preview": core.preview(
+                                        ffmpeg, vref, vref_dir / "original.jpg"
+                                    ),
+                                }
+                            )
+                    # Validate top balanced/pack candidates across every holdout section.
+                    tentative_pack = build_preset_pack(result)
+                    shortlist: list[dict[str, Any]] = []
+                    seen_shortlist: set[tuple[str, str, str, int]] = set()
+                    for slot in tentative_pack.get("slots", []):
+                        key = (
+                            slot["variant"],
+                            slot["encoder"],
+                            slot["effort"],
+                            int(slot["quality"]),
+                        )
+                        if key in seen_shortlist or not slot["met_tier"]:
+                            continue
+                        seen_shortlist.add(key)
+                        variant = next((v for v in variants if v["id"] == slot["variant"]), None)
+                        if variant is None:
+                            continue
+                        passed_all = True
+                        for vid, (vref, vref_sha, vvideo, section) in val_refs.items():
+                            if stopped() or time.monotonic() >= work_end:
+                                passed_all = False
+                                break
+                            try:
+                                vtarget = output_video(
+                                    vvideo, {**variant, "encoder": slot["encoder"]}
+                                )
+                                vtrial = _measure_trial(
+                                    result=result,
+                                    output=output,
+                                    cache_dir=cache_root,
+                                    sample_id=vid,
+                                    sample=section,
+                                    video=vvideo,
+                                    reference=vref,
+                                    ref_sha=vref_sha,
+                                    variant=variant,
+                                    target=vtarget,
+                                    encoder=slot["encoder"],
+                                    effort=slot["effort"],
+                                    quality=int(slot["quality"]),
+                                    stage="validation",
+                                    subsample=1,
+                                    include_ssim=True,
+                                    count_frames=True,
+                                    hardware=hardware,
+                                    work_end=work_end,
+                                    emit=emit,
+                                )
+                                if vtrial["vmaf"] < slot["target_vmaf"]:
+                                    passed_all = False
+                            except ValueError, RuntimeError, subprocess.TimeoutExpired:
+                                passed_all = False
+                        shortlist.append(
+                            {
+                                "variant": slot["variant"],
+                                "encoder": slot["encoder"],
+                                "effort": slot["effort"],
+                                "quality": int(slot["quality"]),
+                                "targets": [slot["target_vmaf"]],
+                                "evidence_status": "validated"
+                                if (passed_all and len(val_refs) == len(proposals))
+                                else "failed"
+                                if not passed_all
+                                else "incomplete",
+                            }
+                        )
+                    result["validation_shortlist"] = shortlist
+                    validated_count = sum(c["evidence_status"] == "validated" for c in shortlist)
+                    result["validation_status"] = (
+                        f"validated ({validated_count} of {len(shortlist)} shortlisted configs passed fresh holdouts)"
+                        if shortlist
+                        else "no tier-meeting candidates to validate"
+                    )
+
+            # Finalize status, Preset Pack, and standalone offline report.
+            deadline.set(None)
+            if stopped():
+                result["status"] = "interrupted"
+            elif time.monotonic() >= work_end:
+                result["status"] = "budget_exhausted"
+            else:
+                result["status"] = "completed"
+
+            tuning_trials = [t for t in result["trials"] if t.get("stage", "tuning") == "tuning"]
+            result["review_candidates"] = [
+                {"variant": v, "encoder": e, "effort": ef, "quality": q}
+                for v, e, ef, q in _frontier_keys(tuning_trials)
+            ]
+            result["preset_pack"] = build_preset_pack(result)
+            result["session_seconds"] = time.monotonic() - started
+            result["budget_overrun_seconds"] = max(0.0, result["session_seconds"] - budget_seconds)
+            emit({"type": "pack", "preset_pack": result["preset_pack"]})
+            publish("finished")
+            from .report import write_report
+
+            write_report(result, output)
+            emit(
+                {
+                    "type": "done",
+                    "status": result["status"],
+                    "output": str(output),
+                    "report": str(output / "report.html"),
+                    "completed_trials": len(result["trials"]),
+                    "preset_pack": result["preset_pack"],
+                }
+            )
+            return result
+        except (ValueError, RuntimeError, OSError, KeyboardInterrupt) as error:
+            result["status"] = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
+            core.save(progress_path, {"status": result["status"], "error": str(error)})
+            emit({"type": "error", "message": str(error)})
+            raise
+        finally:
+            deadline.reset(token)
+
+
+def refine_progressive(
+    output: Path,
+    *,
+    variant_id: str,
+    encoder: str,
+    effort: str = "balanced",
+    quality: int | None = None,
+    target_vmaf: float | None = None,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Encode one additional refined point into an existing progressive run and rebuild its pack."""
+    output = output.resolve()
+    result_path = output / "results.json"
+    if not result_path.is_file():
+        raise ValueError("No results.json found in run directory")
+    if encoder not in SPECS:
+        raise ValueError(f"Unsupported encoder: {encoder}")
+    if effort not in EFFORTS:
+        raise ValueError(f"Unsupported effort: {effort}")
+    cache_root = _default_cache_dir(cache_dir)
+
+    with core.locked(output):
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        config = result["config"]
+        variants = format_variants(config)
+        variant = next((v for v in variants if v["id"] == variant_id), None)
+        if variant is None:
+            raise ValueError(f"Unknown variant: {variant_id}")
+        _, _, low, high, _ = SPECS[encoder]
+        tuning_samples = [s for s in result["samples"] if s.get("stage", "tuning") == "tuning"]
+        if not tuning_samples:
+            raise ValueError("No tuning samples available in run")
+
+        chosen_q = quality
+        if chosen_q is None:
+            if target_vmaf is None:
+                raise ValueError("Provide either quality or target_vmaf")
+            first_sid = tuning_samples[0]["id"]
+            pts = [
+                (int(t["quality"]), float(t["vmaf"]))
+                for t in result["trials"]
+                if t.get("stage", "tuning") == "tuning"
+                and t["sample"] == first_sid
+                and t["variant"] == variant_id
+                and t["encoder"] == encoder
+                and t.get("effort", "balanced") == effort
+            ]
+            chosen_q = predict_quality(
+                pts,
+                float(target_vmaf),
+                low,
+                high,
+                inverted=encoder.endswith("_videotoolbox"),
+            )
+            if chosen_q is None:
+                return {
+                    "added": [],
+                    "preset_pack": result.get("preset_pack"),
+                    "note": "No unmeasured quality step needed.",
+                }
+
+        if not low <= int(chosen_q) <= high:
+            raise ValueError(f"Quality {chosen_q} outside {encoder} range {low}..{high}")
+
+        hardware = inventory(config.get("ffmpeg", "ffmpeg"), config.get("ffprobe", "ffprobe"))
+        subsample = int(config.get("subsample", 4))
+        include_ssim = bool(config.get("include_ssim", False))
+        count_frames = bool(config.get("count_frames", False))
+        added: list[dict[str, Any]] = []
+        work_end = time.monotonic() + 300.0
+        for sample_meta in tuning_samples:
+            sid = sample_meta["id"]
+            idx = int(sid.split("-")[-1]) - 1
+            sample_cfg = config["samples"][idx]
+            ref_path = output / sid / "reference.mkv"
+            ref_sha = core.reference_sha(ref_path)
+            if ref_sha is None:
+                raise ValueError(f"Reference missing or changed for {sid}")
+            video = sample_meta["video"]
+            target = output_video(video, {**variant, "encoder": encoder})
+            trial = _measure_trial(
+                result=result,
+                output=output,
+                cache_dir=cache_root,
+                sample_id=sid,
+                sample=sample_cfg,
+                video=video,
+                reference=ref_path,
+                ref_sha=ref_sha,
+                variant=variant,
+                target=target,
+                encoder=encoder,
+                effort=effort,
+                quality=int(chosen_q),
+                stage="tuning",
+                subsample=subsample,
+                include_ssim=include_ssim,
+                count_frames=count_frames,
+                hardware=hardware,
+                work_end=work_end,
+                emit=lambda _event: None,
+            )
+            added.append(trial)
+        result["preset_pack"] = build_preset_pack(result)
+        core.save(result_path, result)
+        from .report import write_report
+
+        write_report(result, output)
+        return {"added": added, "quality": int(chosen_q), "preset_pack": result["preset_pack"]}

@@ -10,7 +10,7 @@ Benchmark CPU/GPU video encoders on your footage, compare quality, size and spee
 </p>
 
 <p align="center">
-  <a href="#install"><b>Install</b></a> · <a href="#quick-start">Quick start</a> · <a href="docs/terminal-ui.md">Terminal UI</a> · <a href="docs/release-notes.md">Release notes</a> · <a href="https://github.com/Today20092/ArchiveBench/issues">Support</a> · <a href="#development">Build from source</a>
+  <a href="#install"><b>Install</b></a> · <a href="#quick-start">Quick start</a> · <a href="docs/web-ui.md">Web UI</a> · <a href="docs/release-notes.md">Release notes</a> · <a href="https://github.com/Today20092/ArchiveBench/issues">Support</a> · <a href="#development">Build from source</a>
 </p>
 
 <picture>
@@ -91,20 +91,28 @@ VMAF is a model score, not a percentage of original quality. It covers video onl
 
 Start from a preset you exported, or from a built-in starter: run `archivebench preset list`, then `archivebench preset export STARTER_PATH --output starter.json`. Starter labels describe intent, not measured quality. See the [starter catalog](docs/archiving.md#built-in-starter-presets).
 
-**Terminal UI.** `archivebench-tui --preset-directory "D:\Archive Presets" "D:\Project"` walks through clips, settings, review and progress. See the [TUI guide](docs/terminal-ui.md).
+**Web UI.** `archivebench ui --preset-directory "D:\Archive Presets" "D:\Project"` (or `archivebench-ui`) opens the local browser workspace for progressive benchmarks, the Hardware × Format Matrix, 4-slot Preset Packs, your Preset Library, archiving, and the separate cleanup gate — with zero extra Python runtime dependencies. See the [Web UI guide](docs/web-ui.md).
 
-![ArchiveBench Settings showing example CPU and GPU presets, the selected preset, destination folder and audio policy.](docs/images/tui-settings.png)
+**Progressive CLI.** Find presets quickly from the terminal or an agent with `--json`:
+
+```powershell
+archivebench --json matrix "D:\Project\clip.mov"
+archivebench --json bench "D:\Project\clip.mov" --output runs/scout --depth scout
+archivebench --json pack runs/scout/results.json --save "D:\Archive Presets"
+```
+
+Upgrade `runs/scout` to `--depth quick`, `standard`, or `thorough` in the same folder to reuse cached encodes, unlock `fast`/`compact` effort profiles on winning encoders, and run fresh holdout validation.
 
 **Archive jobs.** `job inspect` shows how many files (and GB) it will encode or keep, and the flag that fixes each kept file. It runs short scratch probes. `job run --execute` encodes, verifies each output and records the actual savings. Run the same command again to resume: verified files are skipped and an interrupted file starts again. Files that cannot be preserved, or would not save space, keep their originals. See the [archive guide](docs/archiving.md#reusable-project-jobs) for container, timecode, camera-data and audio options.
 
-**Windows Send to.** `archivebench-send-to --install --preset-directory "D:\Archive Presets"` adds **Send to > Archive footage** to Explorer, which opens the terminal UI with the selected clips. See [Windows Send to](docs/windows-send-to.md).
+**Windows Send to.** `archivebench-send-to --install --preset-directory "D:\Archive Presets"` adds **Send to > Archive footage** and **Review originals for deletion** to Explorer, launching the local Web UI directly. See [Windows Send to](docs/windows-send-to.md).
 
 > [!WARNING]
 > **Cleanup permanently deletes originals.** It runs only after a finished job, when you have accepted the replacements and separately approved the exact deletion preview, with hash, decode, stream and savings checks. Benchmarking never authorizes cleanup. See [editor acceptance](docs/editor-acceptance.md).
 
 ## Use with Codex or Claude
 
-An optional agent skill helps you choose presets and read results. The CLI and terminal UI work without it.
+An optional agent skill helps you choose presets and read results. The CLI and Web UI work without it.
 
 ```powershell
 npx skills add Today20092/ArchiveBench --skill archivebench

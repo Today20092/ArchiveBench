@@ -221,6 +221,7 @@ def validate_job(job: dict[str, Any]) -> None:
                 for k, default in (
                     ("version", 2),
                     ("encoder", None),
+                    ("effort", "balanced"),
                     ("pixel_format", None),
                     ("resolution", "original"),
                     ("minimum_saving", 0.1),

@@ -15,7 +15,11 @@ export function smallest(rows, target, lowTarget = null, maxMinutes = null) {
 export function recommendations(rows, target, lowTarget = null, maxMinutes = null, sampleId = '') {
   return sampleId ? [] : eligible(rows, target, lowTarget, maxMinutes).filter(row => row.evidence_status === 'validated');
 }
-export const configurationKey = row => JSON.stringify([row.variant ?? 'legacy', row.encoder, row.quality, row.resolution ?? 'original']);
+export const configurationKey = row => JSON.stringify(
+  row.effort && row.effort !== 'balanced'
+    ? [row.variant ?? 'legacy', row.encoder, row.quality, row.resolution ?? 'original', row.effort]
+    : [row.variant ?? 'legacy', row.encoder, row.quality, row.resolution ?? 'original'],
+);
 export const qualityTargets = result => result.config.target_vmafs ?? [result.config.target_vmaf ?? 95];
 export function validationTarget(result, row) {
   const candidate = result.validation_shortlist?.find(candidate => candidate.variant === (row.variant ?? 'legacy') && candidate.encoder === row.encoder && candidate.quality === row.quality);
@@ -24,11 +28,17 @@ export function validationTarget(result, row) {
 
 export function evidenceStatus(result, row) {
   if (result.config.strategy === 'fixed') return 'measured starting point';
-  const selected = result.validation_shortlist?.some(candidate => candidate.variant === (row.variant ?? 'legacy') && candidate.encoder === row.encoder && candidate.quality === row.quality);
-  if (!selected) return 'provisional';
+  const effort = row.effort ?? 'balanced';
+  const selected = result.validation_shortlist?.some(candidate =>
+    candidate.variant === (row.variant ?? 'legacy') &&
+    candidate.encoder === row.encoder &&
+    (candidate.effort ?? 'balanced') === effort &&
+    candidate.quality === row.quality,
+  );
+  if (!selected) return result.config.strategy === 'progressive' ? 'measured starting point' : 'provisional';
   const required = result.config.validation_samples ?? [];
-  const tuning = result.trials.filter(trial => (trial.stage ?? 'tuning') === 'tuning' && (trial.variant ?? 'legacy') === (row.variant ?? 'legacy') && trial.encoder === row.encoder && trial.quality === row.quality);
-  const evidence = result.trials.filter(trial => trial.stage === 'validation' && trial.variant === row.variant && trial.encoder === row.encoder && trial.quality === row.quality);
+  const tuning = result.trials.filter(trial => (trial.stage ?? 'tuning') === 'tuning' && (trial.variant ?? 'legacy') === (row.variant ?? 'legacy') && trial.encoder === row.encoder && (trial.effort ?? 'balanced') === effort && trial.quality === row.quality);
+  const evidence = result.trials.filter(trial => trial.stage === 'validation' && trial.variant === row.variant && trial.encoder === row.encoder && (trial.effort ?? 'balanced') === effort && trial.quality === row.quality);
   if (result.skipped?.some(failure => failure.stage === 'validation' && failure.variant === row.variant && failure.encoder === row.encoder && failure.quality === row.quality && failure.terminal)) return 'failed';
   const target = validationTarget(result, row);
   if (evidence.some(trial => trial.vmaf < target)) return 'failed';
@@ -59,7 +69,7 @@ export function configurations(result, minutes = null, sampleId = '') {
       encode_seconds: trials.reduce((sum, trial) => sum + trial.encode_seconds, 0),
       vmaf: Math.min(...trials.map(trial => trial.vmaf)),
       vmaf_p5: trials.every(trial => Number.isFinite(trial.vmaf_p5)) ? Math.min(...trials.map(trial => trial.vmaf_p5)) : null,
-      ssim: Math.min(...trials.map(trial => trial.ssim))};
+      ssim: trials.every(trial => Number.isFinite(trial.ssim)) ? Math.min(...trials.map(trial => trial.ssim)) : null};
     total.evidence_status = evidenceStatus(result, total);
     const validation = result.trials.filter(trial => trial.stage === 'validation' && trial.variant === total.variant && trial.encoder === total.encoder && trial.quality === total.quality);
     total.validation_coverage = validation.length;
@@ -110,6 +120,7 @@ export function archiveSettings(result, trial) {
   const variant = config.variants?.find(variant => variant.id === trial.variant) ?? config;
   const validation = (result.trials ?? []).filter(row => row.stage === 'validation' && row.variant === trial.variant && row.encoder === trial.encoder && row.quality === trial.quality);
   return {version:2,type:'archive-settings',encoder:trial.encoder,quality:trial.quality,
+    ...(trial.effort && trial.effort !== 'balanced' ? {effort: trial.effort} : {}),
     pixel_format:variant.pixel_format === 'source' ? 'source' : trial.pixel_format,
     resolution:trial.resolution ?? variant.resolution ?? 'original',
     variant:trial.variant ?? 'legacy',variant_label:variant.label ?? 'Single format',

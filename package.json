@@ -4,7 +4,7 @@
   "version": "0.2.0",
   "type": "module",
   "scripts": {
-    "build": "esbuild report/app.js --bundle --minify --format=iife --outfile=archivebench/assets/report.js --legal-comments=inline",
+    "build": "node web/build.mjs",
     "test": "node --test report/test.mjs"
   },
   "dependencies": {

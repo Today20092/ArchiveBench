@@ -206,16 +206,14 @@ def test_desktop_wrapper_routes_folder_and_cleanup(tmp_path, cleanup):
         assert str(extra) in result.stdout
 
 
-@pytest.mark.parametrize("terminal", ["conhost", "wezterm"])
-def test_tui_shortcuts_do_not_launch_powershell(tmp_path, terminal):
+def test_ui_shortcuts_launch_web_ui_directly(tmp_path):
     import sys
 
-    if terminal == "wezterm" and not shutil.which("wezterm-gui.exe"):
-        pytest.skip("WezTerm not installed")
-
-    exe = Path(sys.executable).parent / "archivebench-tui.exe"
+    exe = Path(sys.executable).parent / "archivebench-ui.exe"
     assert exe.is_file()
     sendto = tmp_path / "Send to"
+    sendto.mkdir()
+    (sendto / "Archive footage (terminal).lnk").write_text("obsolete")
     result = powershell(
         WINDOWS / "install-send-to.ps1",
         "-InstallDirectory",
@@ -224,12 +222,15 @@ def test_tui_shortcuts_do_not_launch_powershell(tmp_path, terminal):
         sendto,
         "-PresetDirectory",
         tmp_path / "presets",
-        "-TuiExecutable",
+        "-UiExecutable",
         exe,
-        *(["-Terminal", terminal] if terminal == "wezterm" else []),
     )
     assert result.returncode == 0, result.stderr
-    for name in ("Archive footage", "Archive footage (terminal)"):
+    assert not (sendto / "Archive footage (terminal).lnk").exists()
+    for name, expected_view in (
+        ("Archive footage", "--view archive"),
+        ("Review originals for deletion", "--view cleanup"),
+    ):
         inspection = subprocess.run(
             [
                 "powershell.exe",
@@ -243,11 +244,7 @@ def test_tui_shortcuts_do_not_launch_powershell(tmp_path, terminal):
             timeout=10,
         )
         assert inspection.returncode == 0
-        assert ("conhost.exe" if terminal == "conhost" else "wezterm-gui.exe") in inspection.stdout
         assert str(exe) in inspection.stdout
-        assert (
-            "--fit-window" if terminal == "conhost" else "--always-new-process"
-        ) in inspection.stdout
+        assert expected_view in inspection.stdout
+        assert "--preset-directory" in inspection.stdout
         assert "powershell" not in inspection.stdout.lower()
-        assert "--config-file" not in inspection.stdout
-        assert "archivebench-wezterm.lua" not in inspection.stdout

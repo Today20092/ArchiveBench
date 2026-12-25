@@ -22,7 +22,7 @@ from .core import (
     save,
     validate_output,
 )
-from .encoders import SPECS, options
+from .encoders import EFFORTS, SPECS, options
 from .camera_boxes import describe as camera_boxes, restore as restore_camera_boxes
 from .mux import camera_data, validate_mux, suffix, mux_args, stream_gaps, timecode
 from .formats import output_video, retention, scale_filter, validate_formats
@@ -125,10 +125,13 @@ def validate_settings(settings: dict[str, Any]) -> None:
         raise ValueError("Unsupported archive format")
     validate_formats(settings)
     validate_mux(settings)
+    if "effort" in settings and settings["effort"] not in EFFORTS:
+        raise ValueError("Unsupported effort profile")
     options(
         settings["encoder"],
         int(settings["quality"]),
         "yuv420p" if settings["pixel_format"] == "source" else settings["pixel_format"],
+        effort=settings.get("effort", "balanced"),
     )
     if not 0.1 <= float(settings.get("minimum_saving", 0.1)) < 1:
         raise ValueError("Minimum saving must be at least 10%")
@@ -194,7 +197,11 @@ def encode_command(
         "-fps_mode",
         "passthrough",
         *options(
-            settings["encoder"], settings["quality"], target["pix_fmt"], scale_filter(video, target)
+            settings["encoder"],
+            settings["quality"],
+            target["pix_fmt"],
+            scale_filter(video, target),
+            effort=settings.get("effort", "balanced"),
         ),
         "-g",
         str(round(float(Fraction(video["fps"])) * 8)),

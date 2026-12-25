@@ -1,0 +1,226 @@
+import { chromium } from '@playwright/test';
+import assert from 'node:assert/strict';
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const scratch = mkdtempSync(join(tmpdir(), 'archivebench-ui-check-'));
+const srcDir = join(scratch, 'footage');
+const presetDir = join(scratch, 'presets');
+const clipPath = join(srcDir, 'clip.mkv');
+const shotDir = process.env.ARCHIVEBENCH_UI_SCREENSHOTS || '';
+mkdirSync(srcDir, { recursive: true });
+mkdirSync(presetDir, { recursive: true });
+if (shotDir) mkdirSync(shotDir, { recursive: true });
+
+let serverProc;
+let serverUrl = '';
+let csrfToken = '';
+let browser;
+
+try {
+  execFileSync('ffmpeg', [
+    '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=160x120:rate=12',
+    '-t', '2.0', '-c:v', 'ffv1', '-level', '3', '-pix_fmt', 'yuv420p', clipPath,
+  ]);
+
+  serverProc = spawn(
+    'uv',
+    ['run', 'archivebench', 'ui', '--no-browser', '--host', '127.0.0.1', '--port', '0', '--preset-directory', presetDir],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+
+  const url = await new Promise((resolve, reject) => {
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => reject(new Error(`Server did not start. stdout=${out} stderr=${err}`)), 20000);
+    serverProc.stdout.on('data', (chunk) => {
+      out += chunk.toString();
+      const match = out.match(/http:\/\/127\.0\.0\.1:\d+\//);
+      if (match) {
+        clearTimeout(timer);
+        resolve(match[0]);
+      }
+    });
+    serverProc.stderr.on('data', (chunk) => { err += chunk.toString(); });
+    serverProc.on('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Server exited early (${code}): ${err}`));
+    });
+  });
+
+  browser = await chromium.launch({
+    headless: true,
+    executablePath: process.env.ARCHIVEBENCH_BROWSER || undefined,
+  });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+  const page = await context.newPage();
+
+  const consoleErrors = [];
+  const pageErrors = [];
+  const externalRequests = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => pageErrors.push(err.stack || err.message));
+  page.on('request', (req) => {
+    const reqUrl = req.url();
+    if (/^https?:/.test(reqUrl) && !reqUrl.startsWith(url)) {
+      externalRequests.push(reqUrl);
+    }
+  });
+
+  await page.goto(url, { waitUntil: 'domcontentloaded' });
+  serverUrl = url;
+  csrfToken = await page.evaluate(
+    () => document.querySelector('meta[name="archivebench-csrf"]')?.getAttribute('content') || '',
+  );
+  await page.waitForSelector('#tab-bench');
+  await page.waitForFunction(() => document.getElementById('hw-pill')?.textContent !== 'Inspecting hardware…');
+
+  // Verify keyboard tab navigation (ArrowRight, End, Home).
+  await page.locator('#tab-bench').focus();
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.locator('#tab-library').getAttribute('aria-selected'), 'true');
+  await page.keyboard.press('End');
+  assert.equal(await page.locator('#tab-archive').getAttribute('aria-selected'), 'true');
+  await page.keyboard.press('Home');
+  assert.equal(await page.locator('#tab-bench').getAttribute('aria-selected'), 'true');
+
+  // Workspace 1: Inspect footage -> Matrix -> Auto-scenes -> Scout benchmark.
+  await page.fill('#bench-path-input', clipPath);
+  await page.click('#bench-load-btn');
+  await page.waitForSelector('#matrix-container table');
+  await page.waitForSelector('#bench-scenes .scene-card');
+
+  // Verify matrix filter toggles cleanly (show all -> hide unsupported/unprobed), then keep only libx264 checked.
+  await page.locator('#matrix-filter-btn').click();
+  await page.locator('#matrix-filter-btn').click();
+  const encoderChecks = page.locator('[data-enc-toggle]');
+  const encCount = await encoderChecks.count();
+  for (let i = 0; i < encCount; i += 1) {
+    const cb = encoderChecks.nth(i);
+    const enc = await cb.getAttribute('data-enc-toggle');
+    const shouldCheck = enc === 'libx264';
+    if ((await cb.isChecked()) !== shouldCheck) await cb.setChecked(shouldCheck);
+  }
+
+  await page.click('#bench-start-btn');
+  await page.waitForSelector('#pack-grid .pack-card', { timeout: 60000 });
+  await page.waitForSelector('#live-time-chart svg', { timeout: 15000 });
+  await page.waitForSelector('#live-quality-chart svg', { timeout: 15000 });
+  await page.waitForFunction(() => !document.getElementById('bench-start-btn').disabled, null, { timeout: 60000 });
+
+  if (shotDir) {
+    await page.locator('#bench-results-section').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(shotDir, 'desktop-dark-bench.png'), fullPage: false });
+  }
+
+  // Save Preset Pack to Library.
+  await page.click('#save-pack-btn');
+  await page.waitForFunction(() => document.getElementById('toast')?.textContent.includes('Saved '));
+
+  // Light theme check + screenshot.
+  await page.click('#theme-toggle');
+  await page.waitForFunction(() => document.documentElement.classList.contains('light'));
+  if (shotDir) {
+    await page.screenshot({ path: join(shotDir, 'desktop-light-bench.png'), fullPage: false });
+  }
+  await page.click('#theme-toggle');
+
+  // Workspace 2: Preset Library -> hand off to Archive.
+  await page.click('#tab-library');
+  await page.waitForSelector('#user-presets-grid .preset-card');
+  await page.locator('#user-presets-grid .preset-card button[data-use-preset]').first().click();
+  assert.equal(await page.locator('#tab-archive').getAttribute('aria-selected'), 'true');
+
+  // Workspace 3: Scan -> Preflight -> Run Archive -> Cleanup preview dialog.
+  await page.fill('#archive-source-input', srcDir);
+  await page.click('#archive-scan-btn');
+  await page.waitForSelector('#archive-files-wrap table');
+  const outDir = join(scratch, 'archived');
+  await page.fill('#archive-output-input', outDir);
+  await page.selectOption('#archive-container', 'mkv');
+  await page.selectOption('#archive-timecode', 'drop');
+  await page.selectOption('#archive-data', 'drop');
+  await page.click('#archive-preflight-btn');
+  await page.waitForSelector('#archive-preflight-card:not([hidden])', { timeout: 30000 });
+
+  const acceptBox = page.locator('#archive-accept-suitability');
+  if (await acceptBox.isVisible()) {
+    assert.equal(await page.locator('#archive-run-btn').isDisabled(), true);
+    await acceptBox.check();
+    assert.equal(await page.locator('#archive-run-btn').isDisabled(), false);
+  }
+  await page.click('#archive-run-btn');
+  await page.waitForFunction(
+    () => document.getElementById('archive-progress-title')?.textContent.includes('completed'),
+    null,
+    { timeout: 60000 },
+  );
+
+  // Separate Cleanup flow -> acceptance -> preview -> dialog Cancel focus safety.
+  await page.click('#mode-cleanup-btn');
+  await page.waitForSelector('#cleanup-subpanel:not([hidden])');
+  await page.click('#cleanup-inspect-btn');
+  await page.waitForSelector('#cleanup-accept-card:not([hidden])');
+  await page.selectOption('#accept-kind', 'quality-tradeoff');
+  await page.fill('#accept-reviewer', 'Playwright Check');
+  await page.fill('#accept-note', 'Verified UI cleanup gate');
+  await page.click('#accept-submit-btn');
+  await page.waitForFunction(() => document.getElementById('toast')?.textContent.includes('Acceptance decision recorded'));
+
+  await page.click('#cleanup-preview-btn');
+  await page.waitForSelector('#cleanup-eligible-list table');
+  // Nothing starts selected.
+  assert.equal(await page.locator('#cleanup-open-dialog-btn').isDisabled(), true);
+  await page.locator('#cleanup-eligible-list input[type="checkbox"]').first().check();
+  await page.click('#cleanup-open-dialog-btn');
+  await page.waitForSelector('#confirm-delete-dialog[open]');
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'confirm-delete-cancel');
+  assert.equal(await page.locator('#confirm-delete-execute').isDisabled(), true);
+  await page.click('#confirm-delete-cancel');
+
+  // Responsive check: desktop (1440px), mobile (390px), and 200% zoom simulation (720px effective width).
+  await page.click('#tab-bench');
+  for (const width of [1440, 720, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    const noOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+    );
+    assert.equal(noOverflow, true, `Horizontal overflow detected at ${width}px`);
+  }
+  if (shotDir) {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.screenshot({ path: join(shotDir, 'mobile-dark-bench.png'), fullPage: false });
+  }
+
+  assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`);
+  assert.deepEqual(pageErrors, [], `Page errors: ${pageErrors.join('; ')}`);
+  assert.deepEqual(externalRequests, [], `External requests: ${externalRequests.join('; ')}`);
+  console.log('Web UI end-to-end, accessibility, theme, responsive, and offline checks passed');
+} finally {
+  if (serverUrl && csrfToken) {
+    await fetch(`${serverUrl}api/shutdown`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-ArchiveBench-Token': csrfToken },
+      body: '{}',
+    }).catch(() => {});
+  }
+  if (browser) await browser.close();
+  if (serverProc && serverProc.exitCode === null) {
+    if (process.platform === 'win32' && serverProc.pid) {
+      try {
+        execFileSync('taskkill', ['/PID', String(serverProc.pid), '/T', '/F'], { stdio: 'ignore' });
+      } catch {
+        serverProc.kill();
+      }
+    } else {
+      serverProc.kill();
+    }
+  }
+  serverProc?.stdout?.destroy();
+  serverProc?.stderr?.destroy();
+  rmSync(scratch, { recursive: true, force: true });
+}

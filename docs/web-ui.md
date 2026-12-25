@@ -1,0 +1,48 @@
+# Local Web UI
+
+[Back to the README](../README.md) · [Windows Send to](windows-send-to.md) · [Archive jobs](archiving.md) · [Editor acceptance](editor-acceptance.md)
+
+`archivebench ui` (or `archivebench-ui`) opens the single local browser workspace that replaces the retired Textual terminal UI. It runs on Python's standard library HTTP/SSE server with zero extra Python runtime dependencies, strict Content Security Policy (`script-src 'self'`), per-session CSRF protection, and no external network requests.
+
+## Launch
+
+```powershell
+archivebench ui
+archivebench ui --preset-directory "D:\Archive Presets" "D:\Project\clip.mov"
+archivebench-ui --preset-directory "D:\Archive Presets" --view archive "D:\Project"
+archivebench-ui --preset-directory "D:\Archive Presets" --view cleanup "D:\Project\Archived Footage"
+```
+
+Options:
+
+- `--host` (default `127.0.0.1`): pass `0.0.0.0` to reach the UI over your local network or Tailscale (prints the Tailscale IPv4 URL when available).
+- `--port` (default `8765`, falls back to an available port if busy; `0` picks a free port).
+- `--preset-directory`: folder holding your saved reusable `archive-preset` JSON files.
+- `--view`: initial workspace (`bench`, `library`, `archive`, or `cleanup`).
+- `--no-browser`: start the server without opening a browser tab.
+
+## Workspaces
+
+1. **Find Presets**
+   - Pick clips or a folder with the built-in browser dialog (or optional native system picker on desktop).
+   - Inspect clip metadata and click **Suggest scenes** for fast non-overlapping motion/quiet/representative intervals with thumbnail previews.
+   - Review the **Hardware × Format Matrix**: `Match source` always preserves native chroma, bit depth, and resolution. When 4:2:2 footage is detected, **10-bit 4:2:0 original** is shown as an explicit opt-in lane so you can unlock GPU encoders and SVT-AV1 without silent conversion.
+   - Choose a progressive depth (**Scout ~3 min**, **Quick ~10 min**, **Standard ~20 min**, or **Thorough ~45 min**) and wall-clock allowance. Completed encodes are cached in a shared content-addressed store and reused when you upgrade depth or refine a point.
+   - Watch TanStack Charts update live over Server-Sent Events (SSE), click a point to refine one more quality/effort setting, inspect native stills with a comparison wipe slider, and save the **4-slot Preset Pack** (`Quality priority`, `Balanced everyday`, `Smallest storage`, `Fastest encode`) directly to your Preset Library.
+   - Open the standalone offline `report.html` generated beside the run for sharing.
+
+2. **Preset Library**
+   - Browse your saved presets alongside built-in unmeasured starter presets, showing encoder, hardware, effort, quality, pixel format, and honest measurement status (`validated`, `measured starting point`, or `unmeasured-starter`).
+   - Hand any preset directly to **Archive & Cleanup** with **Use for Archive →**, import an existing preset JSON, or delete user presets (with confirmation dialog; starters cannot be deleted).
+
+3. **Archive & Cleanup**
+   - **Archive footage**: scan folders/clips, select files, choose a saved preset and per-job policies (`mov`/`mp4`/`mkv`, timecode, camera data, audio), run **Preflight job**, explicitly accept uncertain suitability when required, and execute a verified archive job with live logs and cooperative stop.
+   - **Review originals for deletion** (separate sub-panel, also opened directly by `--view cleanup`): inspect identity-bound replacement acceptance (`visual`, `editor`, or `quality-tradeoff`), record decisions, preview eligible originals (nothing starts pre-selected), and confirm permanent deletion in a dedicated `<dialog>` (Cancel focused by default, requires typing `DELETE ORIGINALS`).
+
+## Safety and recovery
+
+- Originals remain untouched during benchmarking, preflight, and archiving.
+- All `POST` API requests require the per-session `X-ArchiveBench-Token` header.
+- Asset serving (`/api/run-asset`) allows only expected generated files inside registered benchmark run directories.
+- Stop waits for the active operation to finish cleanly; completed benchmark trials and verified archive files are retained on disk and reused on restart.
+- The standalone offline report (`report.html`) continues to work without the server running.

@@ -33,7 +33,10 @@ def encoder_options(settings: dict[str, Any], source_label: str = "source") -> l
         raise ValueError("Preset quality must be an integer")
     source = settings["pixel_format"] == "source"
     args = options(
-        settings["encoder"], settings["quality"], "yuv420p" if source else settings["pixel_format"]
+        settings["encoder"],
+        settings["quality"],
+        "yuv420p" if source else settings["pixel_format"],
+        effort=settings.get("effort", "balanced"),
     )
     if source and "-pix_fmt" in args:
         args[args.index("-pix_fmt") + 1] = source_label

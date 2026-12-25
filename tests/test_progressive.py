@@ -1,0 +1,197 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from archivebench.archive import archive
+from archivebench.cli import main
+from archivebench.encoders import available_efforts, is_hardware_encoder, options
+from archivebench.presets import resolve_settings
+from archivebench.progressive import (
+    build_preset_pack,
+    fast_source_fingerprint,
+    hardware_matrix,
+    predict_quality,
+    refine_progressive,
+    run_progressive,
+    save_pack_to_library,
+    suggest_scenes,
+)
+
+
+def _make_clip(
+    path: Path, *, pix_fmt: str = "yuv420p", seconds: float = 2.0, size: str = "160x120"
+) -> Path:
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=size={size}:rate=12",
+            "-t",
+            str(seconds),
+            "-c:v",
+            "ffv1",
+            "-level",
+            "3",
+            "-pix_fmt",
+            pix_fmt,
+            str(path),
+        ],
+        check=True,
+    )
+    return path
+
+
+def test_effort_profiles_and_validation():
+    assert options("libx265", 24, "yuv420p") == options("libx265", 24, "yuv420p", effort="balanced")
+    assert "fast" in options("libx265", 24, "yuv420p", effort="fast")
+    assert "slow" in options("libx265", 24, "yuv420p", effort="compact")
+    assert "p4" in options("hevc_nvenc", 31, "yuv420p", effort="fast")
+    assert "qres" in options("hevc_nvenc", 31, "yuv420p", effort="compact")
+    assert available_efforts("libx265") == ["fast", "balanced", "compact"]
+    assert available_efforts("hevc_videotoolbox") == ["balanced"]
+    assert available_efforts("hevc_amf") == ["fast", "balanced"]
+    assert is_hardware_encoder("hevc_nvenc") is True
+    assert is_hardware_encoder("libx265") is False
+    with pytest.raises(ValueError, match="effort"):
+        options("libx265", 24, "yuv420p", effort="turbo")
+
+
+def test_predict_quality_interpolation_extrapolation_and_inverted():
+    # Bracketing linear interpolation
+    assert predict_quality([(20, 97.0), (30, 87.0)], 92.0, 12, 40) == 25
+    # Already within 0.5 VMAF -> no extra encode needed
+    assert predict_quality([(20, 97.0), (25, 92.8)], 93.0, 12, 40) is None
+    # Extrapolation capped to +/-10 step and clamped
+    pred = predict_quality([(28, 86.0), (34, 80.0)], 99.0, 12, 40)
+    assert pred is not None and 18 <= pred < 28
+    # Inverted VideoToolbox direction (higher q:v -> higher VMAF)
+    assert predict_quality([(50, 85.0), (70, 95.0)], 90.0, 20, 95, inverted=True) == 60
+    # Insufficient points
+    assert predict_quality([(24, 92.0)], 95.0, 12, 40) is None
+    # Duplicate avoidance inside gap
+    assert predict_quality([(24, 95.0), (26, 91.0)], 93.0, 12, 40) == 25
+
+
+def test_fast_source_fingerprint_is_content_based_and_mtime_independent(tmp_path):
+    a = tmp_path / "a.bin"
+    b = tmp_path / "b.bin"
+    payload = os.urandom(3 * 1024 * 1024 + 123)
+    a.write_bytes(payload)
+    b.write_bytes(payload)
+    os.utime(b, (1000, 1000))
+    assert fast_source_fingerprint(a) == fast_source_fingerprint(b)
+    # Modify middle chunk
+    mutated = bytearray(payload)
+    mutated[len(mutated) // 2] ^= 0xFF
+    b.write_bytes(bytes(mutated))
+    assert fast_source_fingerprint(a) != fast_source_fingerprint(b)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_hardware_matrix_surfaces_opt_in_420_lane_for_422_clip(tmp_path):
+    clip = _make_clip(tmp_path / "cam422.mkv", pix_fmt="yuv422p10le", seconds=1.0)
+    matrix = hardware_matrix([clip], probe=False)
+    assert matrix["has_422"] is True
+    lanes = {lane["id"]: lane for lane in matrix["lanes"]}
+    assert "match-source" in lanes
+    assert lanes["420-10-original"]["recommended_opt_in"] is True
+    assert "never converts silently" in lanes["420-10-original"]["note"].lower()
+    assert any(c["encoder"] == "libx264" for c in matrix["cells"])
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_suggest_scenes_returns_non_overlapping_thumbnails(tmp_path):
+    clip = _make_clip(tmp_path / "long.mkv", seconds=6.0)
+    scenes = suggest_scenes([clip], count=3, sample_seconds=1.0)
+    assert len(scenes) == 3
+    for scene in scenes:
+        assert scene["thumbnail"].startswith("data:image/jpeg;base64,")
+        assert 0.0 <= scene["start"] <= 5.5
+    starts = sorted(s["start"] for s in scenes)
+    assert all(b - a >= 0.9 for a, b in zip(starts, starts[1:]))
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_progressive_scout_upgrade_refine_and_pack_library(tmp_path, monkeypatch, capsys):
+    clip = _make_clip(tmp_path / "source.mkv", pix_fmt="yuv420p", seconds=6.0)
+    run_dir = tmp_path / "run"
+    cache_dir = tmp_path / "cache"
+    library_dir = tmp_path / "library"
+    events: list[dict] = []
+
+    base_cfg = {
+        "version": 1,
+        "strategy": "progressive",
+        "depth": "scout",
+        "budget_minutes": 3.0,
+        "variants": [
+            {
+                "id": "match-source",
+                "label": "Match source",
+                "pixel_format": "source",
+                "resolution": "original",
+            }
+        ],
+        "encoders": ["libx264"],
+        "samples": [{"path": str(clip), "label": "source.mkv", "start": 0.0, "seconds": 1.0}],
+    }
+    scout = run_progressive(base_cfg, run_dir, on_event=events.append, cache_dir=cache_dir)
+    assert scout["status"] == "completed"
+    assert len(scout["trials"]) == 2
+    assert all(t["ssim"] is None for t in scout["trials"])
+    assert (run_dir / "report.html").is_file()
+    assert scout["preset_pack"]["slots"]
+    assert any(e["type"] == "done" for e in events)
+
+    # Upgrade to quick in the same directory: anchors reused from cache/run!
+    quick = run_progressive({**base_cfg, "depth": "quick"}, run_dir, cache_dir=cache_dir)
+    assert quick["status"] == "completed"
+    assert "scout" in quick["depth_history"] and "quick" in quick["depth_history"]
+    assert len(quick["trials"]) >= 2
+
+    # Refine one explicit quality point with compact effort.
+    refined = refine_progressive(
+        run_dir,
+        variant_id="match-source",
+        encoder="libx264",
+        effort="compact",
+        quality=22,
+        cache_dir=cache_dir,
+    )
+    assert len(refined["added"]) == 1
+    assert refined["added"][0]["effort"] == "compact"
+    assert refined["added"][0]["quality"] == 22
+
+    # Build & save 4-slot Preset Pack; verify every preset passes resolve_settings & archive dry-run.
+    pack = build_preset_pack(json.loads((run_dir / "results.json").read_text()))
+    saved = save_pack_to_library(pack, library_dir)
+    assert len(saved) == 4
+    for item in saved:
+        doc = json.loads(Path(item["path"]).read_text())
+        resolve_settings(doc)
+        assert doc["evidence"]["visual_status"] == "unreviewed"
+    archive(tmp_path, tmp_path / "out-dry", Path(saved[0]["path"]), False)
+    capsys.readouterr()
+
+    # CLI matrix & pack --json smoke tests.
+    monkeypatch.setattr(sys, "argv", ["archivebench", "--json", "matrix", str(clip)])
+    main()
+    matrix_out = json.loads(capsys.readouterr().out)
+    assert matrix_out["clips"][0]["name"] == "source.mkv"
+
+    monkeypatch.setattr(
+        sys, "argv", ["archivebench", "--json", "pack", str(run_dir / "results.json")]
+    )
+    main()
+    pack_out = json.loads(capsys.readouterr().out)
+    assert len(pack_out["slots"]) == 4
