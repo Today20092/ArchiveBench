@@ -1,4 +1,17 @@
 import { createMark, defineChart, dot, lineY, mountChart, ruleY, text } from '@tanstack/charts';
+import {
+  columnFilteringFeature,
+  constructTable,
+  createFilteredRowModel,
+  createSortedRowModel,
+  filterFn_includesString,
+  globalFilteringFeature,
+  rowSortingFeature,
+  sortFn_alphanumeric,
+  sortFn_text,
+  tableFeatures,
+} from '@tanstack/table-core';
+import { storeReactivityBindings } from '@tanstack/table-core/store-reactivity-bindings';
 import { tooltip } from '@tanstack/charts/tooltip';
 import { portal } from '@tanstack/charts/tooltip/portal';
 import { scaleLinear } from '@tanstack/charts/scales/linear';
@@ -117,7 +130,6 @@ const state = {
   fsCurrent: '',
   charts: {},
   toastTimer: null,
-  trialSort: { key: null, dir: 1 },
   packSaved: false,
   floorPreview: null,
   hoverPack: null,
@@ -907,36 +919,65 @@ function renderLiveCharts() {
 }
 
 const DEPTH_ORDER = ['scout', 'quick', 'standard', 'thorough'];
+// TanStack Table owns sorting and the text filter; this file only draws the rows it returns.
 const TRIAL_COLS = [
-  ['encoder', 'Encoder'],
-  ['variant_label', 'Lane'],
-  ['sample', 'Scene'],
-  ['effort', 'Effort'],
-  ['quality', 'Quality', true],
-  ['vmaf', 'VMAF', true],
-  ['ssim', 'SSIM', true],
-  ['bytes', 'Size (MiB)', true],
-  ['encode_seconds', 'Encode (s)', true],
+  ['encoder', 'Encoder', (t) => `${encoderName(t.encoder)} ${t.encoder}`],
+  ['variant_label', 'Lane', (t) => t.variant_label || t.variant],
+  ['sample', 'Scene', (t) => t.sample],
+  ['effort', 'Effort', (t) => t.effort || 'balanced'],
+  ['quality', 'Quality', (t) => t.quality, true],
+  ['vmaf', 'VMAF', (t) => t.vmaf ?? undefined, true],
+  ['ssim', 'SSIM', (t) => t.ssim ?? undefined, true],
+  ['bytes', 'Size (MiB)', (t) => t.bytes / 1024 ** 2, true],
+  ['encode_seconds', 'Encode (s)', (t) => t.encode_seconds, true],
 ];
+const trialTable = constructTable({
+  features: tableFeatures({
+    coreReactivityFeature: storeReactivityBindings(),
+    rowSortingFeature,
+    columnFilteringFeature,
+    globalFilteringFeature,
+    sortedRowModel: createSortedRowModel(),
+    filteredRowModel: createFilteredRowModel(),
+    sortFns: { alphanumeric: sortFn_alphanumeric, text: sortFn_text },
+    filterFns: { includesString: filterFn_includesString },
+  }),
+  columns: TRIAL_COLS.map(([id, header, accessorFn, numeric]) => ({
+    id,
+    header,
+    accessorFn,
+    sortUndefined: 'last',
+    meta: { numeric: Boolean(numeric) },
+  })),
+  data: [],
+  getRowId: (trial) => trial.id,
+  globalFilterFn: 'includesString',
+  // The filter box searches the words, not the numbers.
+  getColumnCanGlobalFilter: (column) => !column.columnDef.meta.numeric,
+});
+let trialData = null;
 
 function renderTrials() {
-  const { key, dir } = state.trialSort;
-  const trials = [...(state.result?.trials || [])];
-  if (key) {
-    trials.sort((a, b) => {
-      const [x, y] = [a[key], b[key]];
-      if (x == null || y == null) return Number(x == null) - Number(y == null);
-      return (typeof x === 'number' ? x - y : String(x).localeCompare(String(y))) * dir;
-    });
+  const data = state.result?.trials || [];
+  // Hand over a new array only when the trials changed, so the table reuses its sorted rows.
+  if (data !== trialData) {
+    trialData = data;
+    trialTable.setOptions((old) => ({ ...old, data: [...data] }));
   }
+  const rows = trialTable.getRowModel().rows;
+  $('bench-trials-count').textContent =
+    rows.length === data.length ? plural(data.length, 'trial') : `${rows.length} of ${plural(data.length, 'trial')}`;
   $('bench-trials-head').innerHTML =
-    TRIAL_COLS.map(
-      ([k, label, numeric]) =>
-        `<th scope="col" class="${numeric ? 'num' : ''}" ${key === k ? `aria-sort="${dir > 0 ? 'ascending' : 'descending'}"` : ''}><button type="button" class="sort-btn" data-sort="${k}">${label}${key === k ? (dir > 0 ? ' ▲' : ' ▼') : ''}</button></th>`,
-    ).join('') + '<th scope="col" aria-label="Stills"></th>';
-  $('bench-trials-body').innerHTML = trials
-    .map(
-      (t) => `<tr>
+    trialTable
+      .getAllLeafColumns()
+      .map((column) => {
+        const sorted = column.getIsSorted();
+        return `<th scope="col" class="${column.columnDef.meta.numeric ? 'num' : ''}" ${sorted ? `aria-sort="${sorted === 'asc' ? 'ascending' : 'descending'}"` : ''}><button type="button" class="sort-btn" data-sort="${column.id}">${column.columnDef.header}${sorted ? (sorted === 'asc' ? ' ▲' : ' ▼') : ''}</button></th>`;
+      })
+      .join('') + '<th scope="col" aria-label="Stills"></th>';
+  $('bench-trials-body').innerHTML = rows.length
+    ? rows
+        .map(({ original: t }) => `<tr>
         <td><strong>${esc(encoderName(t.encoder))}</strong><code class="cell-id">${esc(t.encoder)}</code></td>
         <td>${esc(t.variant_label || t.variant)}</td>
         <td class="wrap">${esc(t.sample)}</td>
@@ -949,20 +990,25 @@ function renderTrials() {
         <td><div class="row" style="flex-wrap:nowrap;justify-content:flex-end">${
           t.cache_hit && t.cache_hit !== 'miss' ? '<span class="chip">Reused</span>' : ''
         }${t.vmaf != null ? `<button type="button" class="small" data-review-trial="${esc(t.id)}">Compare stills</button>` : '<span class="chip">XPSNR</span>'}</div></td>
-      </tr>`,
-    )
-    .join('');
+      </tr>`)
+        .join('')
+    : `<tr><td colspan="${TRIAL_COLS.length + 1}"><div class="empty">No trial matches this filter.</div></td></tr>`;
   $('bench-trials-body').querySelectorAll('[data-review-trial]').forEach((btn) => {
     btn.addEventListener('click', () => openReviewDialog(btn.dataset.reviewTrial));
   });
 }
 
+// Click sorts by one column; Shift+click adds a second sort.
 $('bench-trials-head').addEventListener('click', (event) => {
   const key = event.target.closest('[data-sort]')?.dataset.sort;
   if (!key) return;
-  state.trialSort = { key, dir: state.trialSort.key === key ? -state.trialSort.dir : 1 };
+  trialTable.getColumn(key).toggleSorting(undefined, event.shiftKey);
   renderTrials();
   $('bench-trials-head').querySelector(`[data-sort="${key}"]`)?.focus();
+});
+$('bench-trials-filter').addEventListener('input', (event) => {
+  trialTable.setGlobalFilter(event.target.value.trim());
+  renderTrials();
 });
 
 // A pack preset is one measured setting; two goals can land on the same one.

@@ -711,10 +711,16 @@ dialog::backdrop { background: var(--scrim); }
           </div>
 
           <div class="stack rule-top">
-            <div>
-              <h3>All measured trials</h3>
-              <p class="note">Select a column heading to sort. Open stills to compare a trial against the original.</p>
+            <div class="subhead">
+              <div>
+                <h3>All measured trials</h3>
+                <p class="note">Select a column heading to sort; Shift adds a second sort. Open stills to compare a trial against the original.</p>
+              </div>
+              <label class="field">Filter by encoder, lane, scene or effort
+                <input id="bench-trials-filter" type="search" placeholder="nvenc, AV1, compact…" autocomplete="off">
+              </label>
             </div>
+            <p id="bench-trials-count" class="note tabular" role="status"></p>
             <div class="table-wrap">
               <table>
                 <thead><tr id="bench-trials-head"></tr></thead>

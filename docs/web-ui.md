@@ -32,6 +32,7 @@ Closing the UI with Ctrl+C stops a running job and waits for it to finish cleanl
    - Choose a progressive depth (**Scout ~3 min**, **Quick ~10 min**, **Standard ~20 min**, or **Thorough ~45 min**) and wall-clock allowance. Completed encodes are cached in a shared content-addressed store and reused when you upgrade depth or refine a point.
    - Watch TanStack Charts update live over Server-Sent Events (SSE). The charts ring and label each preset in your pack and draw your quality floor as a dashed line; trials below it are faded. Dragging the floor slider moves the line as a preview (**Apply** re-picks the pack), and pointing at a preset card or a chart point highlights its counterpart.
    - Each preset card shows a frame from that encode (select it to compare with the original), the weakest VMAF against your floor, the size against the original as a picture, and the encode speed. Two goals that land on the same setting share one card.
+   - **All measured trials** is a TanStack Table: type in the filter box to narrow by encoder, lane, scene or effort, select a column heading to sort, and hold Shift to add a second sort.
    - Click a point to refine one more quality/effort setting, inspect native stills with a comparison wipe slider, and save the **4-slot Preset Pack** (`Quality priority`, `Balanced everyday`, `Smallest storage`, `Fastest encode`) directly to your Preset Library.
    - Open the standalone offline `report.html` generated beside the run for sharing.
 
