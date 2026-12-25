@@ -335,25 +335,46 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
             token = self.headers.get("X-ArchiveBench-Token", "")
             return bool(token) and secrets.compare_digest(token, state.csrf_token)
 
+        def _index_html(self) -> bytes:
+            template = (ASSETS_DIR / "app.html").read_text(encoding="utf-8")
+            boot = {
+                "initial_view": state.initial_view,
+                "initial_paths": state.initial_paths,
+                "preset_directory": str(state.preset_dir),
+                "depths": DEPTHS,
+            }
+            boot_json = json.dumps(boot, ensure_ascii=True).replace("<", "\\u003c")
+            return (
+                template.replace("__CSRF__", state.csrf_token)
+                .replace("__BOOT__", boot_json)
+                .encode("utf-8")
+            )
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path == "/":
+                html = self._index_html()
+                self._send_headers(HTTPStatus.OK, "text/html; charset=utf-8", len(html))
+                return
+            if path in ("/assets/app.js", "/assets/report.js"):
+                asset = ASSETS_DIR / path.rsplit("/", 1)[-1]
+                if asset.is_file():
+                    self._send_headers(
+                        HTTPStatus.OK,
+                        "text/javascript; charset=utf-8",
+                        asset.stat().st_size,
+                    )
+                    return
+            self._send_headers(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", 0)
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
             query = parse_qs(parsed.query)
             try:
                 if path == "/":
-                    template = (ASSETS_DIR / "app.html").read_text(encoding="utf-8")
-                    boot = {
-                        "initial_view": state.initial_view,
-                        "initial_paths": state.initial_paths,
-                        "preset_directory": str(state.preset_dir),
-                        "depths": DEPTHS,
-                    }
-                    boot_json = json.dumps(boot, ensure_ascii=True).replace("<", "\\u003c")
-                    html = (
-                        template.replace("__CSRF__", state.csrf_token)
-                        .replace("__BOOT__", boot_json)
-                        .encode("utf-8")
-                    )
+                    html = self._index_html()
                     self._send_headers(HTTPStatus.OK, "text/html; charset=utf-8", len(html))
                     self.wfile.write(html)
                     return

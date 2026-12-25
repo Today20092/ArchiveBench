@@ -280,6 +280,10 @@ def test_initial_run_preload_serves_results(tmp_path):
     thread.start()
     try:
         base = f"http://127.0.0.1:{server.server_address[1]}"
+        head_req = urllib.request.Request(f"{base}/", method="HEAD")
+        with urllib.request.urlopen(head_req, timeout=10) as head_resp:
+            assert head_resp.status == 200
+            assert "text/html" in head_resp.headers.get("Content-Type", "")
         status, app_state = _req(f"{base}/api/state")
         assert status == 200
         assert app_state["active_run_id"] is not None

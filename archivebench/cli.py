@@ -885,12 +885,35 @@ def main() -> None:
                     raise ValueError("Supply at least one source clip or folder")
                 depth_cfg = DEPTHS[args.depth]
                 scene_count = max(1, args.scenes or int(depth_cfg["max_scenes"]))
-                with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
-                    scenes = suggest_scenes(
-                        args.sources,
-                        count=scene_count,
-                        sample_seconds=args.sample_seconds or depth_cfg["default_sample_seconds"],
-                    )
+                existing_samples = []
+                existing_results_path = args.output / "results.json"
+                if existing_results_path.is_file():
+                    try:
+                        existing = json.loads(existing_results_path.read_text(encoding="utf-8"))
+                    except OSError, ValueError:
+                        existing = {}
+                    if existing.get("strategy") == "progressive":
+                        prior = list(existing.get("config", {}).get("samples", []))
+                        resolved_sources = {p.resolve() for p in args.sources}
+                        if (
+                            len(prior) >= scene_count
+                            and prior
+                            and all(
+                                Path(s["path"]).resolve() in resolved_sources
+                                for s in prior[:scene_count]
+                            )
+                        ):
+                            existing_samples = prior
+                if existing_samples:
+                    scenes = existing_samples
+                else:
+                    with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+                        scenes = suggest_scenes(
+                            args.sources,
+                            count=scene_count,
+                            sample_seconds=args.sample_seconds
+                            or depth_cfg["default_sample_seconds"],
+                        )
                 selected_lanes = args.lanes or ["match-source"]
                 variants = []
                 for lane_id in selected_lanes:
@@ -962,6 +985,7 @@ def main() -> None:
                     "output": str(args.output.resolve()),
                     "report": str((args.output / "report.html").resolve()),
                     "completed_trials": len(value.get("trials", value.get("added", []))),
+                    "session_seconds": round(float(value.get("session_seconds", 0.0)), 2),
                     "selected_encoders": selected_encoders,
                     "validation_status": value.get("validation_status", "measured starting points"),
                     "telemetry": value.get("telemetry"),

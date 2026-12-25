@@ -640,7 +640,7 @@ def _pick_starts_from_packets(
                 "csv=p=0",
                 str(path),
             ],
-            timeout=10,
+            timeout=20,
         )
         max_bin = max(0, int((duration - sample_seconds) // sample_seconds))
         for line in raw.splitlines():
@@ -1462,6 +1462,54 @@ def run_progressive(
                 raise ValueError(
                     "Existing run folder uses a different strategy; choose a new output folder"
                 )
+            existing_samples = list(existing_result.get("config", {}).get("samples", []))
+            if not existing_samples:
+                for idx, sample_meta in enumerate(
+                    s
+                    for s in existing_result.get("samples", [])
+                    if s.get("stage", "tuning") == "tuning"
+                ):
+                    fallback_path = (
+                        sample_meta.get("path")
+                        or sample_meta.get("video", {}).get("path")
+                        or (sources_cfg[idx]["path"] if idx < len(sources_cfg) else None)
+                    )
+                    if fallback_path is None:
+                        continue
+                    existing_samples.append(
+                        {
+                            "path": str(fallback_path),
+                            "label": sample_meta.get("label", Path(fallback_path).name),
+                            "start": float(sample_meta["start"]),
+                            "seconds": float(sample_meta["seconds"]),
+                        }
+                    )
+            if existing_samples:
+                reconciled_samples: list[dict[str, Any]] = []
+                for idx, existing_sample in enumerate(existing_samples):
+                    existing_path = Path(existing_sample["path"]).resolve()
+                    if (
+                        idx < len(sources_cfg)
+                        and Path(sources_cfg[idx]["path"]).resolve() != existing_path
+                    ):
+                        raise ValueError(
+                            "Source clip differs from existing run; choose a new output folder"
+                        )
+                    reconciled_samples.append(dict(existing_sample))
+                for extra in sources_cfg[len(existing_samples) :]:
+                    extra_path = Path(extra["path"]).resolve()
+                    extra_start = float(extra["start"])
+                    extra_seconds = float(extra["seconds"])
+                    overlaps = any(
+                        Path(old["path"]).resolve() == extra_path
+                        and abs(extra_start - float(old["start"]))
+                        < max(float(old["seconds"]), extra_seconds)
+                        for old in reconciled_samples
+                    )
+                    if not overlaps:
+                        reconciled_samples.append(dict(extra))
+                sources_cfg = reconciled_samples
+                normalized_config["samples"] = reconciled_samples
             result = existing_result
             result["config"] = normalized_config
             result["status"] = "running"
