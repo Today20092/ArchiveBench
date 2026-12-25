@@ -27,6 +27,13 @@ from .formats import VARIANT_PRESETS, format_variants, output_video
 from .hardware import availability, inventory, probe_encode
 from .hardware_limits import check_capability
 from .presets import make_preset, resolve_settings
+from .scoring import (
+    analyze_pareto_frontier,
+    detect_scoring_backends,
+    optimal_vmaf_threads,
+    predict_quality_curve,
+    score_xpsnr,
+)
 from .telemetry import TelemetrySampler, aggregate_telemetry
 from .validation import validation_sections
 
@@ -239,83 +246,10 @@ def predict_quality(
 ) -> int | None:
     """Curve-fit next integer quality control toward target_vmaf from measured (quality, vmaf) pairs.
 
-    Never fabricates metrics; returns None if already satisfied, duplicate, or insufficient data.
+    Uses linear interpolation on 2 points, Fritsch-Carlson monotonic PCHIP on 3+ points, and
+    asymptotic logit-VMAF extrapolation above VMAF 92. Never fabricates metrics.
     """
-    if len(points) < 2:
-        return None
-    buckets: dict[int, list[float]] = {}
-    for quality, vmaf in points:
-        if math.isfinite(vmaf):
-            buckets.setdefault(int(quality), []).append(float(vmaf))
-    if len(buckets) < 2:
-        return None
-    ordered = sorted((q, statistics.mean(vs)) for q, vs in buckets.items())
-    measured_qs = {q for q, _ in ordered}
-
-    # Check if already very close to target.
-    closest_q, closest_v = min(ordered, key=lambda item: abs(item[1] - target_vmaf))
-    if abs(closest_v - target_vmaf) <= 0.5:
-        return None
-
-    # 1. Look for tightest bracketing pair spanning target_vmaf.
-    brackets: list[tuple[int, float, int, float]] = []
-    for (q1, v1), (q2, v2) in zip(ordered, ordered[1:]):
-        if min(v1, v2) <= target_vmaf <= max(v1, v2) and (q2 - q1) > 1:
-            brackets.append((q1, v1, q2, v2))
-
-    raw: float | None = None
-    active_bracket: tuple[int, int] | None = None
-    if brackets:
-        q1, v1, q2, v2 = min(brackets, key=lambda b: (b[2] - b[0], abs(b[3] - b[1])))
-        active_bracket = (q1, q2)
-        if v2 == v1:
-            raw = (q1 + q2) / 2
-        else:
-            raw = q1 + (target_vmaf - v1) * (q2 - q1) / (v2 - v1)
-    else:
-        # 2. Clamped linear extrapolation (max +/-10 step).
-        # Pick boundary pair on the side closest to target_vmaf.
-        if all(target_vmaf > v for _, v in ordered):
-            (q1, v1), (q2, v2) = ordered[0], ordered[1]
-            anchor_q, anchor_v = ordered[-1] if inverted else ordered[0]
-        else:
-            (q1, v1), (q2, v2) = ordered[-2], ordered[-1]
-            anchor_q, anchor_v = ordered[0] if inverted else ordered[-1]
-        if v2 != v1:
-            slope = (q2 - q1) / (v2 - v1)
-            expected_positive = inverted
-            if (slope > 0) == expected_positive:
-                delta = (target_vmaf - anchor_v) * slope
-            else:
-                # Noisy/flat slope: safe fixed step in the correct quality direction.
-                step = 4.0 if (target_vmaf > anchor_v) == inverted else -4.0
-                delta = step
-        else:
-            step = 4.0 if (target_vmaf > anchor_v) == inverted else -4.0
-            delta = step
-        delta = max(-10.0, min(10.0, delta))
-        raw = anchor_q + delta
-
-    candidate = max(low, min(high, round(raw)))
-    if candidate not in measured_qs:
-        return candidate
-
-    # Avoid duplicates: pick adjacent unmeasured integer inside bracket or toward target.
-    if active_bracket is not None:
-        q1, q2 = active_bracket
-        inner = [q for q in range(q1 + 1, q2) if q not in measured_qs]
-        if inner:
-            return min(inner, key=lambda q: abs(q - raw))
-        return None
-
-    if abs(closest_v - target_vmaf) <= 1.5:
-        return None
-    direction = 1 if ((target_vmaf > closest_v) == inverted) else -1
-    for step_size in range(1, 3):
-        neighbor = candidate + direction * step_size
-        if low <= neighbor <= high and neighbor not in measured_qs:
-            return neighbor
-    return None
+    return predict_quality_curve(points, target_vmaf, low, high, inverted=inverted)
 
 
 def _default_cache_dir(cache_dir: Path | None = None) -> Path:
@@ -772,9 +706,10 @@ def _config_key(trial: dict[str, Any]) -> tuple[str, str, str, int]:
 
 
 def _frontier_keys(rows: list[dict[str, Any]]) -> set[tuple[str, str, str, int]]:
+    scored = [r for r in rows if r.get("vmaf") is not None and math.isfinite(float(r["vmaf"]))]
     return {
         _config_key(row)
-        for row in rows
+        for row in scored
         if not any(
             other["variant"] == row["variant"]
             and other["sample"] == row["sample"]
@@ -786,7 +721,7 @@ def _frontier_keys(rows: list[dict[str, Any]]) -> set[tuple[str, str, str, int]]
                 or other["encode_seconds"] < row["encode_seconds"]
                 or other["vmaf"] > row["vmaf"]
             )
-            for other in rows
+            for other in scored
         )
     }
 
@@ -804,10 +739,12 @@ def _aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for (variant, encoder, effort, quality), by_sample in groups.items():
         trials = list(by_sample.values())
+        if any(t.get("vmaf") is None or not math.isfinite(float(t["vmaf"])) for t in trials):
+            continue
         seconds = sum(sample_map[sid]["seconds"] for sid in by_sample)
         total_bytes = sum(t["bytes"] for t in trials)
         total_encode = sum(t["encode_seconds"] for t in trials)
-        min_vmaf = min(t["vmaf"] for t in trials)
+        min_vmaf = min(float(t["vmaf"]) for t in trials)
         p5_vals = [t["vmaf_p5"] for t in trials if t.get("vmaf_p5") is not None]
         ssim_vals = [t["ssim"] for t in trials if t.get("ssim") is not None]
         validation = [
@@ -818,6 +755,7 @@ def _aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
             and t["encoder"] == encoder
             and t.get("effort", "balanced") == effort
             and int(t["quality"]) == quality
+            and t.get("vmaf") is not None
         ]
         val_req = int(result.get("validation_required", 0))
         shortlisted = next(
@@ -978,7 +916,34 @@ def _make_slot_preset(
     return preset
 
 
-def _select_pack_slots(result: dict[str, Any], rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _slots_for_floor(quality_floor: float | None) -> tuple[dict[str, Any], ...]:
+    if quality_floor is None:
+        return PACK_SLOTS
+    floor = max(75.0, min(99.0, float(quality_floor)))
+    targets = {
+        "max_quality": round(min(98.5, max(floor + 2.5, 96.0)), 1),
+        "balanced": round(floor, 1),
+        "smallest": round(max(80.0, floor - 3.0), 1),
+        "fastest": round(floor, 1),
+    }
+    return tuple(
+        {
+            **slot,
+            "target_vmaf": targets[slot["id"]],
+            "description": (
+                f"Custom floor: {slot['label'].lower()} reaching VMAF {targets[slot['id']]:.1f} or higher."
+            ),
+        }
+        for slot in PACK_SLOTS
+    )
+
+
+def _select_pack_slots(
+    result: dict[str, Any],
+    rows: list[dict[str, Any]],
+    *,
+    quality_floor: float | None = None,
+) -> list[dict[str, Any]]:
     complete_rows = [r for r in rows if r["complete"]]
     pool = complete_rows if complete_rows else rows
     if not pool:
@@ -986,7 +951,7 @@ def _select_pack_slots(result: dict[str, Any], rows: list[dict[str, Any]]) -> li
     slots: list[dict[str, Any]] = []
     min_bytes = max(1.0, min(r["bytes"] for r in pool))
     min_time = max(0.001, min(r["encode_seconds"] for r in pool))
-    for slot in PACK_SLOTS:
+    for slot in _slots_for_floor(quality_floor):
         target = slot["target_vmaf"]
         qualifying = [r for r in pool if r["vmaf"] >= target]
         met_tier = bool(qualifying)
@@ -1063,20 +1028,61 @@ def _select_pack_slots(result: dict[str, Any], rows: list[dict[str, Any]]) -> li
     return slots
 
 
-def build_preset_pack(result: dict[str, Any]) -> dict[str, Any]:
+def build_preset_pack(
+    result: dict[str, Any],
+    *,
+    quality_floor: float | None = None,
+) -> dict[str, Any]:
     """Build 4-slot goal-based Preset Packs per variant and overall from benchmark results."""
+    clamped_floor = (
+        round(max(75.0, min(99.0, float(quality_floor))) * 2.0) / 2.0
+        if quality_floor is not None
+        else None
+    )
     rows = _aggregate_configs(result)
     by_variant: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         by_variant.setdefault(row["variant"], []).append(row)
     variant_packs = {
-        variant: _select_pack_slots(result, vrows) for variant, vrows in by_variant.items()
+        variant: _select_pack_slots(result, vrows, quality_floor=clamped_floor)
+        for variant, vrows in by_variant.items()
     }
+    slots = _select_pack_slots(result, rows, quality_floor=clamped_floor)
+    pareto_analysis = analyze_pareto_frontier(rows)
+    savings_vs_default_pct: float | None = None
+    savings_vs_default_bps: float | None = None
+    if clamped_floor is not None and rows:
+        default_slots = _select_pack_slots(result, rows, quality_floor=None)
+        default_bal = next((s for s in default_slots if s["id"] == "balanced"), None)
+        custom_bal = next((s for s in slots if s["id"] == "balanced"), None)
+        if (
+            default_bal
+            and custom_bal
+            and default_bal.get("bytes", 0) > 0
+            and custom_bal.get("bytes", 0) > 0
+        ):
+            savings_vs_default_pct = round(
+                (1.0 - float(custom_bal["bytes"]) / float(default_bal["bytes"])) * 100.0,
+                1,
+            )
+            if (
+                default_bal.get("video_bytes_per_second") is not None
+                and custom_bal.get("video_bytes_per_second") is not None
+            ):
+                savings_vs_default_bps = round(
+                    float(default_bal["video_bytes_per_second"])
+                    - float(custom_bal["video_bytes_per_second"]),
+                    1,
+                )
     return {
         "version": 1,
         "depth": result.get("config", {}).get("depth", "custom"),
         "benchmark_identity": result.get("identity"),
-        "slots": _select_pack_slots(result, rows),
+        "quality_floor": clamped_floor,
+        "savings_vs_default_pct": savings_vs_default_pct,
+        "savings_vs_default_bytes_per_sec": savings_vs_default_bps,
+        "pareto_analysis": pareto_analysis,
+        "slots": slots,
         "variants": variant_packs,
     }
 
@@ -1147,6 +1153,7 @@ def _measure_trial(
     hardware: dict[str, Any],
     work_end: float,
     emit: Callable[[dict[str, Any]], None],
+    scoring_mode: str = "auto",
 ) -> dict[str, Any]:
     ffmpeg = result["config"].get("ffmpeg", "ffmpeg")
     ffprobe = result["config"].get("ffprobe", "ffprobe")
@@ -1184,11 +1191,16 @@ def _measure_trial(
     if existing is not None:
         existing_sub = int(existing.get("subsample", 1))
         existing_ssim = existing.get("ssim") is not None
+        has_vmaf = existing.get("vmaf") is not None
         if (
             Path(existing["output"]).is_file()
             and core.digest(Path(existing["output"])) == existing["sha256"]
         ):
-            if existing_sub <= subsample and (existing_ssim or not include_ssim):
+            if (
+                (has_vmaf or scoring_mode == "fast")
+                and existing_sub <= subsample
+                and (existing_ssim or not include_ssim)
+            ):
                 return existing
             # Reuse verified encode, only re-score at higher precision!
             emit(
@@ -1200,7 +1212,7 @@ def _measure_trial(
                 }
             )
             scoring_start = time.monotonic()
-            threads = result.get("scoring_threads", os.cpu_count() or 1)
+            threads = result.get("scoring_threads", optimal_vmaf_threads())
             measured = core.score(
                 ffmpeg,
                 Path(existing["output"]),
@@ -1214,6 +1226,7 @@ def _measure_trial(
                 threads=threads,
                 include_ssim=include_ssim,
                 count_frames=count_frames,
+                scoring_backend="auto" if scoring_mode != "vmaf" else "libvmaf",
             )
             scoring_seconds = time.monotonic() - scoring_start
             existing.update(
@@ -1322,22 +1335,43 @@ def _measure_trial(
 
     emit({"type": "progress", "stage": "scoring", "trial_id": trial_id, "subsample": subsample})
     scoring_start = time.monotonic()
-    threads = result.get("scoring_threads", os.cpu_count() or 1)
+    threads = result.get("scoring_threads", optimal_vmaf_threads())
     result.setdefault("scoring_threads", threads)
-    measured = core.score(
-        ffmpeg,
-        temporary,
-        reference,
-        video,
-        target["pix_fmt"],
-        directory,
-        subsample,
-        max(1.0, work_end - time.monotonic()),
-        ffprobe,
-        threads=threads,
-        include_ssim=include_ssim,
-        count_frames=count_frames,
-    )
+    if scoring_mode == "fast":
+        xpsnr = score_xpsnr(
+            ffmpeg,
+            temporary,
+            reference,
+            video,
+            target["pix_fmt"],
+            directory,
+            subsample,
+            max(1.0, work_end - time.monotonic()),
+            ffprobe,
+        )
+        measured: dict[str, Any] = {
+            "vmaf": None,
+            "vmaf_p5": None,
+            "ssim": None,
+            "vmaf_frames": [],
+            **xpsnr,
+        }
+    else:
+        measured = core.score(
+            ffmpeg,
+            temporary,
+            reference,
+            video,
+            target["pix_fmt"],
+            directory,
+            subsample,
+            max(1.0, work_end - time.monotonic()),
+            ffprobe,
+            threads=threads,
+            include_ssim=include_ssim,
+            count_frames=count_frames,
+            scoring_backend="auto" if scoring_mode == "auto" else "libvmaf",
+        )
     scoring_seconds = time.monotonic() - scoring_start
     temporary.replace(encoded)
     sha256 = core.digest(encoded)
@@ -1371,22 +1405,23 @@ def _measure_trial(
         **measured,
     }
     result["trials"].append(trial)
-    _write_cache(
-        cache_dir,
-        base_key,
-        subsample,
-        include_ssim,
-        {
-            "sha256": sha256,
-            "bytes": trial["bytes"],
-            "encode_seconds": encode_seconds,
-            "timings": trial["timings"],
-            "preview": preview_url,
-            "output": str(encoded),
-            "scoring_seconds": scoring_seconds,
-            **measured,
-        },
-    )
+    if measured.get("vmaf") is not None:
+        _write_cache(
+            cache_dir,
+            base_key,
+            subsample,
+            include_ssim,
+            {
+                "sha256": sha256,
+                "bytes": trial["bytes"],
+                "encode_seconds": encode_seconds,
+                "timings": trial["timings"],
+                "preview": preview_url,
+                "output": str(encoded),
+                "scoring_seconds": scoring_seconds,
+                **measured,
+            },
+        )
     emit({"type": "trial", "trial": trial, "cache_hit": "miss"})
     return trial
 
@@ -1435,6 +1470,15 @@ def run_progressive(
         ffmpeg = config.get("ffmpeg", "ffmpeg")
         ffprobe = config.get("ffprobe", "ffprobe")
 
+        scoring_pref = str(config.get("scoring", "auto"))
+        if scoring_pref not in ("auto", "vmaf", "fast"):
+            raise ValueError("Unsupported scoring mode; choose auto, vmaf, or fast")
+        backends = detect_scoring_backends(ffmpeg)
+        use_fast_prescreen = (
+            scoring_pref == "fast"
+            and bool(backends.get("xpsnr"))
+            and depth_name in ("scout", "quick")
+        )
         normalized_config = {
             **config,
             "version": 1,
@@ -1442,6 +1486,7 @@ def run_progressive(
             "mode": "thorough" if depth_name == "thorough" else "quick",
             "profile": config.get("profile", "compact"),
             "depth": depth_name,
+            "scoring": scoring_pref,
             "budget_minutes": budget_minutes,
             "subsample": depth["subsample"],
             "include_ssim": depth["include_ssim"],
@@ -1708,6 +1753,7 @@ def run_progressive(
                 effort: str,
                 quality: int,
                 stage: str = "tuning",
+                scoring_mode: str | None = None,
             ) -> bool:
                 if stopped() or time.monotonic() >= work_end:
                     return False
@@ -1716,6 +1762,11 @@ def run_progressive(
                 video = contexts[sample_id]
                 sample = sources_cfg[int(sample_id.split("-")[-1]) - 1]
                 ref_path, ref_sha = references[sample_id]
+                effective_mode = (
+                    scoring_mode
+                    if scoring_mode is not None
+                    else ("fast" if use_fast_prescreen else scoring_pref)
+                )
                 try:
                     target = output_video(video, {**variant, "encoder": encoder})
                     _measure_trial(
@@ -1739,6 +1790,7 @@ def run_progressive(
                         hardware=hardware,
                         work_end=work_end,
                         emit=emit,
+                        scoring_mode=effective_mode,
                     )
                     core.save(result_path, result)
                     return True
@@ -1760,6 +1812,44 @@ def run_progressive(
                         blocked.add((variant["id"], encoder))
                     return False
 
+            def promote_xpsnr_candidates(per_encoder_limit: int) -> None:
+                if not use_fast_prescreen or first_sample is None:
+                    return
+                publish("promoting_finalists")
+                for variant in variants:
+                    for encoder in encoders:
+                        if stopped() or time.monotonic() >= work_end:
+                            return
+                        screened = [
+                            t
+                            for t in result["trials"]
+                            if t.get("stage", "tuning") == "tuning"
+                            and t["sample"] == first_sample
+                            and t["variant"] == variant["id"]
+                            and t["encoder"] == encoder
+                            and t.get("vmaf") is None
+                            and t.get("xpsnr_y") is not None
+                        ]
+                        if not screened:
+                            continue
+                        # Promote highest XPSNR first (plus smallest file if limit >= 2).
+                        picks = [max(screened, key=lambda t: float(t["xpsnr_y"]))]
+                        if per_encoder_limit >= 2 and len(screened) > 1:
+                            remaining = [t for t in screened if t["id"] != picks[0]["id"]]
+                            if remaining:
+                                picks.append(min(remaining, key=lambda t: int(t["bytes"])))
+                        for pick in picks[:per_encoder_limit]:
+                            if stopped() or time.monotonic() >= work_end:
+                                return
+                            attempt_trial(
+                                first_sample,
+                                variant,
+                                encoder,
+                                pick.get("effort", "balanced"),
+                                int(pick["quality"]),
+                                scoring_mode="auto",
+                            )
+
             # Phase A: Spaced anchor encodes on first scene (balanced effort, hardware first).
             if first_sample is not None:
                 publish("anchors")
@@ -1778,6 +1868,8 @@ def run_progressive(
 
             # Phase B: 1-shot curve-fit predictions on first scene.
             targets = normalized_config["predict_targets"]
+            if use_fast_prescreen and first_sample is not None:
+                promote_xpsnr_candidates(per_encoder_limit=2 if targets else 1)
             if (
                 first_sample is not None
                 and targets
@@ -1802,6 +1894,7 @@ def run_progressive(
                                 and t["variant"] == variant["id"]
                                 and t["encoder"] == encoder
                                 and t.get("effort", "balanced") == "balanced"
+                                and t.get("vmaf") is not None
                             ]
                             _, _, low, high, _ = SPECS[encoder]
                             pred = predict_quality(
@@ -1812,7 +1905,14 @@ def run_progressive(
                                 inverted=encoder.endswith("_videotoolbox"),
                             )
                             if pred is not None:
-                                attempt_trial(first_sample, variant, encoder, "balanced", pred)
+                                attempt_trial(
+                                    first_sample,
+                                    variant,
+                                    encoder,
+                                    "balanced",
+                                    pred,
+                                    scoring_mode="auto",
+                                )
 
             # Phase C: Extra effort profiles on frontier/winning encoders only.
             extra_efforts = [e for e in normalized_config["efforts"] if e != "balanced"]
@@ -2063,7 +2163,9 @@ def run_progressive(
                     "add --lane 420-10-original to explicitly compare 10-bit 4:2:0."
                 )
             result["warnings"] = warnings
+            result["scoring_backends"] = backends
             result["preset_pack"] = build_preset_pack(result)
+            result["pareto_analysis"] = result["preset_pack"].get("pareto_analysis")
             result["session_seconds"] = time.monotonic() - started
             result["budget_overrun_seconds"] = max(0.0, result["session_seconds"] - budget_seconds)
             emit({"type": "pack", "preset_pack": result["preset_pack"]})

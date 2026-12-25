@@ -655,6 +655,7 @@ async function startBenchmark(depthOverride = null, upgrade = false) {
   }
   const body = {
     depth,
+    scoring: $('bench-scoring')?.value || 'auto',
     budget_minutes: Number($('bench-budget').value) || state.depths[depth]?.budget_minutes || 5,
     variants: variants.length ? variants : undefined,
     samples: samples.length ? samples : undefined,
@@ -851,7 +852,7 @@ function renderTrials() {
         <td class="num">${esc(fmtNum(t.encode_seconds))}</td>
         <td><div class="row" style="flex-wrap:nowrap;justify-content:flex-end">${
           t.cache_hit && t.cache_hit !== 'miss' ? '<span class="chip">Reused</span>' : ''
-        }<button type="button" class="small" data-review-trial="${esc(t.id)}">Compare stills</button></div></td>
+        }${t.vmaf != null ? `<button type="button" class="small" data-review-trial="${esc(t.id)}">Compare stills</button>` : '<span class="chip">XPSNR</span>'}</div></td>
       </tr>`,
     )
     .join('');
@@ -927,7 +928,42 @@ function renderResults() {
   if (encoders.includes(keep[1])) $('refine-encoder').value = keep[1];
 
   // Preset Pack cards: one large figure, two supporting rows, then the recipe.
-  const slots = result.preset_pack?.slots || [];
+  const pack = result.preset_pack || {};
+  const paretoInfo = result.pareto_analysis || pack.pareto_analysis;
+  const kneeBox = $('pareto-knee-callout');
+  if (paretoInfo?.summary) {
+    $('pareto-knee-text').textContent = paretoInfo.summary;
+    kneeBox.hidden = false;
+  } else {
+    kneeBox.hidden = true;
+  }
+  const scoredCount = trials.filter((t) => t.vmaf != null).length;
+  const floorBar = $('floor-bar');
+  if (scoredCount >= 2) {
+    floorBar.hidden = false;
+    const activeFloor = pack.quality_floor;
+    const shownFloor = activeFloor != null ? Number(activeFloor) : 93.0;
+    $('quality-floor-range').value = String(shownFloor);
+    $('quality-floor-value').textContent = shownFloor.toFixed(1);
+    $('quality-floor-reset-btn').hidden = activeFloor == null;
+    if (activeFloor != null) {
+      const extra = pack.savings_vs_default_pct;
+      const extraNote =
+        extra != null && extra > 0
+          ? ` Balanced saves ${extra.toFixed(1)}% more space vs. VMAF 93.`
+          : extra != null && extra < 0
+            ? ` Balanced uses ${Math.abs(extra).toFixed(1)}% more space vs. VMAF 93.`
+            : ' Same Balanced size as default VMAF 93.';
+      $('floor-savings-note').textContent = `Custom floor active: VMAF ${shownFloor.toFixed(1)}.${extraNote}`;
+    } else {
+      $('floor-savings-note').textContent =
+        'Default target is VMAF 93. Lower it to save more space, or calibrate blindly with your eyes.';
+    }
+  } else {
+    floorBar.hidden = true;
+  }
+
+  const slots = pack.slots || [];
   if (!slots.length) {
     $('pack-grid').innerHTML = '<div class="empty">The preset pack appears here as soon as the first trials finish.</div>';
   } else {
@@ -1075,6 +1111,209 @@ async function openReviewDialog(trialId) {
 }
 
 $('review-close-btn').addEventListener('click', () => $('review-dialog').close());
+
+// Quality floor slider & 30-second Blind A/B Eye Calibration.
+const calState = {
+  session: null,
+  index: 0,
+  verdicts: {},
+  view: 'crop',
+  grade: 'normal',
+  wipe: 50,
+  showOriginal: false,
+};
+
+$('quality-floor-range').addEventListener('input', (e) => {
+  $('quality-floor-value').textContent = Number(e.target.value).toFixed(1);
+});
+
+async function applyFloorValue(floor, saveProfile = false) {
+  try {
+    const res = await apiPost('/api/bench/pack-floor', {
+      run_dir: state.activeRunDir,
+      quality_floor: floor,
+      save_profile: saveProfile,
+    });
+    state.activeRunId = res.run_id;
+    state.result = res.result;
+    state.packSaved = false;
+    renderResults();
+    showToast(
+      floor == null
+        ? 'Reset Preset Pack to default VMAF targets.'
+        : `Updated Preset Pack for personal floor VMAF ${Number(floor).toFixed(1)}.`,
+    );
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+$('quality-floor-apply-btn').addEventListener('click', () => {
+  applyFloorValue(Number($('quality-floor-range').value), true);
+});
+$('quality-floor-reset-btn').addEventListener('click', () => applyFloorValue(null, false));
+
+function calAssetKey() {
+  if (calState.grade === 'push') return 'push';
+  return calState.view === 'full' ? 'full' : 'crop';
+}
+
+function renderCalibrationStep() {
+  const session = calState.session;
+  if (!session?.items?.length) return;
+  const item = session.items[calState.index];
+  const key = calAssetKey();
+  $('calibrate-dialog-meta').textContent =
+    `${item.blind_label} (${calState.index + 1} of ${session.items.length}) · metrics hidden · frame ${item.frame_index}`;
+  $('calibrate-body').innerHTML = `
+    <div id="cal-stage" class="wipe-wrap ${calState.showOriginal ? 'show-orig' : ''}">
+      <img src="${esc(item.candidate[key])}" alt="Mystery encoded frame">
+      <img class="wipe-orig" id="cal-wipe-orig" style="clip-path:inset(0 ${100 - calState.wipe}% 0 0)" src="${esc(item.original[key])}" alt="Original reference frame">
+    </div>
+    <label class="field">Drag to wipe between Original (left) and ${esc(item.blind_label)} (right)
+      <input id="cal-wipe-range" type="range" min="0" max="100" value="${calState.wipe}">
+    </label>
+    <div class="cal-controls">
+      <div class="segmented" role="group" aria-label="Zoom mode">
+        <button type="button" data-cal-view="crop" aria-pressed="${calState.view === 'crop' && calState.grade !== 'push'}">1:1 detail crop</button>
+        <button type="button" data-cal-view="full" aria-pressed="${calState.view === 'full' && calState.grade !== 'push'}">Full frame</button>
+      </div>
+      <div class="segmented" role="group" aria-label="Grading latitude check">
+        <button type="button" data-cal-grade="normal" aria-pressed="${calState.grade === 'normal'}">Normal</button>
+        <button type="button" data-cal-grade="push" aria-pressed="${calState.grade === 'push'}">Shadow lift (+grading)</button>
+      </div>
+      <button type="button" id="cal-blink-btn" class="small" aria-pressed="${calState.showOriginal}">${calState.showOriginal ? 'Showing Original (Space)' : 'Peek Original (Space)'}</button>
+    </div>
+    <div class="cal-verdicts">
+      <button type="button" id="cal-bad-btn">I see quality loss</button>
+      <button type="button" id="cal-ok-btn" class="primary">Looks good enough</button>
+    </div>`;
+  $('cal-wipe-range').addEventListener('input', (e) => {
+    calState.wipe = Number(e.target.value);
+    calState.showOriginal = false;
+    $('cal-stage').classList.remove('show-orig');
+    $('cal-wipe-orig').style.clipPath = `inset(0 ${100 - calState.wipe}% 0 0)`;
+  });
+  $('calibrate-body').querySelectorAll('[data-cal-view]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      calState.view = btn.dataset.calView;
+      calState.grade = 'normal';
+      renderCalibrationStep();
+    });
+  });
+  $('calibrate-body').querySelectorAll('[data-cal-grade]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      calState.grade = btn.dataset.calGrade;
+      renderCalibrationStep();
+    });
+  });
+  $('cal-blink-btn').addEventListener('click', () => {
+    calState.showOriginal = !calState.showOriginal;
+    renderCalibrationStep();
+  });
+  const choose = async (verdict) => {
+    calState.verdicts[item.token] = verdict;
+    if (calState.index + 1 < session.items.length) {
+      calState.index += 1;
+      renderCalibrationStep();
+    } else {
+      await submitCalibration();
+    }
+  };
+  $('cal-bad-btn').addEventListener('click', () => choose('too_soft'));
+  $('cal-ok-btn').addEventListener('click', () => choose('acceptable'));
+}
+
+async function submitCalibration() {
+  $('calibrate-dialog-meta').textContent = 'Computing your personal quality floor…';
+  $('calibrate-body').innerHTML = '<p class="note">Please wait…</p>';
+  try {
+    const res = await apiPost('/api/bench/calibrate-submit', {
+      run_dir: state.activeRunDir,
+      session_id: calState.session.session_id,
+      verdicts: calState.verdicts,
+      save_profile: true,
+    });
+    state.activeRunId = res.run_id;
+    state.result = res.result;
+    state.packSaved = false;
+    renderResults();
+    const extra = res.extra_saving_vs_default_pct;
+    const extraLine =
+      extra != null && extra > 0
+        ? `Balanced preset saves ${extra.toFixed(1)}% extra space vs. default VMAF 93.`
+        : extra != null && extra < 0
+          ? `Balanced preset uses ${Math.abs(extra).toFixed(1)}% more space than default VMAF 93.`
+          : 'Matches the default VMAF 93 Balanced preset size.';
+    $('calibrate-dialog-meta').textContent = 'Calibration complete — saved to your profile and Preset Pack updated.';
+    $('calibrate-body').innerHTML = `
+      <div class="cal-floor-box">
+        <div>
+          <span class="note" style="display:block">Personal VMAF floor</span>
+          <strong>VMAF ${esc(Number(res.personal_vmaf_floor).toFixed(1))}</strong>
+        </div>
+        <span class="note">${esc(extraLine)}</span>
+      </div>
+      <p class="note">${esc(res.note)}</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Sample</th><th>Encoder</th><th class="num">Quality</th><th class="num">VMAF</th><th class="num">Saved</th><th>Verdict</th></tr></thead>
+          <tbody>
+            ${res.revealed
+              .map(
+                (r) => `<tr>
+                  <td>${esc(r.blind_label)}</td>
+                  <td><code>${esc(r.encoder)}</code></td>
+                  <td class="num">Q${esc(r.quality)}</td>
+                  <td class="num">${esc(Number(r.vmaf).toFixed(2))}</td>
+                  <td class="num">${r.estimated_saving_percent != null ? `${esc(r.estimated_saving_percent)}%` : '—'}</td>
+                  <td><span class="chip ${r.verdict === 'acceptable' ? 'ok' : 'warn'}">${r.verdict === 'acceptable' ? '✓ Acceptable' : '! Loss seen'}</span></td>
+                </tr>`,
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="cal-retake-btn">Retake blind test</button>
+        <button type="button" id="cal-done-btn" class="primary">Use updated Preset Pack</button>
+      </div>`;
+    $('cal-retake-btn').addEventListener('click', openCalibrationDialog);
+    $('cal-done-btn').addEventListener('click', () => $('calibrate-dialog').close());
+    showToast(`Personal floor set to VMAF ${Number(res.personal_vmaf_floor).toFixed(1)}.`);
+  } catch (err) {
+    $('calibrate-body').innerHTML = `<p class="danger-text">${esc(err.message)}</p>`;
+  }
+}
+
+async function openCalibrationDialog() {
+  $('calibrate-dialog-meta').textContent = 'Extracting native 1:1 crop and shadow-lift frames…';
+  $('calibrate-body').innerHTML = '<p class="note">Please wait…</p>';
+  if (!$('calibrate-dialog').open) $('calibrate-dialog').showModal();
+  try {
+    const prep = await apiPost('/api/bench/calibrate-prepare', { run_dir: state.activeRunDir });
+    calState.session = prep;
+    calState.index = 0;
+    calState.verdicts = {};
+    calState.view = 'crop';
+    calState.grade = 'normal';
+    calState.wipe = 50;
+    calState.showOriginal = false;
+    renderCalibrationStep();
+  } catch (err) {
+    $('calibrate-body').innerHTML = `<p class="danger-text">${esc(err.message)}</p>`;
+  }
+}
+
+$('open-calibrate-btn').addEventListener('click', openCalibrationDialog);
+$('calibrate-close-btn').addEventListener('click', () => $('calibrate-dialog').close());
+$('calibrate-dialog').addEventListener('keydown', (e) => {
+  if (e.code === 'Space' && calState.session && $('cal-stage') && e.target.tagName !== 'BUTTON') {
+    e.preventDefault();
+    calState.showOriginal = !calState.showOriginal;
+    renderCalibrationStep();
+  }
+});
 
 // Workspace 2: Preset Library.
 async function refreshLibrary() {

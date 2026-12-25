@@ -248,10 +248,15 @@ def write_report(result: dict[str, Any], directory: Path) -> Path:
         else "|---|---|---|---:|---:|---:|---:|---:|",
     ]
     for row in result["trials"]:
+        vmaf_text = (
+            f"{row['vmaf']:.2f}"
+            if row.get("vmaf") is not None
+            else (f"n/a (XPSNR {row['xpsnr_y']:.1f})" if row.get("xpsnr_y") is not None else "n/a")
+        )
         ssim_text = f"{row['ssim']:.4f}" if row.get("ssim") is not None else "n/a"
         effort_cell = f" {row.get('effort', 'balanced')} |" if has_efforts else ""
         summary.append(
-            f"| {row.get('variant', 'legacy')} | {row['sample']} | {row['encoder']} |{effort_cell} {row['quality']} | {row['vmaf']:.2f} | {ssim_text} | {row['bytes'] / 1024**2:.2f} | {row['encode_seconds']:.2f} |"
+            f"| {row.get('variant', 'legacy')} | {row['sample']} | {row['encoder']} |{effort_cell} {row['quality']} | {vmaf_text} | {ssim_text} | {row['bytes'] / 1024**2:.2f} | {row['encode_seconds']:.2f} |"
         )
     summary.extend(
         [

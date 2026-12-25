@@ -27,6 +27,12 @@ from uuid import uuid4
 from . import core
 from .acceptance import inspect_acceptance, record_acceptance
 from .archive import EXTENSIONS, cleanup, read_manifest, safe
+from .calibration import (
+    apply_quality_floor,
+    load_eye_profile,
+    prepare_eye_calibration,
+    submit_eye_calibration,
+)
 from .estimates import clip_duration_sync, duration_label, measured_rate
 from .hardware import inventory
 from .jobs import plan_report, run_job
@@ -42,6 +48,7 @@ from .progressive import (
 )
 from .report import write_report
 from .review import prepare_review, record_review
+from .scoring import detect_scoring_backends
 from .selection import selection_defaults, selected_job
 from .telemetry import snapshot_sensors
 
@@ -273,6 +280,9 @@ def _allowed_run_asset(run_dir: Path, rel: str) -> Path:
         or rel in ("report.html", "trials.csv", "summary.md")
         or bool(re.fullmatch(r"sample-\d+/original\.jpg", rel))
         or bool(re.fullmatch(r"[a-z0-9-]+/sample-\d+/[a-z0-9_.-]+/preview\.jpg", rel))
+        or bool(
+            re.fullmatch(r"calibration/[0-9a-f]{12}/(?:original|t\d+)-(?:full|crop|push)\.png", rel)
+        )
     )
     if not allowed:
         raise ValueError("Asset path not permitted")
@@ -406,6 +416,8 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         }
                     payload["hardware"] = state.hardware_summary()
                     payload["telemetry"] = snapshot_sensors()
+                    payload["scoring_backends"] = detect_scoring_backends()
+                    payload["eye_profile"] = load_eye_profile()
                     self._send_json(HTTPStatus.OK, payload)
                     return
 
@@ -647,6 +659,114 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 with state.lock:
                     state.last_result = updated
                 self._send_json(HTTPStatus.OK, {"record": record})
+                return
+
+            if path == "/api/bench/calibrate-prepare":
+                with state.lock:
+                    run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
+                if run_dir is None:
+                    raise ValueError("No benchmark run loaded")
+                seed = int(body["seed"]) if body.get("seed") is not None else None
+                prep = prepare_eye_calibration(run_dir, seed=seed)
+                run_id = state.register_run(run_dir)
+                items = []
+                for item in prep["items"]:
+                    items.append(
+                        {
+                            "token": item["token"],
+                            "blind_label": item["blind_label"],
+                            "frame_index": item["frame_index"],
+                            "seconds": item["seconds"],
+                            "original": {
+                                k: f"/api/run-asset?run={run_id}&path={v}"
+                                for k, v in item["original"].items()
+                            },
+                            "candidate": {
+                                k: f"/api/run-asset?run={run_id}&path={v}"
+                                for k, v in item["candidate"].items()
+                            },
+                        }
+                    )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "run_id": run_id,
+                        "session_id": prep["session_id"],
+                        "frame_index": prep["frame_index"],
+                        "seconds": prep["seconds"],
+                        "items": items,
+                        "note": prep["note"],
+                    },
+                )
+                return
+
+            if path == "/api/bench/calibrate-submit":
+                with state.lock:
+                    run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
+                if run_dir is None:
+                    raise ValueError("No benchmark run loaded")
+                cal = submit_eye_calibration(
+                    run_dir,
+                    str(body["session_id"]),
+                    dict(body.get("verdicts") or {}),
+                    save_profile=bool(body.get("save_profile", True)),
+                )
+                updated = json.loads(
+                    (run_dir.resolve() / "results.json").read_text(encoding="utf-8")
+                )
+                run_id = state.register_run(run_dir)
+                with state.lock:
+                    state.last_result = updated
+                state.broadcast(
+                    {
+                        "type": "bench_updated",
+                        "run_id": run_id,
+                        "preset_pack": cal.get("preset_pack"),
+                    }
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        **cal,
+                        "run_id": run_id,
+                        "result": _sanitize_result_for_ui(updated, run_id),
+                    },
+                )
+                return
+
+            if path == "/api/bench/pack-floor":
+                with state.lock:
+                    run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
+                if run_dir is None:
+                    raise ValueError("No benchmark run loaded")
+                raw_floor = body.get("quality_floor")
+                floor = float(raw_floor) if raw_floor is not None else None
+                res = apply_quality_floor(
+                    run_dir,
+                    floor,
+                    save_profile=bool(body.get("save_profile", False)),
+                )
+                updated = json.loads(
+                    (run_dir.resolve() / "results.json").read_text(encoding="utf-8")
+                )
+                run_id = state.register_run(run_dir)
+                with state.lock:
+                    state.last_result = updated
+                state.broadcast(
+                    {
+                        "type": "bench_updated",
+                        "run_id": run_id,
+                        "preset_pack": res.get("preset_pack"),
+                    }
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        **res,
+                        "run_id": run_id,
+                        "result": _sanitize_result_for_ui(updated, run_id),
+                    },
+                )
                 return
 
             if path == "/api/presets/save-pack":
@@ -979,6 +1099,8 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         cfg["encoders"] = body["encoders"]
                     if body.get("efforts"):
                         cfg["efforts"] = body["efforts"]
+                    if body.get("scoring") in ("auto", "vmaf", "fast"):
+                        cfg["scoring"] = body["scoring"]
                 else:
                     depth = str(body.get("depth", "quick"))
                     if depth not in DEPTHS:
@@ -993,6 +1115,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         "version": 1,
                         "strategy": "progressive",
                         "depth": depth,
+                        "scoring": str(body.get("scoring", "auto")),
                         "budget_minutes": float(
                             body.get("budget_minutes", DEPTHS[depth]["budget_minutes"])
                         ),

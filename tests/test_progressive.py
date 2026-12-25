@@ -302,3 +302,40 @@ def test_progressive_upgrade_preserves_existing_sample_starts(tmp_path, monkeypa
     assert bench_out["session_seconds"] >= 0.0
     saved_results = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
     assert saved_results["config"]["samples"][0]["start"] == 0.0
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_progressive_fast_scoring_promotes_finalists_with_real_vmaf(tmp_path):
+    from archivebench.scoring import detect_scoring_backends
+
+    if not detect_scoring_backends("ffmpeg")["xpsnr"]:
+        pytest.skip("FFmpeg build lacks xpsnr filter")
+    clip = _make_clip(tmp_path / "fast.mkv", pix_fmt="yuv420p", seconds=3.0)
+    run_dir = tmp_path / "fast-run"
+    cache_dir = tmp_path / "fast-cache"
+    res = run_progressive(
+        {
+            "version": 1,
+            "strategy": "progressive",
+            "depth": "scout",
+            "scoring": "fast",
+            "budget_minutes": 3.0,
+            "variants": [
+                {
+                    "id": "match-source",
+                    "label": "Match source",
+                    "pixel_format": "source",
+                    "resolution": "original",
+                }
+            ],
+            "encoders": ["libx264"],
+            "samples": [{"path": str(clip), "label": "fast.mkv", "start": 0.0, "seconds": 0.8}],
+        },
+        run_dir,
+        cache_dir=cache_dir,
+    )
+    assert res["status"] == "completed"
+    assert res["preset_pack"]["slots"]
+    assert all(s["vmaf"] is not None for s in res["preset_pack"]["slots"])
+    assert any(t.get("scoring_backend") == "xpsnr" for t in res["trials"])
+    assert any(t.get("vmaf") is not None for t in res["trials"])

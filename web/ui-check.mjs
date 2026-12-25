@@ -131,6 +131,43 @@ try {
   await page.click('#save-pack-btn');
   await page.waitForFunction(() => document.getElementById('toast')?.textContent.includes('Saved '));
 
+  // Verify Pareto knee callout, quality floor slider, and Blind A/B Eye Calibration dialog.
+  await page.waitForSelector('#pareto-knee-callout:not([hidden])');
+  await page.waitForSelector('#floor-bar:not([hidden])');
+  await page.locator('#quality-floor-range').fill('90');
+  await page.locator('#quality-floor-range').dispatchEvent('input');
+  assert.equal(await page.locator('#quality-floor-value').textContent(), '90.0');
+  await page.click('#quality-floor-apply-btn');
+  await page.waitForSelector('#quality-floor-reset-btn:not([hidden])');
+
+  await page.click('#open-calibrate-btn');
+  await page.waitForSelector('#calibrate-dialog[open]');
+  await page.waitForSelector('#cal-stage img', { timeout: 30000 });
+  await page.waitForFunction(() => {
+    const imgs = [...document.querySelectorAll('#cal-stage img')];
+    return imgs.length === 2 && imgs.every((img) => img.complete && img.naturalWidth > 0);
+  });
+  const blindText = await page.locator('#calibrate-body').textContent();
+  assert.equal(/VMAF/i.test(blindText || ''), false, 'Blind stage must not leak VMAF scores');
+  await page.click('[data-cal-grade="push"]');
+  await page.click('[data-cal-view="full"]');
+  await page.click('[data-cal-view="crop"]');
+  await page.click('#cal-blink-btn');
+  await page.click('#cal-blink-btn');
+  // Complete verdicts until reveal table appears.
+  for (let i = 0; i < 6; i += 1) {
+    const okBtn = page.locator('#cal-ok-btn');
+    if (await okBtn.count()) {
+      await okBtn.click();
+      await page.waitForTimeout(150);
+    } else {
+      break;
+    }
+  }
+  await page.waitForSelector('.cal-floor-box', { timeout: 30000 });
+  await page.click('#cal-done-btn');
+  await page.waitForFunction(() => !document.getElementById('calibrate-dialog').open);
+
   // Light theme check + screenshot.
   await page.click('#theme-toggle');
   await page.waitForFunction(() => document.documentElement.classList.contains('light'));
