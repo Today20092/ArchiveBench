@@ -514,6 +514,12 @@ def main() -> None:
     pbench.add_argument("--sample-seconds", type=float, default=5.0)
     pbench.add_argument("--scenes", type=int, default=1)
     pbench.add_argument(
+        "--scoring",
+        choices=("auto", "vmaf", "fast"),
+        default="auto",
+        help="Scoring backend: auto (GPU VMAF if available), vmaf (CPU), or fast (XPSNR pre-screen then VMAF finalists)",
+    )
+    pbench.add_argument(
         "--refine",
         help="Refine one point in an existing progressive run: variant:encoder:effort:quality",
     )
@@ -529,7 +535,24 @@ def main() -> None:
         "--slots", help="Comma-separated slot ids (max_quality,balanced,smallest,fastest)"
     )
     pack.add_argument("--variant", help="Optional variant id to save from")
+    pack.add_argument(
+        "--quality-floor",
+        type=float,
+        dest="quality_floor",
+        help="Optional personal VMAF floor (75-99) to re-target Preset Pack slots",
+    )
     pack.add_argument("--overwrite", action="store_true")
+    cal = commands.add_parser(
+        "calibrate",
+        help="Prepare Blind Eye Calibration stills or apply a personal VMAF floor",
+        epilog="example: archivebench --json calibrate apply runs/quick/results.json --floor 90 --save-profile",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    cal.add_argument("operation", choices=("prepare", "apply", "profile"))
+    cal.add_argument("results", type=Path, nargs="?")
+    cal.add_argument("--floor", type=float, help="Personal VMAF floor (75-99) for apply")
+    cal.add_argument("--save-profile", action="store_true", help="Save floor to user eye profile")
+    cal.add_argument("--clear", action="store_true", help="Clear saved profile (operation=profile)")
     ui = commands.add_parser(
         "ui",
         help="Launch the local ArchiveBench Web UI",
@@ -753,9 +776,13 @@ def main() -> None:
                 value["note"] = (
                     "Hardware/FFmpeg limits exclude known unsupported formats. Remaining candidates need doctor --config CONFIG for bounded exact-format probes."
                 )
+            from .calibration import load_eye_profile
+            from .scoring import detect_scoring_backends
             from .telemetry import snapshot_sensors
 
             value["telemetry"] = snapshot_sensors()
+            value["scoring_backends"] = detect_scoring_backends()
+            value["eye_profile"] = load_eye_profile()
             print(json.dumps(value, indent=2))
         elif args.command == "scan":
             print(json.dumps([str(path) for path in candidates(args.source.resolve())], indent=2))
@@ -932,6 +959,7 @@ def main() -> None:
                     "version": 1,
                     "strategy": "progressive",
                     "depth": args.depth,
+                    "scoring": args.scoring,
                     "budget_minutes": args.budget or depth_cfg["budget_minutes"],
                     "variants": variants,
                     "samples": [
@@ -988,6 +1016,8 @@ def main() -> None:
                     "session_seconds": round(float(value.get("session_seconds", 0.0)), 2),
                     "selected_encoders": selected_encoders,
                     "validation_status": value.get("validation_status", "measured starting points"),
+                    "scoring_backends": value.get("scoring_backends"),
+                    "pareto_analysis": value.get("pareto_analysis"),
                     "telemetry": value.get("telemetry"),
                     "warnings": value.get("warnings", []),
                     "preset_pack": value.get("preset_pack"),
@@ -1003,7 +1033,11 @@ def main() -> None:
             from .progressive import build_preset_pack, save_pack_to_library
 
             data = json.loads(args.results.read_text(encoding="utf-8"))
-            built = data.get("preset_pack") or build_preset_pack(data)
+            built = (
+                build_preset_pack(data, quality_floor=args.quality_floor)
+                if args.quality_floor is not None
+                else (data.get("preset_pack") or build_preset_pack(data))
+            )
             if args.save_dir:
                 slot_list = (
                     [s.strip() for s in args.slots.split(",") if s.strip()] if args.slots else None
@@ -1052,6 +1086,30 @@ def main() -> None:
                     ],
                 }
                 print(json.dumps(built_out, indent=2))
+        elif args.command == "calibrate":
+            from .calibration import (
+                apply_quality_floor,
+                clear_eye_profile,
+                load_eye_profile,
+                prepare_eye_calibration,
+            )
+
+            if args.operation == "profile":
+                if args.clear:
+                    cleared = clear_eye_profile()
+                    print(json.dumps({"cleared": cleared, "profile": None}, indent=2))
+                else:
+                    print(json.dumps({"profile": load_eye_profile()}, indent=2))
+            else:
+                if args.results is None:
+                    raise ValueError("Supply path to results.json")
+                run_dir = args.results.resolve().parent
+                if args.operation == "prepare":
+                    print(json.dumps(prepare_eye_calibration(run_dir), indent=2))
+                else:
+                    floor = args.floor
+                    res = apply_quality_floor(run_dir, floor, save_profile=args.save_profile)
+                    print(json.dumps(res, indent=2))
         elif args.command == "ui":
             from .ui import serve_ui
 

@@ -389,6 +389,25 @@ dialog::backdrop { background: var(--scrim); }
 .wipe-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; background: var(--bg); overflow: hidden; border-radius: var(--radius-chip); }
 .wipe-wrap img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .wipe-wrap .wipe-orig { clip-path: inset(0 50% 0 0); }
+.wipe-wrap.show-orig .wipe-orig { clip-path: inset(0 0 0 0) !important; }
+.insight-strip {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px;
+  padding: 12px 16px; border-radius: var(--radius); background: var(--surface);
+  font-size: 13px; line-height: 20px; color: var(--fg);
+}
+.floor-bar {
+  display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px;
+  padding: 16px; border-radius: var(--radius); background: var(--surface);
+}
+.floor-control { display: flex; flex-direction: column; gap: 8px; flex: 1 1 260px; min-width: 0; }
+.floor-slider-row { display: flex; align-items: center; gap: 12px; }
+.floor-slider-row input[type="range"] { flex: 1 1 auto; min-width: 120px; accent-color: var(--accent); padding: 0; border: 0; background: transparent; }
+.floor-val { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-weight: 650; font-size: 14px; font-variant-numeric: tabular-nums; min-width: 64px; text-align: right; }
+.cal-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.cal-verdicts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.cal-verdicts button { min-height: 48px; font-size: 14px; }
+.cal-floor-box { padding: 16px; border-radius: var(--radius); background: var(--accent-soft); display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px; }
+.cal-floor-box strong { font-size: 24px; line-height: 28px; font-variant-numeric: tabular-nums; }
 /* The toast has its own slot in the header row, so it never covers a control:
    while it shows, the hardware summary beside it shortens. */
 .toast {
@@ -526,6 +545,12 @@ dialog::backdrop { background: var(--scrim); }
             <label class="field">Time budget (minutes)
               <input id="bench-budget" class="w-budget" type="number" min="0.5" max="240" step="0.5" value="3">
             </label>
+            <label class="field">Scoring speed
+              <select id="bench-scoring">
+                <option value="auto" selected>Auto (GPU VMAF if available)</option>
+                <option value="fast">Fast XPSNR pre-screen → VMAF finalists</option>
+              </select>
+            </label>
             <button id="bench-start-btn" type="button">Start benchmark</button>
             <button id="bench-stop-btn" type="button" hidden>Stop after current encode</button>
           </div>
@@ -550,6 +575,24 @@ dialog::backdrop { background: var(--scrim); }
         </div>
         <div class="stack" style="gap:48px">
           <div class="stack">
+            <div id="pareto-knee-callout" class="insight-strip" hidden>
+              <span id="pareto-knee-text"></span>
+            </div>
+            <div id="floor-bar" class="floor-bar" hidden>
+              <div class="floor-control">
+                <div class="subhead" style="gap:8px">
+                  <label for="quality-floor-range" style="font-size:12px;font-weight:600;color:var(--muted)">My quality floor (VMAF)</label>
+                  <span id="quality-floor-value" class="floor-val">93.0</span>
+                </div>
+                <div class="floor-slider-row">
+                  <input id="quality-floor-range" type="range" min="80" max="98" step="0.5" value="93">
+                  <button id="quality-floor-apply-btn" type="button" class="small">Apply</button>
+                  <button id="quality-floor-reset-btn" type="button" class="quiet small" hidden>Reset</button>
+                </div>
+                <span id="floor-savings-note" class="note">Default target is VMAF 93. Lower it to save more space, or calibrate blindly with your eyes.</span>
+              </div>
+              <button id="open-calibrate-btn" type="button" class="tonal">Calibrate with my eyes (30s)</button>
+            </div>
             <div id="pack-grid" class="pack-grid"></div>
             <div class="row">
               <button id="save-pack-btn" type="button" class="primary">Save selected presets to library</button>
@@ -898,6 +941,20 @@ dialog::backdrop { background: var(--scrim); }
       <button id="review-close-btn" type="button" class="quiet">Close</button>
     </div>
     <div id="review-body" class="stack"></div>
+  </div>
+</dialog>
+
+<!-- Blind A/B Eye Calibration dialog -->
+<dialog id="calibrate-dialog" aria-labelledby="calibrate-dialog-title">
+  <div class="dialog-body">
+    <div class="subhead">
+      <div style="min-width:0">
+        <h2 id="calibrate-dialog-title">Blind eye calibration</h2>
+        <p id="calibrate-dialog-meta" class="note">Metrics are hidden until you finish.</p>
+      </div>
+      <button id="calibrate-close-btn" type="button" class="quiet">Close</button>
+    </div>
+    <div id="calibrate-body" class="stack"></div>
   </div>
 </dialog>
 

@@ -235,10 +235,14 @@ def reference_sha(reference: Path) -> str | None:
 def sample_reference(
     directory: Path, source: Path, start: float, video: dict[str, Any], ffmpeg: str, timeout: float
 ) -> Path:
-    """The lossless ffv1 reference for one sample in `directory`, made once and verified on reuse.
+    """The lossless reference for one sample in `directory`, made once and verified on reuse.
 
-    Raises ValueError when a cached reference changed or the disk lacks scratch space.
+    Uses bit-exact libx264 ultrafast (-qp 0) when supported for this exact pixel format (faster
+    decode at 4K), falling back to ffv1 level 3 otherwise. Raises ValueError when a cached
+    reference changed or the disk lacks scratch space.
     """
+    from .scoring import LOSSLESS_X264_PIX_FMTS, x264_lossless_pix_fmts
+
     directory.mkdir(exist_ok=True)
     reference = directory / "reference.mkv"
     if reference.exists():
@@ -249,13 +253,43 @@ def sample_reference(
     if shutil.disk_usage(directory).free < frames + 256 * 1024**2:
         raise ValueError("Insufficient scratch space for a lossless reference")
     temporary = directory / "reference.partial.mkv"
-    run(
-        [ffmpeg, "-v", "error", "-nostdin", "-y", "-ss", str(start), "-i", str(source)]
-        + ["-map", f"0:{video['index']}", "-an", "-frames:v", str(video["frames"])]
-        + ["-c:v", "ffv1", "-level", "3", "-pix_fmt", video["pix_fmt"], *color_args(video)]
-        + [str(temporary)],
-        timeout,
-    )
+    pix_fmt = video["pix_fmt"]
+    base_cmd = [ffmpeg, "-v", "error", "-nostdin", "-y", "-ss", str(start), "-i", str(source)] + [
+        "-map",
+        f"0:{video['index']}",
+        "-an",
+        "-frames:v",
+        str(video["frames"]),
+    ]
+    used_x264 = False
+    if pix_fmt in LOSSLESS_X264_PIX_FMTS and pix_fmt in x264_lossless_pix_fmts(ffmpeg):
+        try:
+            run(
+                base_cmd
+                + [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-qp",
+                    "0",
+                    "-pix_fmt",
+                    pix_fmt,
+                    *color_args(video),
+                    str(temporary),
+                ],
+                timeout,
+            )
+            used_x264 = True
+        except RuntimeError, subprocess.TimeoutExpired:
+            temporary.unlink(missing_ok=True)
+    if not used_x264:
+        run(
+            base_cmd
+            + ["-c:v", "ffv1", "-level", "3", "-pix_fmt", pix_fmt, *color_args(video)]
+            + [str(temporary)],
+            timeout,
+        )
     temporary.replace(reference)
     save(reference.with_name("reference.json"), {"sha256": digest(reference)})
     return reference
@@ -354,7 +388,27 @@ def score(
     *,
     include_ssim: bool = True,
     count_frames: bool = True,
+    scoring_backend: str = "auto",
 ) -> dict[str, Any]:
+    from .scoring import detect_scoring_backends, optimal_vmaf_threads, score_vmaf_cuda
+
+    if scoring_backend == "auto" and not include_ssim:
+        backends = detect_scoring_backends(ffmpeg)
+        if backends.get("libvmaf_cuda") and backends.get("cuda_hwaccel"):
+            try:
+                return score_vmaf_cuda(
+                    ffmpeg,
+                    encoded,
+                    reference,
+                    video,
+                    pixel_format,
+                    directory,
+                    subsample,
+                    timeout,
+                    ffprobe,
+                )
+            except OSError, ValueError, RuntimeError, subprocess.TimeoutExpired:
+                pass
     fps = Fraction(video["fps"])
     pts = f"settb=AVTB,setpts=N*{fps.denominator}/({fps.numerator}*TB),format={pixel_format}"
     model = "vmaf_4k_v0.6.1" if video["width"] >= 3840 else "vmaf_v0.6.1"
@@ -365,7 +419,7 @@ def score(
     distorted = (upscale + "," if upscale else "") + pts
     vmaf_opts = (
         f"libvmaf=model=version={model}:log_fmt=json:log_path=vmaf.json:"
-        f"n_threads={threads or os.cpu_count() or 1}:n_subsample={subsample}"
+        f"n_threads={threads or optimal_vmaf_threads()}:n_subsample={subsample}"
     )
     if include_ssim:
         metric_filter = (
@@ -443,6 +497,7 @@ def score(
         "vmaf": data["pooled_metrics"]["vmaf"]["mean"],
         "vmaf_p5": scores[max(0, int(len(scores) * 0.05) - 1)],
         "ssim": float(ssim_match.group(1)) if ssim_match else None,
+        "scoring_backend": "libvmaf",
         "vmaf_frames": [
             {
                 "frame_index": frame["frameNum"],

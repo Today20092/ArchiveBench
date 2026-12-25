@@ -177,6 +177,42 @@ def test_end_to_end_bench_save_archive_and_cleanup_gates(live_server):
     assert status == 200 and len(save_resp["saved"]) == 1
     preset_path = save_resp["saved"][0]["path"]
 
+    # Test /api/bench/pack-floor, calibrate-prepare (blind), and calibrate-submit.
+    status, floor_resp = _req(
+        f"{base}/api/bench/pack-floor",
+        method="POST",
+        body={"quality_floor": 90.0},
+        token=tok,
+    )
+    assert status == 200 and floor_resp["quality_floor"] == 90.0
+    status, cal_prep = _req(
+        f"{base}/api/bench/calibrate-prepare",
+        method="POST",
+        body={"seed": 7},
+        token=tok,
+    )
+    assert status == 200 and len(cal_prep["items"]) == 2
+    assert "vmaf" not in json.dumps(cal_prep).lower()
+    # Verify blind calibration PNG serves 200 while hidden key.json stays blocked (400).
+    sample_img_url = f"{base}{cal_prep['items'][0]['candidate']['crop']}"
+    with urllib.request.urlopen(sample_img_url, timeout=10) as img_resp:
+        assert img_resp.status == 200 and img_resp.read(8) == b"\x89PNG\r\n\x1a\n"
+    key_status, _ = _req(
+        f"{base}/api/run-asset?run={cal_prep['run_id']}&path=calibration/{cal_prep['session_id']}/key.json"
+    )
+    assert key_status == 400
+    verdicts = {
+        cal_prep["items"][0]["token"]: "too_soft",
+        cal_prep["items"][1]["token"]: "acceptable",
+    }
+    status, cal_sub = _req(
+        f"{base}/api/bench/calibrate-submit",
+        method="POST",
+        body={"session_id": cal_prep["session_id"], "verdicts": verdicts, "save_profile": False},
+        token=tok,
+    )
+    assert status == 200 and cal_sub["personal_vmaf_floor"] >= 75.0
+
     # Scan & preflight archive job.
     status, scan = _req(
         f"{base}/api/archive/scan",
