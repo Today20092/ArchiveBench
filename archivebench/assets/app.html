@@ -408,6 +408,19 @@ dialog::backdrop { background: var(--scrim); }
 .cal-verdicts button { min-height: 48px; font-size: 14px; }
 .cal-floor-box { padding: 16px; border-radius: var(--radius); background: var(--accent-soft); display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px; }
 .cal-floor-box strong { font-size: 24px; line-height: 28px; font-variant-numeric: tabular-nums; }
+.advisory-panel {
+  border-radius: var(--radius); background: var(--surface);
+  outline: 1px solid var(--line); outline-offset: -1px;
+  padding: 12px 16px;
+}
+.advisory-panel summary {
+  cursor: pointer; font-weight: 600; font-size: 13px; line-height: 20px;
+  list-style-position: inside; color: var(--fg);
+}
+.advisory-list { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
+.advisory-item { display: flex; flex-direction: column; gap: 4px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 12.5px; line-height: 18px; }
+.advisory-item:first-child { padding-top: 0; border-top: 0; }
+.advisory-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 /* The toast has its own slot in the header row, so it never covers a control:
    while it shows, the hardware summary beside it shortens. */
 .toast {
@@ -530,6 +543,10 @@ dialog::backdrop { background: var(--scrim); }
           <div id="matrix-container">
             <div class="empty">Inspect footage in step 1 to see which GPU and CPU encoders can handle each format lane.</div>
           </div>
+          <details id="matrix-advisories" class="advisory-panel" hidden>
+            <summary id="matrix-advisories-summary">Things to know before encoding</summary>
+            <div id="matrix-advisories-list" class="advisory-list"></div>
+          </details>
         </div>
       </section>
 
@@ -803,6 +820,10 @@ dialog::backdrop { background: var(--scrim); }
                 <tbody id="archive-preflight-body"></tbody>
               </table>
             </div>
+            <details id="archive-advisories" class="advisory-panel" hidden>
+              <summary id="archive-advisories-summary">Things to know before archiving</summary>
+              <div id="archive-advisories-list" class="advisory-list"></div>
+            </details>
             <div id="archive-suitability-box" class="gate" hidden>
               <h3>This preset is untested on these clips</h3>
               <p>It has not been measured on footage with these exact specs, so quality and size may differ from its numbers. Encoding needs your explicit acceptance.</p>

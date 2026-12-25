@@ -40,7 +40,21 @@ Your hardware decides which encoders work and how fast they are. Your footage de
 
 ## Install
 
-Install [uv](https://docs.astral.sh/uv/) and a full FFmpeg build with `libvmaf`, with `ffmpeg` and `ffprobe` on PATH. Then run:
+**One-line install (Windows PowerShell)** — installs `uv`, full FFmpeg with `libvmaf`, ArchiveBench, and Windows `Send to` shortcuts automatically:
+
+```powershell
+irm https://raw.githubusercontent.com/Today20092/ArchiveBench/main/scripts/install.ps1 | iex
+```
+
+**One-line install (macOS & Linux, experimental hardware encoders):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Today20092/ArchiveBench/main/scripts/install.sh | sh
+```
+
+Add `-CheckOnly` / `--check-only` to inspect prerequisites without installing anything.
+
+Prefer manual wheel install? Install [uv](https://docs.astral.sh/uv/) and a full FFmpeg build with `libvmaf`, then run:
 
 ```powershell
 uv tool install --python 3.15 https://github.com/Today20092/ArchiveBench/releases/download/v0.2.0/archivebench-0.2.0-py3-none-any.whl
@@ -48,9 +62,13 @@ uv tool update-shell
 archivebench doctor
 ```
 
-`doctor` finds your hardware and tools and checks which NVIDIA NVENC, AMD AMF or Apple VideoToolbox formats your FFmpeg supports. See [hardware checks and their limits](docs/hardware.md). If the command is not found, open a new terminal.
+`doctor` finds your hardware, scoring backends, eye-calibration profile, telemetry, and active advisories (DaVinci Resolve 10-bit decode, HDR/Log, VFR, timecode/data streams, HDD scratch, and battery/laptop heat soak). See [hardware checks and their limits](docs/hardware.md) and [installation](docs/installation.md).
 
-This installs the released **v0.2.0**. Newer features, such as rotated-clip and camera-data preservation and the `job create` handling flags, need a [source checkout](docs/installation.md#install-a-source-checkout). See [installation](docs/installation.md) for upgrades and removal.
+Want a human- and agent-readable **ICM archive folder** for your cameras, presets, benchmarks, and shoots? Run:
+
+```powershell
+archivebench workspace init "$HOME\Documents\ArchiveBench Workspace"
+```
 
 Want to see a report first? Download the [synthetic demo](https://github.com/Today20092/ArchiveBench/releases/download/v0.2.0/archivebench-synthetic-demo.zip), extract the whole ZIP and open `report.html`. Its numbers come from generated test video, so they cannot choose settings for your footage.
 

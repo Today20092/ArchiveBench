@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import core
+from .advisories import collect_advisories
 from .archive import candidates, safe
 from .budget import deadline
 from .encoders import EFFORTS, SPECS, available_efforts, is_hardware_encoder, options
@@ -374,6 +375,13 @@ def _clip_summary(path: Path, video: dict[str, Any], info: dict[str, Any]) -> di
     except ValueError, ZeroDivisionError:
         fps = 0.0
     duration = float(info.get("format", {}).get("duration") or video.get("duration") or 0.0)
+    streams = list(info.get("streams", []))
+    has_tc = any(
+        bool(s.get("tags", {}).get("timecode")) or s.get("codec_tag_string") == "tmcd"
+        for s in streams
+    ) or bool(info.get("format", {}).get("tags", {}).get("timecode"))
+    has_data = any(s.get("codec_type") == "data" for s in streams)
+    audio_streams = sum(1 for s in streams if s.get("codec_type") == "audio")
     return {
         "path": str(path),
         "name": path.name,
@@ -382,11 +390,18 @@ def _clip_summary(path: Path, video: dict[str, Any], info: dict[str, Any]) -> di
         "height": video.get("height", 0),
         "pix_fmt": video.get("pix_fmt", "unknown"),
         "fps": fps_raw,
+        "r_frame_rate": video.get("r_frame_rate", ""),
         "fps_value": round(fps, 3),
         "duration": duration,
         "size_bytes": path.stat().st_size,
         "is_422": "422" in str(video.get("pix_fmt", "")),
         "is_10bit": "10" in str(video.get("pix_fmt", "")),
+        "color_transfer": video.get("color_transfer", ""),
+        "color_primaries": video.get("color_primaries", ""),
+        "color_space": video.get("color_space", ""),
+        "has_timecode": has_tc,
+        "has_data_stream": has_data,
+        "audio_streams": audio_streams,
     }
 
 
@@ -486,6 +501,7 @@ def hardware_matrix(
                     "reason": reasons[0] if reasons else "",
                 }
             )
+    advisories = collect_advisories(clips=clips, encoders=encoders)
     return {
         "clips": clips,
         "has_422": any(clip["is_422"] for clip in clips),
@@ -510,6 +526,7 @@ def hardware_matrix(
             for e in encoders
         ],
         "cells": cells,
+        "advisories": advisories,
         "note": (
             "Match source preserves exact chroma and bit depth. "
             "Hardware support is inferred from driver/FFmpeg tables unless probed."
@@ -2164,6 +2181,21 @@ def run_progressive(
                 )
             result["warnings"] = warnings
             result["scoring_backends"] = backends
+            sample_clips = [
+                {
+                    "name": Path(s.get("label", "")).name or s.get("id", ""),
+                    "path": s.get("video", {}).get("path", ""),
+                    **s.get("video", {}),
+                }
+                for s in result.get("samples", [])
+                if s.get("stage", "tuning") == "tuning"
+            ]
+            result["advisories"] = collect_advisories(
+                clips=sample_clips,
+                encoders=encoders,
+                output_dir=output,
+                telemetry=result["telemetry"],
+            )
             result["preset_pack"] = build_preset_pack(result)
             result["pareto_analysis"] = result["preset_pack"].get("pareto_analysis")
             result["session_seconds"] = time.monotonic() - started
