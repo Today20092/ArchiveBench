@@ -57,7 +57,9 @@ def encode_progress(
                 state[key] = value
                 if key == "progress" and visible:
                     elapsed = time.monotonic() - started
-                    done = max(0, float(state.get("out_time_us", "0")) / 1e6)
+                    position = state.get("out_time_us", "0")
+                    # FFmpeg reports N/A until the encoder releases its first packet.
+                    done = 0 if position == "N/A" else max(0, float(position) / 1e6)
                     ratio = min(1, done / duration) if duration > 0 else 0
                     eta = elapsed * (1 - ratio) / ratio if ratio > 0 else None
                     print(

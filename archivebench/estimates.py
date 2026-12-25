@@ -1,6 +1,5 @@
 """Read-only duration probes and historical video encoding estimates."""
 
-import asyncio
 import json
 import math
 import subprocess
@@ -77,30 +76,3 @@ def clip_duration_sync(path: Path, ffprobe: str = "ffprobe") -> float | None:
         return _parse_duration(completed.stdout)
     except ValueError, KeyError, IndexError:
         return None
-
-
-async def clip_duration(path: Path) -> float | None:
-    process = await asyncio.create_subprocess_exec(
-        "ffprobe",
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=duration:format=duration",
-        "-of",
-        "json",
-        str(path),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-    )
-    try:
-        output, _ = await asyncio.wait_for(process.communicate(), 30)
-        if process.returncode:
-            return None
-        return _parse_duration(output)
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()

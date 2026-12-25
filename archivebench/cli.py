@@ -253,7 +253,10 @@ def failure(error: BaseException, argv: list[str]) -> dict[str, object]:
     # `next` holds only commands that fix or resume; a plain retry of a bad input is omitted.
     next_steps: list[str] = []
     if reason == "folder_locked":
-        hint = "Another ArchiveBench run holds this folder; wait for it to exit, then retry."
+        hint = (
+            "Another ArchiveBench run holds this folder; wait for it to exit, then retry. "
+            "After a crash, delete .lock once the process ID inside it is no longer running."
+        )
         next_steps = ["archivebench " + shlex.join(retry)]
     elif reason in ("interrupted", "timeout"):
         hint = "Rerun the same command; completed work is rechecked and reused."
@@ -570,7 +573,7 @@ def main() -> None:
     ui = commands.add_parser(
         "ui",
         help="Launch the local ArchiveBench Web UI",
-        epilog="example: archivebench ui --host 0.0.0.0 --run runs/scout",
+        epilog="example: archivebench ui --run runs/scout",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ui.add_argument("--host", default="127.0.0.1")

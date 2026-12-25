@@ -412,7 +412,10 @@ def record_benchmark(
             "",
             "## Presets",
             "",
-            *(preset_lines or ["- Run with `--save-presets` to populate `02_presets/`."]),
+            *(
+                preset_lines
+                or ["- Record the benchmark again without `--no-presets` to fill `02_presets/`."]
+            ),
             "",
             "## Advisories",
             "",
@@ -472,6 +475,9 @@ def record_archive_job(
     elif eligible_count > 0:
         check_line = "pass"
         stage_status = "accepted"
+    elif statuses.get("original_deleted") and not statuses.get("verified"):
+        check_line = "pass"
+        stage_status = "cleaned"
     elif manifest_path.is_file():
         check_line = "pending: awaiting visual/editor or quality-tradeoff acceptance"
         stage_status = "verified"

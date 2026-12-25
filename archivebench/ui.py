@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import ipaddress
 import json
 import mimetypes
 import os
@@ -12,6 +13,7 @@ import queue
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -306,6 +308,19 @@ def _slug_filename(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-") or "preset"
 
 
+def _is_local_host(header: str) -> bool:
+    machine = socket.gethostname().casefold()
+    try:
+        name = (urlparse(f"//{header}").hostname or "").rstrip(".")
+        # Only Tailscale can point *.ts.net names, so a website cannot rebind one.
+        if name in ("localhost", machine, f"{machine}.local") or name.endswith(".ts.net"):
+            return True
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
 def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer]):
     class ArchiveBenchHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -340,6 +355,23 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
             if not isinstance(data, dict):
                 raise ValueError("JSON body must be an object")
             return data
+
+        def parse_request(self) -> bool:
+            """Refuse foreign host names, so a website rebound to this address cannot read the token."""
+            if not super().parse_request():
+                return False
+            if _is_local_host(self.headers.get("Host", "")):
+                return True
+            self.close_connection = True
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Open the Web UI by its IP address"})
+            return False
+
+        def _run_dir(self, body: dict[str, Any]) -> Path:
+            with state.lock:
+                run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
+            if run_dir is None:
+                raise ValueError("No benchmark run loaded")
+            return run_dir
 
         def _check_csrf(self) -> bool:
             token = self.headers.get("X-ArchiveBench-Token", "")
@@ -485,13 +517,18 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
             parsed = urlparse(self.path)
             path = parsed.path
             if not self._check_csrf():
+                self.close_connection = True  # The body stays unread.
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid or missing CSRF token"})
                 return
             try:
                 body = self._read_json()
                 self._handle_post(path, body)
-            except (ValueError, RuntimeError, OSError, FileExistsError) as error:
+            except (ValueError, RuntimeError, OSError) as error:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+            except (KeyError, TypeError) as error:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST, {"error": f"Missing or invalid field: {error}"}
+                )
 
         def _handle_post(self, path: str, body: dict[str, Any]) -> None:
             if path == "/api/pick-dialog":
@@ -567,19 +604,22 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                             HTTPStatus.CONFLICT, {"error": "Benchmark is currently running"}
                         )
                         return
-                    run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
-                if run_dir is None:
-                    raise ValueError("No benchmark run loaded")
-                res = refine_progressive(
-                    run_dir,
-                    variant_id=str(body["variant"]),
-                    encoder=str(body["encoder"]),
-                    effort=str(body.get("effort", "balanced")),
-                    quality=int(body["quality"]) if body.get("quality") is not None else None,
-                    target_vmaf=float(body["target_vmaf"])
-                    if body.get("target_vmaf") is not None
-                    else None,
-                )
+                    run_dir = self._run_dir(body)
+                    state.bench_running = True
+                try:
+                    res = refine_progressive(
+                        run_dir,
+                        variant_id=str(body["variant"]),
+                        encoder=str(body["encoder"]),
+                        effort=str(body.get("effort", "balanced")),
+                        quality=int(body["quality"]) if body.get("quality") is not None else None,
+                        target_vmaf=float(body["target_vmaf"])
+                        if body.get("target_vmaf") is not None
+                        else None,
+                    )
+                finally:
+                    with state.lock:
+                        state.bench_running = False
                 updated = json.loads(
                     (run_dir.resolve() / "results.json").read_text(encoding="utf-8")
                 )
@@ -607,10 +647,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
 
             if path == "/api/bench/review-prepare":
                 trial_id = str(body["trial_id"])
-                with state.lock:
-                    run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
-                if run_dir is None:
-                    raise ValueError("No benchmark run loaded")
+                run_dir = self._run_dir(body)
                 info = prepare_review(run_dir, trial_id, seconds=float(body.get("seconds", 60)))
                 updated = json.loads(
                     (run_dir.resolve() / "results.json").read_text(encoding="utf-8")
@@ -639,10 +676,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 return
 
             if path == "/api/bench/review-record":
-                with state.lock:
-                    run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
-                if run_dir is None:
-                    raise ValueError("No benchmark run loaded")
+                run_dir = self._run_dir(body)
                 record = record_review(
                     run_dir,
                     str(body["trial_id"]),
@@ -662,10 +696,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 return
 
             if path == "/api/bench/calibrate-prepare":
-                with state.lock:
-                    run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
-                if run_dir is None:
-                    raise ValueError("No benchmark run loaded")
+                run_dir = self._run_dir(body)
                 seed = int(body["seed"]) if body.get("seed") is not None else None
                 prep = prepare_eye_calibration(run_dir, seed=seed)
                 run_id = state.register_run(run_dir)
@@ -701,10 +732,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 return
 
             if path == "/api/bench/calibrate-submit":
-                with state.lock:
-                    run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
-                if run_dir is None:
-                    raise ValueError("No benchmark run loaded")
+                run_dir = self._run_dir(body)
                 cal = submit_eye_calibration(
                     run_dir,
                     str(body["session_id"]),
@@ -735,10 +763,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 return
 
             if path == "/api/bench/pack-floor":
-                with state.lock:
-                    run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
-                if run_dir is None:
-                    raise ValueError("No benchmark run loaded")
+                run_dir = self._run_dir(body)
                 raw_floor = body.get("quality_floor")
                 floor = float(raw_floor) if raw_floor is not None else None
                 res = apply_quality_floor(
@@ -915,10 +940,9 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     job_path = (
                         Path(body["job_path"]) if body.get("job_path") else state.last_job_path
                     )
-                if job_path is None or not job_path.is_file():
-                    raise ValueError("Run preflight first to create an archive job")
-                accept_uncertain = bool(body.get("accept_uncertain_suitability", False))
-                with state.lock:
+                    if job_path is None or not job_path.is_file():
+                        raise ValueError("Run preflight first to create an archive job")
+                    accept_uncertain = bool(body.get("accept_uncertain_suitability", False))
                     state.archive_running = True
                     state.archive_stop.clear()
                     state.last_archive_status = {
@@ -1136,6 +1160,8 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 run_id = state.register_run(run_dir)
                 state.active_run_id = run_id
                 state.active_run_dir = run_dir
+                if not upgrade:
+                    state.last_result = None
                 state.bench_running = True
                 state.bench_stop.clear()
 
@@ -1143,15 +1169,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 try:
 
                     def on_event(event: dict[str, Any]) -> None:
-                        if event.get("type") == "trial" and "trial" in event:
-                            # Keep SSE payload lean and consistent.
-                            state.broadcast(
-                                {"type": "bench_event", "run_id": run_id, "event": event}
-                            )
-                        else:
-                            state.broadcast(
-                                {"type": "bench_event", "run_id": run_id, "event": event}
-                            )
+                        state.broadcast({"type": "bench_event", "run_id": run_id, "event": event})
 
                     res = run_progressive(
                         cfg,
@@ -1273,6 +1291,11 @@ def serve_ui(
         ts_ip = _tailscale_ip()
         if ts_ip:
             print(f"Tailscale URL: http://{ts_ip}:{bound_port}/", flush=True)
+        print(
+            "Anyone on this network can open this page, start jobs and delete originals. "
+            f"Use --host {ts_ip or 'YOUR_TAILSCALE_IP'} to allow only your Tailscale devices.",
+            flush=True,
+        )
     if open_browser:
         threading.Timer(0.3, lambda: webbrowser.open(url)).start()
     try:
@@ -1284,6 +1307,11 @@ def serve_ui(
         state.archive_stop.set()
         state.close_subscribers()
         server.server_close()
+        # Exiting now would leave FFmpeg running and the folder locked.
+        for thread in (state.bench_thread, state.archive_thread):
+            if thread is not None and thread.is_alive():
+                print("Stopping the running job; finished work is kept...", flush=True)
+                thread.join()
 
 
 def main() -> None:

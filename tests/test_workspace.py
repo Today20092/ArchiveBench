@@ -113,6 +113,16 @@ def test_icm_workspace_init_record_and_walk_test(tmp_path, monkeypatch, capsys):
     assert job_rec["check"].startswith("pending:")
     assert job_rec["broken_links"] == []
 
+    # After an approved cleanup nothing is left to accept.
+    done = tmp_path / "cleaned-out"
+    done.mkdir()
+    (done / "archive-manifest.json").write_text(
+        json.dumps({"records": [{"status": "original_deleted"}]}), encoding="utf-8"
+    )
+    job_path.write_text(json.dumps({"output_root": str(done)}), encoding="utf-8")
+    cleaned = record_archive_job(ws, job_path, shoot="wedding-2026")
+    assert (cleaned["status"], cleaned["check"]) == ("cleaned", "pass")
+
     # Sync and status read purely from disk.
     synced = sync_workspace(ws)
     assert synced["broken_links"] == []

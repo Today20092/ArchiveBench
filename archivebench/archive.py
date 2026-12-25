@@ -448,7 +448,10 @@ def archive(
         return
     from .hardware import inventory
 
-    hardware = inventory(ffmpeg, ffprobe)
+    # Preflight listed the hardware moments ago, and listing it takes seconds.
+    hardware = (plan or {}).get("hardware") or {}
+    if "configured" not in hardware:
+        hardware = inventory(ffmpeg, ffprobe)
     if job is not None:
         from .jobs import suitability_decision
 

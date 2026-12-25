@@ -133,3 +133,16 @@ def test_progress_deadline_stops_a_silent_child(monkeypatch):
     with pytest.raises(TimeoutError, match="time limit"):
         encode_progress(["silent-encoder"], 30, timeout=0.2)
     assert children and all(process.poll() is not None for process in children)
+
+
+def test_progress_accepts_unknown_position_before_the_first_packet(monkeypatch, capsys):
+    popen = subprocess.Popen
+    lines = "out_time_us=N/A\\nprogress=continue\\nout_time_us=500000\\nprogress=end"
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda args, **kwargs: popen([sys.executable, "-c", f"print('{lines}')"], **kwargs),
+    )
+    encode_progress(["encoder"], 1)
+    out = capsys.readouterr().out
+    assert "Starting encode..." in out and "50%" in out
