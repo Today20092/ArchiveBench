@@ -345,6 +345,14 @@ progress { width: 100%; height: 8px; accent-color: var(--accent); }
 /* Size: the filled square is the encode, the outline is the original, by area. */
 .shrink { position: relative; flex: none; width: 40px; height: 40px; border-radius: 4px; outline: 1px dashed var(--muted); outline-offset: -1px; }
 .shrink i { position: absolute; left: 0; bottom: 0; width: var(--side); height: var(--side); min-width: 3px; min-height: 3px; border-radius: 2px; background: var(--fg); }
+.result-strip { display: flex; align-items: center; gap: 16px; }
+.result-strip .shrink { width: 56px; height: 56px; }
+.result-strip strong { display: block; font-size: 20px; line-height: 24px; font-variant-numeric: tabular-nums; }
+/* Figure first, then what it is: the number is what people compare across cards. */
+.preset-stats { display: grid; grid-template-columns: repeat(3, auto); justify-content: space-between; gap: 8px 16px; padding-block: 12px; border-block: 1px solid var(--line); }
+.preset-stats > div { display: flex; flex-direction: column-reverse; }
+.preset-stats dt { display: flex; align-items: center; gap: 4px; font-size: 12px; line-height: 16px; color: var(--muted); white-space: nowrap; }
+.preset-stats dd { font-size: 20px; line-height: 24px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .pack-hw { display: inline-flex; align-items: center; gap: 4px; margin-right: 8px; font-weight: 600; color: var(--fg); vertical-align: middle; }
 .pack-hw .icon { width: 12px; height: 12px; }
 .absent { color: var(--faint); font-weight: 400; }
@@ -871,6 +879,7 @@ dialog::backdrop { background: var(--scrim); }
                 <strong id="archive-progress-title" role="status">Archiving…</strong>
                 <button id="archive-to-cleanup-btn" type="button" class="tonal" hidden>Review originals for deletion →</button>
               </div>
+              <div id="archive-result" class="result-strip" hidden></div>
               <div id="archive-log-box" class="log-box"></div>
             </div>
           </div>

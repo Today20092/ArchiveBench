@@ -219,7 +219,11 @@ try {
     { timeout: 60000 },
   );
   await page.evaluate(() => window.scrollTo(0, 0));
+  // A finished job shows what it saved, not only a log.
+  assert.match(await page.locator('#archive-result').innerText(), /→/);
   await shot('desktop-dark-archive.png');
+  await page.locator('#archive-progress').scrollIntoViewIfNeeded();
+  await shot('desktop-dark-archive-result.png');
 
   // Separate Cleanup flow -> acceptance -> preview -> dialog Cancel focus safety.
   await page.click('#mode-cleanup-btn');

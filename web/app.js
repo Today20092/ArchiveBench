@@ -989,6 +989,22 @@ const ICONS = {
   compare: icon('<path d="M12 3v18M3 6h6M3 18h6M15 6h6v12h-6"/>'),
 };
 
+// Size as a picture: the filled square is the encode, the dashed one the original, by area.
+const shrinkPicture = (kept) =>
+  `<span class="shrink" aria-hidden="true"><i style="--side:${Math.sqrt(Math.max(0, Math.min(1, kept))) * 100}%"></i></span>`;
+const shrinkText = (kept) => {
+  if (!(kept < 1)) return 'No saving';
+  const ratio = 1 / Math.max(kept, 1e-9);
+  return ratio >= 2 ? `${Number(ratio.toFixed(ratio >= 10 ? 0 : 1))}× smaller` : `${Math.round((1 - kept) * 100)}% smaller`;
+};
+const realtimeText = (rate) => `${fmtNum(1 / rate, 1 / rate >= 10 ? 0 : 1)}× real time`;
+// One spec line for a recipe, shared by pack and library cards.
+const specLine = (o) => `<div class="pack-spec">
+    <strong>${esc(encoderName(o.encoder))}</strong>
+    <span class="pack-hw">${ICONS.chip}${encoderKind(o.encoder)}</span>
+    <code>${esc(o.encoder)}</code> · ${esc(o.effort)} effort · Q${esc(o.quality)} · ${esc(chromaLabel(o.pixel_format))}
+  </div>`;
+
 // Preset Pack cards: a frame, then quality, size and speed as figure plus picture.
 function renderPack() {
   const groups = packGroups();
@@ -1014,16 +1030,7 @@ function renderPack() {
         .filter((t) => configKey(t) === g.key && t.vmaf != null && String(t.preview || '').startsWith('data:image/'))
         .sort((a, b) => a.vmaf - b.vmaf)[0];
       const kept = slot.estimated_saving_percent != null ? 1 - slot.estimated_saving_percent / 100 : null;
-      const ratio = kept > 0 ? 1 / kept : null;
-      const sizeText =
-        kept == null
-          ? '<span class="absent">unknown</span>'
-          : kept >= 1
-            ? 'No saving'
-            : ratio >= 2
-              ? `${Number(ratio.toFixed(ratio >= 10 ? 0 : 1))}× smaller`
-              : `${esc(slot.estimated_saving_percent)}% smaller`;
-      const realtime = slot.encode_seconds_per_second > 0 ? 1 / slot.encode_seconds_per_second : null;
+      const sizeText = kept == null ? '<span class="absent">unknown</span>' : shrinkText(kept);
       return `<article class="pack-card ${g.slots.every((each) => each.met_tier) ? '' : 'fallback'}" data-pack-key="${esc(g.key)}">
           ${
             shot
@@ -1051,23 +1058,19 @@ function renderPack() {
             <div>
               <dt>${ICONS.size}Size against the original</dt>
               <dd class="with-picture">
-                ${kept == null ? '' : `<span class="shrink" aria-hidden="true"><i style="--side:${Math.sqrt(Math.min(1, kept)) * 100}%"></i></span>`}
+                ${kept == null ? '' : shrinkPicture(kept)}
                 <span><b>${sizeText}</b>${kept == null ? '' : `<small>${esc(slot.estimated_saving_percent)}% saved</small>`}</span>
               </dd>
             </div>
             <div>
               <dt>${ICONS.speed}Encode speed</dt>
-              <dd><b>${realtime ? `${fmtNum(realtime, realtime >= 10 ? 0 : 1)}× real time` : `${esc(fmtNum(slot.encode_seconds))} s`}</b>
+              <dd><b>${slot.encode_seconds_per_second > 0 ? realtimeText(slot.encode_seconds_per_second) : `${esc(fmtNum(slot.encode_seconds))} s`}</b>
                 <span class="track" aria-hidden="true"><i class="fill" style="width:${(pace(slot) / topPace) * 100}%"></i></span>
                 <small>${esc(fmtNum(slot.encode_seconds))} s for the sample scenes</small>
               </dd>
             </div>
           </dl>
-          <div class="pack-spec">
-            <strong>${esc(encoderName(slot.encoder))}</strong>
-            <span class="pack-hw">${ICONS.chip}${slot.hardware ? 'GPU' : 'CPU'}</span>
-            <code>${esc(slot.encoder)}</code> · ${esc(slot.effort)} effort · Q${esc(slot.quality)} · ${esc(chromaLabel(slot.pixel_format))}
-          </div>
+          ${specLine(slot)}
           <div class="pack-foot chips">
             ${g.slots.map((each) => `<span class="chip ${each.met_tier ? 'ok' : 'warn'}">${each.met_tier ? '✓' : '!'} ${esc(each.note)}</span>`).join('')}
             <span class="chip">${esc(slot.evidence_status)}</span>
@@ -1522,17 +1525,26 @@ async function refreshLibrary() {
 function renderPresetCard(preset, allowDelete) {
   const status = String(preset.measurement_status ?? 'unknown');
   const [statusClass, glyph] = status === 'validated' ? ['ok', '✓'] : status.startsWith('unmeasured') || status === 'unknown' ? ['warn', '?'] : ['info', '○'];
+  // Measured presets show their figures; unmeasured starters keep their description.
+  const vmaf = preset.preset?.settings?.vmaf;
+  const bytesPerSecond = preset.preset?.evidence?.estimates?.video_bytes_per_second;
+  const stats = [
+    Number.isFinite(vmaf) && [ICONS.quality, 'weakest VMAF', fmtNum(vmaf)],
+    bytesPerSecond > 0 && [ICONS.size, 'Mbit/s', fmtNum((bytesPerSecond * 8) / 1e6, 1)],
+    preset.measured_rate > 0 && [ICONS.speed, 'real time', realtimeText(preset.measured_rate).split(' ')[0]],
+  ].filter(Boolean);
   return `<article class="preset-card">
     <div>
       <h3>${esc(preset.name)}</h3>
-      <p title="${esc(preset.description)}">${esc(preset.description)}</p>
+      ${stats.length ? '' : `<p>${esc(preset.description)}</p>`}
     </div>
+    ${
+      stats.length
+        ? `<dl class="preset-stats">${stats.map(([glyphSvg, label, value]) => `<div><dt>${glyphSvg}${label}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl>`
+        : ''
+    }
+    ${specLine(preset)}
     <div class="chips">
-      <span class="chip">${esc(codecOf(preset.encoder))}</span>
-      <span class="chip">${esc(encoderKind(preset.encoder))} · ${esc(encoderEngine(preset.encoder))} <code>${esc(preset.encoder)}</code></span>
-      <span class="chip">${esc(preset.effort)} effort</span>
-      <span class="chip">Q${esc(preset.quality)}</span>
-      <span class="chip">${esc(chromaLabel(preset.pixel_format))}</span>
       <span class="chip ${statusClass}">${glyph} ${esc(status.replaceAll('-', ' '))}</span>
     </div>
     <div class="row">
@@ -1574,6 +1586,22 @@ function renderLibrary() {
     });
   });
   syncArchivePresetDropdown();
+}
+
+// What the finished job bought: total size before and after, as a picture and a figure.
+function renderArchiveResult(records) {
+  const done = records.filter((r) => r.source_bytes > 0 && r.output_bytes > 0);
+  const box = $('archive-result');
+  box.hidden = !done.length;
+  if (!done.length) return;
+  const before = done.reduce((sum, r) => sum + r.source_bytes, 0);
+  const after = done.reduce((sum, r) => sum + r.output_bytes, 0);
+  const kept = after / before;
+  box.innerHTML = `${shrinkPicture(kept)}
+    <div>
+      <strong>${shrinkText(kept)}</strong>
+      <span class="note">${plural(done.length, 'clip')}: ${esc(fmtBytes(before))} → ${esc(fmtBytes(after))}.${kept < 1 ? ` ${esc(fmtBytes(before - after))} is freed only when you delete the originals.` : ''}</span>
+    </div>`;
 }
 
 function syncArchivePresetDropdown(selectedPath = null) {
@@ -1772,6 +1800,7 @@ $('archive-run-btn').addEventListener('click', async () => {
     $('archive-to-cleanup-btn').hidden = true;
     $('archive-progress-title').textContent = 'Archiving verified copies…';
     $('archive-log-box').textContent = '';
+    $('archive-result').hidden = true;
   } catch (err) {
     showToast(err.message);
   }
@@ -2000,6 +2029,7 @@ function connectEvents() {
         $('archive-stop-btn').hidden = true;
         $('archive-run-btn').disabled = false;
         $('archive-progress-title').textContent = `Archive ${event.status}`;
+        renderArchiveResult(event.records || []);
         if (event.output_root) {
           $('cleanup-output-input').value = event.output_root;
           $('archive-to-cleanup-btn').hidden = false;

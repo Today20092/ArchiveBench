@@ -36,11 +36,11 @@ Closing the UI with Ctrl+C stops a running job and waits for it to finish cleanl
    - Open the standalone offline `report.html` generated beside the run for sharing.
 
 2. **Preset Library**
-   - Browse your saved presets alongside built-in unmeasured starter presets, showing encoder, hardware, effort, quality, pixel format, and honest measurement status (`validated`, `measured starting point`, or `unmeasured-starter`).
+   - Browse your saved presets alongside built-in unmeasured starter presets, showing each measured preset's weakest VMAF, video bitrate and encode speed, then encoder, hardware, effort, quality, pixel format, and honest measurement status (`validated`, `measured starting point`, or `unmeasured-starter`).
    - Hand any preset directly to **Archive & Cleanup** with **Use for Archive →**, import an existing preset JSON, or delete user presets (with confirmation dialog; starters cannot be deleted).
 
 3. **Archive & Cleanup**
-   - **Archive footage**: scan folders/clips, select files, choose a saved preset and per-job policies (`mov`/`mp4`/`mkv`, timecode, camera data, audio), run **Preflight job**, explicitly accept uncertain suitability when required, and execute a verified archive job with live logs and cooperative stop.
+   - **Archive footage**: scan folders/clips, select files, choose a saved preset and per-job policies (`mov`/`mp4`/`mkv`, timecode, camera data, audio), run **Preflight job**, explicitly accept uncertain suitability when required, and execute a verified archive job with live logs and cooperative stop. A finished job shows how much smaller the archived clips are in total; that space is freed only when you delete the originals.
    - **Review originals for deletion** (separate sub-panel, also opened directly by `--view cleanup`): inspect identity-bound replacement acceptance (`visual`, `editor`, or `quality-tradeoff`), record decisions, preview eligible originals (nothing starts pre-selected), and confirm permanent deletion in a dedicated `<dialog>` (Cancel focused by default, requires typing `DELETE ORIGINALS`).
 
 ## Safety and recovery
