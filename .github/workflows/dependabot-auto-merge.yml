@@ -3,8 +3,8 @@ name: Dependabot auto-merge
 # Queues minor and patch Dependabot PRs for auto-merge; GitHub merges them once
 # the required checks pass. Majors wait for a person. update-type is the highest
 # change in the PR, so a group containing a major is skipped.
-# A merge made with GITHUB_TOKEN creates no push event; nothing here deploys
-# from a push to the default branch, so no follow-up run is needed.
+# A merge made with GITHUB_TOKEN creates no push event, so Checks does not run
+# again on main. The one-line installers install main, so the merge is live.
 
 on: pull_request
 
