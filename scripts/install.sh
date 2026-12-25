@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/Today20092/ArchiveBench/main/scripts/install.sh | sh
 set -eu
 
-SOURCE="git+https://github.com/Today20092/ArchiveBench.git"
+SOURCE="https://github.com/Today20092/ArchiveBench/archive/refs/heads/main.zip"
 WORKSPACE=""
 WITH_SKILL=0
 CHECK_ONLY=0

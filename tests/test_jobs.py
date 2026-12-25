@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from archivebench.jobs import create_job, inspect_job, run_job
+from archivebench.jobs import create_job, inspect_job, plan_report, run_job
 from archivebench.core import run
 
 
@@ -316,3 +316,21 @@ def test_unhelpful_archive_is_recorded_and_original_retained(tmp_path):
     clip.write_bytes(b"changed source")
     with pytest.raises(ValueError, match="Original changed"):
         run_job(config, True)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_preflight_warns_about_the_real_footage(tmp_path):
+    source = tmp_path / "project"
+    source.mkdir()
+    run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=24"]
+        + ["-f", "lavfi", "-i", "sine", "-f", "lavfi", "-i", "sine", "-map", "0", "-map", "1"]
+        + ["-map", "2", "-t", "0.5", "-c:v", "ffv1", "-pix_fmt", "yuv420p10le"]
+        + [str(source / "clip.mkv")]
+    )
+    preset = tmp_path / "preset.json"
+    preset.write_text(json.dumps({**settings(), "audio_mode": "none"}))
+    job = create_job(source, tmp_path / "output", preset)
+    plan = inspect_job(job, alternatives=[])
+    ids = {item["id"] for item in plan_report(job, plan)["advisories"]}
+    assert {"resolve-free-10bit", "multi-audio-reencode"} <= ids

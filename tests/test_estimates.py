@@ -1,4 +1,3 @@
-import asyncio
 import json
 import math
 import shutil
@@ -6,7 +5,7 @@ import subprocess
 
 import pytest
 
-from archivebench.estimates import clip_duration, clip_duration_sync, duration_label, measured_rate
+from archivebench.estimates import clip_duration_sync, duration_label, measured_rate
 
 
 def test_measured_rate_rejects_non_measured_or_invalid_values():
@@ -54,7 +53,7 @@ def test_duration_label_formats_seconds_minutes_hours():
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
-def test_clip_duration_probes_sync_and_async(tmp_path):
+def test_clip_duration_probes_file(tmp_path):
     clip = tmp_path / "sample.mkv"
     subprocess.run(
         [
@@ -74,8 +73,6 @@ def test_clip_duration_probes_sync_and_async(tmp_path):
         check=True,
     )
     sync_dur = clip_duration_sync(clip)
-    async_dur = asyncio.run(clip_duration(clip))
     assert sync_dur is not None and 1.2 <= sync_dur <= 1.8
-    assert async_dur is not None and 1.2 <= async_dur <= 1.8
     assert clip_duration_sync(tmp_path / "missing.mkv") is None
     assert json.dumps({"ok": True})

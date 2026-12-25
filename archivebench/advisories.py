@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import platform
 import re
 import shutil
@@ -33,6 +32,43 @@ def _advisory(
         "title": title,
         "message": message,
         "action": action,
+    }
+
+
+def clip_summary(path: Path, video: dict[str, Any], info: dict[str, Any]) -> dict[str, Any]:
+    fps_raw = video.get("avg_frame_rate", "0/1")
+    try:
+        fps = float(Fraction(fps_raw))
+    except ValueError, ZeroDivisionError:
+        fps = 0.0
+    duration = float(info.get("format", {}).get("duration") or video.get("duration") or 0.0)
+    streams = list(info.get("streams", []))
+    has_tc = any(
+        bool(s.get("tags", {}).get("timecode")) or s.get("codec_tag_string") == "tmcd"
+        for s in streams
+    ) or bool(info.get("format", {}).get("tags", {}).get("timecode"))
+    has_data = any(s.get("codec_type") == "data" for s in streams)
+    audio_streams = sum(1 for s in streams if s.get("codec_type") == "audio")
+    return {
+        "path": str(path),
+        "name": path.name,
+        "codec": video.get("codec_name", "unknown"),
+        "width": video.get("width", 0),
+        "height": video.get("height", 0),
+        "pix_fmt": video.get("pix_fmt", "unknown"),
+        "fps": fps_raw,
+        "r_frame_rate": video.get("r_frame_rate", ""),
+        "fps_value": round(fps, 3),
+        "duration": duration,
+        "size_bytes": path.stat().st_size,
+        "is_422": "422" in str(video.get("pix_fmt", "")),
+        "is_10bit": "10" in str(video.get("pix_fmt", "")),
+        "color_transfer": video.get("color_transfer", ""),
+        "color_primaries": video.get("color_primaries", ""),
+        "color_space": video.get("color_space", ""),
+        "has_timecode": has_tc,
+        "has_data_stream": has_data,
+        "audio_streams": audio_streams,
     }
 
 
@@ -441,8 +477,3 @@ def collect_advisories(
             seen.add(item["id"])
             deduped.append(item)
     return deduped
-
-
-def check_env_override() -> bool:
-    """Internal helper so tests know advisory probing never requires elevated privileges."""
-    return os.environ.get("ARCHIVEBENCH_SKIP_ADVISORIES") != "1"

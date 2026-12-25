@@ -1,3 +1,4 @@
+import http.client
 import json
 import shutil
 import subprocess
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from archivebench.ui import create_server
+from archivebench.ui import create_server, serve_ui
 
 
 def _req(url: str, *, method: str = "GET", body: dict | None = None, token: str | None = None):
@@ -329,3 +330,71 @@ def test_initial_run_preload_serves_results(tmp_path):
         state.close_subscribers()
         server.shutdown()
         server.server_close()
+
+
+def test_foreign_host_names_cannot_read_the_token(live_server):
+    base, state, _ = live_server
+    port = int(base.rsplit(":", 1)[1])
+
+    def get(host):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        connection.request("GET", "/", headers={"Host": host})
+        response = connection.getresponse()
+        return response.status, response.read().decode("utf-8")
+
+    for host in ("evil.example", f"evil.example:{port}", "127.0.0.1.evil.example", "[bad", ""):
+        status, page = get(host)
+        assert status == 403 and state.csrf_token not in page, host
+    for host in (f"localhost:{port}", "100.71.29.14:8765", "[::1]:8765", "pc.tail1234.ts.net"):
+        assert get(host)[0] == 200, host
+
+
+def test_missing_fields_get_an_error_reply(live_server):
+    base, state, _ = live_server
+    status, reply = _req(
+        f"{base}/api/cleanup/inspect", method="POST", body={}, token=state.csrf_token
+    )
+    assert status == 400 and "output_root" in reply["error"]
+
+
+def test_new_run_drops_the_previous_result(live_server, monkeypatch):
+    base, state, tmp_path = live_server
+    release = threading.Event()
+
+    def waiting_run(*_args, **_kwargs):
+        release.wait(10)
+        raise RuntimeError("stopped")
+
+    monkeypatch.setattr("archivebench.ui.run_progressive", waiting_run)
+    state.last_result = {"status": "completed", "trials": []}
+    body = {
+        "samples": [{"path": "clip.mkv"}],
+        "variants": [{"id": "match-source"}],
+        "output_dir": str(tmp_path / "new-run"),
+    }
+    try:
+        status, _ = _req(
+            f"{base}/api/bench/start", method="POST", body=body, token=state.csrf_token
+        )
+        assert status == 202
+        assert state.last_result is None
+    finally:
+        release.set()
+        state.bench_thread.join(10)
+
+
+def test_closing_waits_for_the_running_job(monkeypatch, tmp_path):
+    server, state = create_server(port=0, preset_directory=tmp_path / "presets")
+    finished = []
+
+    def job():
+        state.archive_stop.wait(10)
+        time.sleep(0.2)
+        finished.append(True)
+
+    state.archive_thread = threading.Thread(target=job, daemon=True)
+    state.archive_thread.start()
+    monkeypatch.setattr("archivebench.ui.create_server", lambda **_kwargs: (server, state))
+    threading.Timer(0.2, server.shutdown).start()
+    serve_ui(open_browser=False)
+    assert finished == [True]

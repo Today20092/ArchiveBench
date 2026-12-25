@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import core
-from .advisories import collect_advisories
+from .advisories import clip_summary, collect_advisories
 from .archive import candidates, safe
 from .budget import deadline
 from .encoders import EFFORTS, SPECS, available_efforts, is_hardware_encoder, options
@@ -368,43 +368,6 @@ def _expand_sources(paths: list[Path]) -> list[Path]:
     return unique
 
 
-def _clip_summary(path: Path, video: dict[str, Any], info: dict[str, Any]) -> dict[str, Any]:
-    fps_raw = video.get("avg_frame_rate", "0/1")
-    try:
-        fps = float(Fraction(fps_raw))
-    except ValueError, ZeroDivisionError:
-        fps = 0.0
-    duration = float(info.get("format", {}).get("duration") or video.get("duration") or 0.0)
-    streams = list(info.get("streams", []))
-    has_tc = any(
-        bool(s.get("tags", {}).get("timecode")) or s.get("codec_tag_string") == "tmcd"
-        for s in streams
-    ) or bool(info.get("format", {}).get("tags", {}).get("timecode"))
-    has_data = any(s.get("codec_type") == "data" for s in streams)
-    audio_streams = sum(1 for s in streams if s.get("codec_type") == "audio")
-    return {
-        "path": str(path),
-        "name": path.name,
-        "codec": video.get("codec_name", "unknown"),
-        "width": video.get("width", 0),
-        "height": video.get("height", 0),
-        "pix_fmt": video.get("pix_fmt", "unknown"),
-        "fps": fps_raw,
-        "r_frame_rate": video.get("r_frame_rate", ""),
-        "fps_value": round(fps, 3),
-        "duration": duration,
-        "size_bytes": path.stat().st_size,
-        "is_422": "422" in str(video.get("pix_fmt", "")),
-        "is_10bit": "10" in str(video.get("pix_fmt", "")),
-        "color_transfer": video.get("color_transfer", ""),
-        "color_primaries": video.get("color_primaries", ""),
-        "color_space": video.get("color_space", ""),
-        "has_timecode": has_tc,
-        "has_data_stream": has_data,
-        "audio_streams": audio_streams,
-    }
-
-
 def _candidate_lanes(clips: list[dict[str, Any]]) -> list[dict[str, Any]]:
     has_422 = any(clip["is_422"] for clip in clips)
     lanes: list[dict[str, Any]] = []
@@ -446,7 +409,7 @@ def hardware_matrix(
     for src in sources:
         info = core.probe(src, ffprobe)
         video = core.primary(info)
-        clips.append(_clip_summary(src, video, info))
+        clips.append(clip_summary(src, video, info))
         raw_videos[str(src)] = video
 
     lanes = _candidate_lanes(clips)
@@ -938,9 +901,9 @@ def _slots_for_floor(quality_floor: float | None) -> tuple[dict[str, Any], ...]:
         return PACK_SLOTS
     floor = max(75.0, min(99.0, float(quality_floor)))
     targets = {
-        "max_quality": round(min(98.5, max(floor + 2.5, 96.0)), 1),
+        "max_quality": round(max(floor, min(98.5, max(floor + 2.5, 96.0))), 1),
         "balanced": round(floor, 1),
-        "smallest": round(max(80.0, floor - 3.0), 1),
+        "smallest": round(min(floor, max(80.0, floor - 3.0)), 1),
         "fastest": round(floor, 1),
     }
     return tuple(
@@ -1102,6 +1065,11 @@ def build_preset_pack(
         "slots": slots,
         "variants": variant_packs,
     }
+
+
+def _saved_floor(result: dict[str, Any]) -> float | None:
+    """The personal quality floor chosen for this run, kept when a deeper pass rebuilds the pack."""
+    return (result.get("preset_pack") or {}).get("quality_floor")
 
 
 def _slug(value: str) -> str:
@@ -1782,7 +1750,7 @@ def run_progressive(
                 effective_mode = (
                     scoring_mode
                     if scoring_mode is not None
-                    else ("fast" if use_fast_prescreen else scoring_pref)
+                    else ("auto" if scoring_pref == "fast" else scoring_pref)
                 )
                 try:
                     target = output_video(video, {**variant, "encoder": encoder})
@@ -1864,7 +1832,6 @@ def run_progressive(
                                 encoder,
                                 pick.get("effort", "balanced"),
                                 int(pick["quality"]),
-                                scoring_mode="auto",
                             )
 
             # Phase A: Spaced anchor encodes on first scene (balanced effort, hardware first).
@@ -1880,7 +1847,12 @@ def run_progressive(
                             anchors = anchor_qualities(encoder, int(depth["anchors_per_encoder"]))
                             if position < len(anchors):
                                 attempt_trial(
-                                    first_sample, variant, encoder, "balanced", anchors[position]
+                                    first_sample,
+                                    variant,
+                                    encoder,
+                                    "balanced",
+                                    anchors[position],
+                                    scoring_mode="fast" if use_fast_prescreen else None,
                                 )
 
             # Phase B: 1-shot curve-fit predictions on first scene.
@@ -1922,14 +1894,7 @@ def run_progressive(
                                 inverted=encoder.endswith("_videotoolbox"),
                             )
                             if pred is not None:
-                                attempt_trial(
-                                    first_sample,
-                                    variant,
-                                    encoder,
-                                    "balanced",
-                                    pred,
-                                    scoring_mode="auto",
-                                )
+                                attempt_trial(first_sample, variant, encoder, "balanced", pred)
 
             # Phase C: Extra effort profiles on frontier/winning encoders only.
             extra_efforts = [e for e in normalized_config["efforts"] if e != "balanced"]
@@ -1966,6 +1931,7 @@ def run_progressive(
                             if t["variant"] == variant_id
                             and t["encoder"] == encoder
                             and t.get("effort", "balanced") == "balanced"
+                            and t.get("vmaf") is not None
                         ]
                         if not balanced:
                             continue
@@ -1984,6 +1950,7 @@ def run_progressive(
                                 and t["variant"] == variant_id
                                 and t["encoder"] == encoder
                                 and t.get("effort", "balanced") == effort
+                                and t.get("vmaf") is not None
                             ]
                             _, _, low, high, _ = SPECS[encoder]
                             pred = predict_quality(
@@ -2069,7 +2036,7 @@ def run_progressive(
                                 }
                             )
                     # Validate top balanced/pack candidates across every holdout section.
-                    tentative_pack = build_preset_pack(result)
+                    tentative_pack = build_preset_pack(result, quality_floor=_saved_floor(result))
                     shortlist: list[dict[str, Any]] = []
                     seen_shortlist: set[tuple[str, str, str, int]] = set()
                     for slot in tentative_pack.get("slots", []):
@@ -2196,7 +2163,7 @@ def run_progressive(
                 output_dir=output,
                 telemetry=result["telemetry"],
             )
-            result["preset_pack"] = build_preset_pack(result)
+            result["preset_pack"] = build_preset_pack(result, quality_floor=_saved_floor(result))
             result["pareto_analysis"] = result["preset_pack"].get("pareto_analysis")
             result["session_seconds"] = time.monotonic() - started
             result["budget_overrun_seconds"] = max(0.0, result["session_seconds"] - budget_seconds)
@@ -2271,6 +2238,7 @@ def refine_progressive(
                 and t["variant"] == variant_id
                 and t["encoder"] == encoder
                 and t.get("effort", "balanced") == effort
+                and t.get("vmaf") is not None
             ]
             chosen_q = predict_quality(
                 pts,
@@ -2328,7 +2296,7 @@ def refine_progressive(
                 emit=lambda _event: None,
             )
             added.append(trial)
-        result["preset_pack"] = build_preset_pack(result)
+        result["preset_pack"] = build_preset_pack(result, quality_floor=_saved_floor(result))
         core.save(result_path, result)
         from .report import write_report
 

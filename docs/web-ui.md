@@ -15,11 +15,13 @@ archivebench-ui --preset-directory "D:\Archive Presets" --view cleanup "D:\Proje
 
 Options:
 
-- `--host` (default `127.0.0.1`): pass `0.0.0.0` to reach the UI over your local network or Tailscale (prints the Tailscale IPv4 URL when available).
+- `--host` (default `127.0.0.1`): to open the UI on your phone over Tailscale, pass this computer's Tailscale IP, for example `--host 100.64.0.1`. `0.0.0.0` also opens it to everyone on your local network, who can then start jobs and delete originals. The UI answers to an IP address, `localhost`, this computer's name and `.ts.net` names; other host names get an error, which stops websites from reaching it.
 - `--port` (default `8765`, falls back to an available port if busy; `0` picks a free port).
 - `--preset-directory`: folder holding your saved reusable `archive-preset` JSON files.
 - `--view`: initial workspace (`bench`, `library`, `archive`, or `cleanup`).
 - `--no-browser`: start the server without opening a browser tab.
+
+Closing the UI with Ctrl+C stops a running job and waits for it to finish cleanly, so the next run can continue from there.
 
 ## Workspaces
 

@@ -8,10 +8,12 @@ from pathlib import Path
 import pytest
 
 from archivebench.archive import archive
+from archivebench.calibration import apply_quality_floor
 from archivebench.cli import main
 from archivebench.encoders import available_efforts, is_hardware_encoder, options
 from archivebench.presets import resolve_settings
 from archivebench.progressive import (
+    _slots_for_floor,
     build_preset_pack,
     default_progressive_encoders,
     fast_source_fingerprint,
@@ -313,29 +315,52 @@ def test_progressive_fast_scoring_promotes_finalists_with_real_vmaf(tmp_path):
     clip = _make_clip(tmp_path / "fast.mkv", pix_fmt="yuv420p", seconds=3.0)
     run_dir = tmp_path / "fast-run"
     cache_dir = tmp_path / "fast-cache"
-    res = run_progressive(
-        {
-            "version": 1,
-            "strategy": "progressive",
-            "depth": "scout",
-            "scoring": "fast",
-            "budget_minutes": 3.0,
-            "variants": [
-                {
-                    "id": "match-source",
-                    "label": "Match source",
-                    "pixel_format": "source",
-                    "resolution": "original",
-                }
-            ],
-            "encoders": ["libx264"],
-            "samples": [{"path": str(clip), "label": "fast.mkv", "start": 0.0, "seconds": 0.8}],
-        },
-        run_dir,
-        cache_dir=cache_dir,
-    )
+    config = {
+        "version": 1,
+        "strategy": "progressive",
+        "depth": "scout",
+        "scoring": "fast",
+        "budget_minutes": 3.0,
+        "variants": [
+            {
+                "id": "match-source",
+                "label": "Match source",
+                "pixel_format": "source",
+                "resolution": "original",
+            }
+        ],
+        "encoders": ["libx264"],
+        "samples": [{"path": str(clip), "label": "fast.mkv", "start": 0.0, "seconds": 0.8}],
+    }
+    res = run_progressive(config, run_dir, cache_dir=cache_dir)
     assert res["status"] == "completed"
     assert res["preset_pack"]["slots"]
     assert all(s["vmaf"] is not None for s in res["preset_pack"]["slots"])
     assert any(t.get("scoring_backend") == "xpsnr" for t in res["trials"])
     assert any(t.get("vmaf") is not None for t in res["trials"])
+
+    # Unpromoted trials keep vmaf=None; refining and upgrading must cope and keep the floor.
+    refine_progressive(
+        run_dir,
+        variant_id="match-source",
+        encoder="libx264",
+        target_vmaf=93.0,
+        cache_dir=cache_dir,
+    )
+    apply_quality_floor(run_dir, 85)
+    second = {**config["samples"][0], "start": 1.5}
+    deeper = run_progressive(
+        {**config, "depth": "standard", "samples": [*config["samples"], second]},
+        run_dir,
+        cache_dir=cache_dir,
+    )
+    assert deeper["status"] == "completed"
+    assert deeper["preset_pack"]["quality_floor"] == 85
+    assert deeper["preset_pack"]["slots"]
+    assert any(t["sample"] == "sample-2" and t["vmaf"] is not None for t in deeper["trials"])
+
+
+def test_quality_priority_never_targets_less_than_balanced():
+    for floor in (75, 93, 98.5, 99):
+        targets = {slot["id"]: slot["target_vmaf"] for slot in _slots_for_floor(floor)}
+        assert targets["max_quality"] >= targets["balanced"] >= targets["smallest"]

@@ -22,6 +22,8 @@ def test_installer_scripts_exist_and_have_safe_markers():
     assert "uv tool install" in ps1_text
     assert "CheckOnly" in ps1_text
     assert "uv tool install" in sh_text
+    assert "git+" not in ps1_text + sh_text  # Git is not a prerequisite
+    assert "archivebench-send-to --install" in ps1_text
     assert "--check-only" in sh_text
 
 

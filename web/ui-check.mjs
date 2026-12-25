@@ -28,7 +28,11 @@ try {
   serverProc = spawn(
     'uv',
     ['run', 'archivebench', 'ui', '--no-browser', '--host', '127.0.0.1', '--port', '0', '--preset-directory', presetDir],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      // Keep the calibration step from overwriting the developer's own eye profile.
+      env: { ...process.env, ARCHIVEBENCH_PROFILE_PATH: join(scratch, 'eye-profile.json') },
+    },
   );
 
   const url = await new Promise((resolve, reject) => {

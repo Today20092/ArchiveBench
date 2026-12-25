@@ -8,6 +8,9 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -33,6 +36,29 @@ DEFAULT_ENCODERS = [
 ]
 
 
+def _powershell(query: str) -> list[str]:
+    return ["powershell", "-NoProfile", "-NonInteractive", "-Command", query]
+
+
+DISPLAY_QUERY = _powershell(
+    "Get-CimInstance Win32_VideoController | Select-Object Name,PNPDeviceID,DriverVersion | ConvertTo-Json -Compress"
+)
+CPU_QUERY = _powershell("Get-CimInstance Win32_Processor | Select-Object -ExpandProperty Name")
+
+
+def _side_by_side(commands: list[list[str]]) -> Callable[..., str]:
+    """Run independent queries at once; the returned `run` hands out their results or errors."""
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        # Each thread needs a copy of the context to keep the invocation deadline.
+        started = {tuple(c): pool.submit(copy_context().run, core.run, c, 5) for c in commands}
+
+    def run(args: list[str], timeout: float = 120) -> str:
+        ready = started.get(tuple(args))
+        return ready.result() if ready else core.run(args, timeout)
+
+    return run
+
+
 def inventory(ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe") -> dict[str, Any]:
     """List devices and compiled adapters; none of this certifies an encode."""
     parent = deadline.get()
@@ -55,7 +81,9 @@ def _inventory(ffmpeg: str, ffprobe: str) -> dict[str, Any]:
             "sha256": core.digest(Path(located)),
             "version": core.run([executable, "-version"], 5).strip(),
         }
-    configured, other = discover(core.run([ffmpeg, "-encoders"], 5))
+    windows = [DISPLAY_QUERY, CPU_QUERY] if platform.system() == "Windows" else []
+    run = _side_by_side([[ffmpeg, "-encoders"], [ffmpeg, "-filters"], *windows])
+    configured, other = discover(run([ffmpeg, "-encoders"], 5))
     devices, errors = [], []
     cpu = platform.processor()
     if shutil.which("nvidia-smi"):
@@ -86,16 +114,7 @@ def _inventory(ffmpeg: str, ffprobe: str) -> dict[str, Any]:
     # Include integrated/other vendors as well; AdapterRAM is not reliable for large VRAM.
     if platform.system() == "Windows":
         try:
-            raw = core.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Get-CimInstance Win32_VideoController | Select-Object Name,PNPDeviceID,DriverVersion | ConvertTo-Json -Compress",
-                ],
-                5,
-            )
+            raw = run(DISPLAY_QUERY, 5)
             rows = json.loads(raw or "[]")
             for row in rows if isinstance(rows, list) else [rows]:
                 devices.append(
@@ -109,19 +128,7 @@ def _inventory(ffmpeg: str, ffprobe: str) -> dict[str, Any]:
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
             errors.append(f"Display inventory unavailable: {error}")
         try:
-            cpu = (
-                core.run(
-                    [
-                        "powershell",
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        "Get-CimInstance Win32_Processor | Select-Object -ExpandProperty Name",
-                    ],
-                    5,
-                ).strip()
-                or cpu
-            )
+            cpu = run(CPU_QUERY, 5).strip() or cpu
         except OSError, RuntimeError, subprocess.TimeoutExpired:
             pass
     if platform.system() == "Darwin":
@@ -150,7 +157,7 @@ def _inventory(ffmpeg: str, ffprobe: str) -> dict[str, Any]:
             "tools": tools,
             "configured": configured,
             "unconfigured": other,
-            "libvmaf": "libvmaf" in core.run([ffmpeg, "-filters"], 5),
+            "libvmaf": "libvmaf" in run([ffmpeg, "-filters"], 5),
             "decode": {"mode": "software", "hardware_support": "not-probed"},
             "device_selection": "existing FFmpeg adapter default; not a per-device certification",
             "capability_table_sha256": core.digest(Path(__file__).with_name("hardware_limits.py")),
@@ -164,7 +171,12 @@ def _inventory(ffmpeg: str, ffprobe: str) -> dict[str, Any]:
                 )
             },
         },
-        core.run,
+        _side_by_side(
+            [
+                [tools["ffmpeg"]["path"], "-hide_banner", "-h", f"encoder={encoder}"]
+                for encoder in configured
+            ]
+        ),
     )
 
 
