@@ -312,14 +312,41 @@ progress { width: 100%; height: 8px; accent-color: var(--accent); }
   outline: 1px solid var(--line); outline-offset: -1px;
 }
 .pack-card:not(:has(input:checked)) { background: transparent; }
-.pack-card:not(:has(input:checked)) .pack-figure dd { color: var(--muted); }
 .pack-pick { align-items: center; }
 .pack-goal { font-size: 12px; line-height: 16px; min-height: 32px; }
-.pack-figure dt, .pack-rows dt { font-size: 12px; line-height: 16px; color: var(--faint); }
-.pack-figure dd { font-size: 28px; line-height: 32px; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
-.pack-rows { display: flex; flex-direction: column; border-top: 1px solid var(--line); }
-.pack-rows > div { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; padding-block: 8px; border-bottom: 1px solid var(--line); }
-.pack-rows dd { font-weight: 600; font-variant-numeric: tabular-nums; }
+.icon { width: 16px; height: 16px; flex: none; }
+.pack-card.is-focus, .pack-card:hover { outline-color: var(--fg); }
+.pack-thumb {
+  position: relative; display: block; margin: -8px -8px 0; padding: 0; border: 0; overflow: hidden;
+  border-radius: calc(var(--radius) - 2px); background: var(--surface-2); aspect-ratio: 16 / 9; cursor: pointer;
+}
+.pack-thumb { width: calc(100% + 16px); max-height: 160px; }
+.pack-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.pack-thumb span {
+  position: absolute; inset: auto 8px 8px auto; display: inline-flex; align-items: center; gap: 8px;
+  padding: 4px 8px; border-radius: var(--radius); background: var(--bg); color: var(--fg);
+  font-size: 12px; line-height: 16px; font-weight: 600;
+}
+.pack-metrics { display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+.pack-metrics > div { display: flex; flex-direction: column; gap: 4px; padding-block: 12px; border-bottom: 1px solid var(--line); }
+.pack-metrics dt { display: flex; align-items: center; gap: 8px; font-size: 12px; line-height: 16px; color: var(--muted); }
+.pack-metrics dd { display: flex; flex-direction: column; gap: 4px; }
+.pack-metrics b { font-weight: 650; font-variant-numeric: tabular-nums; }
+.pack-metrics small { font-size: 12px; line-height: 16px; color: var(--muted); }
+.pack-metrics dd.with-picture { flex-direction: row; align-items: center; gap: 12px; }
+.pack-metrics dd.with-picture > span:last-child { display: flex; flex-direction: column; }
+.pack-big { font-size: 28px; line-height: 32px; letter-spacing: -0.02em; }
+.pack-card:not(:has(input:checked)) .pack-big { color: var(--muted); }
+/* Quality: a dot on a scale that ends at 100, with the floor as a tick. Speed: a bar, longer is faster. */
+.track { position: relative; display: block; height: 8px; margin-block: 4px; border-radius: 4px; background: var(--surface-2); }
+.track .fill { position: absolute; inset: 0 auto 0 0; min-width: 4px; border-radius: 4px; background: var(--fg); }
+.track .dot { position: absolute; top: -4px; width: 16px; height: 16px; margin-left: -8px; border-radius: 50%; background: var(--fg); outline: 2px solid var(--surface); }
+.track .tick { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--muted); }
+/* Size: the filled square is the encode, the outline is the original, by area. */
+.shrink { position: relative; flex: none; width: 40px; height: 40px; border-radius: 4px; outline: 1px dashed var(--muted); outline-offset: -1px; }
+.shrink i { position: absolute; left: 0; bottom: 0; width: var(--side); height: var(--side); min-width: 3px; min-height: 3px; border-radius: 2px; background: var(--fg); }
+.pack-hw { display: inline-flex; align-items: center; gap: 4px; margin-right: 8px; font-weight: 600; color: var(--fg); vertical-align: middle; }
+.pack-hw .icon { width: 12px; height: 12px; }
 .absent { color: var(--faint); font-weight: 400; }
 .pack-spec { font-size: 12px; line-height: 16px; color: var(--muted); }
 .pack-spec strong { display: block; font-size: 14px; line-height: 24px; color: var(--fg); }
@@ -332,7 +359,9 @@ progress { width: 100%; height: 8px; accent-color: var(--accent); }
 .legend span { display: inline-flex; align-items: center; gap: 8px; }
 .legend i { width: 10px; height: 10px; border-radius: 50%; background: var(--swatch, var(--fg)); }
 .legend i.line { width: 16px; height: 2px; border-radius: 0; }
-.legend i.zone { width: 16px; border-radius: 2px; background: var(--accent-soft); outline: 1px solid var(--accent); }
+.legend i.dashed { background: repeating-linear-gradient(90deg, var(--fg) 0 5px, transparent 5px 8px); }
+.legend i.ring { background: transparent; outline: 2px solid var(--fg); outline-offset: -2px; }
+.legend i.faded { opacity: 0.35; }
 .refine-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(136px, 1fr)); gap: 16px; align-items: end; }
 
 /* Library */
@@ -610,28 +639,28 @@ dialog::backdrop { background: var(--scrim); }
               </div>
               <button id="open-calibrate-btn" type="button" class="tonal">Calibrate with my eyes (30s)</button>
             </div>
+            <div class="stack">
+              <div class="subhead">
+                <h3>Measured tradeoffs</h3>
+                <div id="live-legend" class="legend"></div>
+              </div>
+              <div class="plots-grid">
+                <figure class="plot">
+                  <figcaption><strong>Quality vs. size</strong><span class="note" style="display:block">Upper left is better. Drag the floor slider to move the dashed line.</span></figcaption>
+                  <div id="live-quality-chart" class="chart"></div>
+                </figure>
+                <figure class="plot">
+                  <figcaption><strong>Size vs. encode time</strong><span class="note" style="display:block">Lower left is better. Point at a preset card to find it here.</span></figcaption>
+                  <div id="live-time-chart" class="chart"></div>
+                </figure>
+              </div>
+            </div>
+
             <div id="pack-grid" class="pack-grid"></div>
             <div class="row">
               <button id="save-pack-btn" type="button" class="primary">Save selected presets to library</button>
               <span id="save-pack-note" class="note" role="status"></span>
               <button id="pack-open-library-btn" type="button" class="tonal" hidden>Open Preset Library →</button>
-            </div>
-          </div>
-
-          <div class="stack rule-top">
-            <div class="subhead">
-              <h3>Measured tradeoffs</h3>
-              <div id="live-legend" class="legend"></div>
-            </div>
-            <div class="plots-grid">
-              <figure class="plot">
-                <figcaption><strong>Size vs. encode time</strong><span class="note" style="display:block">Lower left is better: smaller files, faster encodes.</span></figcaption>
-                <div id="live-time-chart" class="chart"></div>
-              </figure>
-              <figure class="plot">
-                <figcaption><strong>Quality vs. size</strong><span class="note" style="display:block">Upper left is better: higher VMAF, smaller files.</span></figcaption>
-                <div id="live-quality-chart" class="chart"></div>
-              </figure>
             </div>
           </div>
 
