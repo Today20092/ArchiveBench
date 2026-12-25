@@ -406,6 +406,7 @@ def archive(
     job: dict[str, Any] | None = None,
     plan: dict[str, Any] | None = None,
     stop_requested: Callable[[], bool] | None = None,
+    log: Callable[..., None] = print,
 ) -> None:
     source_root, output_root = safe(source_root), safe(output_root)
     if (
@@ -427,11 +428,11 @@ def archive(
     planned = {row["source"]: row for row in (plan or {}).get("files", [])}
     if job is not None and set(planned) != {str(path) for path in files}:
         raise ValueError("Job preflight does not match current source selection")
-    print(
+    log(
         f"Review list: {len(files)} files. Encoder: {settings['encoder']}; originals remain intact."
     )
     policy = retention(settings)
-    print(
+    log(
         json.dumps(
             {
                 "pixel_format": settings["pixel_format"],
@@ -442,9 +443,9 @@ def archive(
         )
     )
     for path in files:
-        print(path.relative_to(source_root))
+        log(path.relative_to(source_root))
     if not execute:
-        print("Add --execute after reviewing this list to encode.")
+        log("Add --execute after reviewing this list to encode.")
         return
     from .hardware import inventory
 
@@ -496,7 +497,7 @@ def archive(
             for file_number, path in enumerate(files, 1):
                 if stop_requested and stop_requested():
                     raise KeyboardInterrupt
-                print(f"File {file_number}/{len(files)}: {path.name}", flush=True)
+                log(f"File {file_number}/{len(files)}: {path.name}", flush=True)
                 settings = (
                     planned[str(path)]["settings"] if job is not None else manifest["settings"]
                 )
@@ -549,7 +550,7 @@ def archive(
                             not output.exists() or digest(output) != record["output_hash"]
                         ):
                             raise ValueError("Verified archive changed/missing")
-                        print(f"Skip completed: {path.name}")
+                        log(f"Skip completed: {path.name}")
                         continue
                 elif output.exists():
                     raise ValueError("Output exists without a manifest record; refusing overwrite")
@@ -594,7 +595,7 @@ def archive(
                         output_root,
                     )
                     args = encode_command(ffmpeg, path, info, video, settings, temporary)
-                    print(f"Encoding: {path.name}", flush=True)
+                    log(f"Encoding: {path.name}", flush=True)
                     try:
                         from .progress import encode_progress
 
@@ -604,9 +605,10 @@ def archive(
                             stop_requested,
                             check_storage=check_storage,
                             visible=bool(job and job.get("progress")),
+                            log=log,
                         )
                         restore_boxes(path, temporary, settings)
-                        print("Verifying complete output...", flush=True)
+                        log("Verifying complete output...", flush=True)
                         verify_archive(temporary, path, settings, ffmpeg, ffprobe)
                     except (RuntimeError, ValueError) as error:
                         record.update(status="failed", error=str(error))
@@ -614,7 +616,7 @@ def archive(
                         if not job or not job.get("continue_on_error"):
                             raise
                         check_storage()
-                        print(f"Failed; original kept: {error}", flush=True)
+                        log(f"Failed; original kept: {error}", flush=True)
                         continue
                     temporary.replace(output)
                 else:
@@ -631,7 +633,7 @@ def archive(
                     record["status"] = "not_worth_encoding"
                     record["output_hash"] = ""
                 save(manifest_path, manifest)
-                print(f"{record['status']}: {record['saving']:.1%} saved")
+                log(f"{record['status']}: {record['saving']:.1%} saved")
             manifest["last_run"] = "finished; inspect per-file outcomes"
             save(manifest_path, manifest)
         except (Exception, KeyboardInterrupt) as error:
@@ -641,7 +643,7 @@ def archive(
             try:
                 save(manifest_path, manifest)
             except OSError:
-                print("Could not save final run status; existing checkpoint retained.", flush=True)
+                log("Could not save final run status; existing checkpoint retained.", flush=True)
             raise
         finally:
             refresh_summary(output_root)

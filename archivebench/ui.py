@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import webbrowser
+from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -922,8 +923,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 core.save(job_path, job)
                 with state.lock:
                     state.last_job_path = job_path
-                with contextlib.redirect_stdout(io.StringIO()):
-                    plan = run_job(job_path, execute=False)
+                plan = run_job(job_path, execute=False, log=lambda *_args, **_options: None)
                 report = plan_report(job, plan, files=True)
                 report["suitability"] = plan["suitability"]
                 report["job_path"] = str(job_path)
@@ -954,13 +954,14 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 def worker() -> None:
                     writer = _EventStreamWriter(state.broadcast, "archive_log")
                     try:
-                        with contextlib.redirect_stdout(writer):
-                            plan = run_job(
-                                job_path,
-                                execute=True,
-                                stop_requested=state.archive_stop.is_set,
-                                accept_uncertain_suitability=accept_uncertain,
-                            )
+                        # Redirecting stdout would affect every thread, not only this job.
+                        plan = run_job(
+                            job_path,
+                            execute=True,
+                            stop_requested=state.archive_stop.is_set,
+                            accept_uncertain_suitability=accept_uncertain,
+                            log=partial(print, file=writer),
+                        )
                         writer.flush()
                         job_doc = json.loads(job_path.read_text(encoding="utf-8"))
                         manifest = read_manifest(Path(job_doc["output_root"]))

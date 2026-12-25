@@ -1,7 +1,9 @@
 import http.client
+import io
 import json
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -107,7 +109,7 @@ def test_csrf_and_path_traversal_protection(live_server):
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
-def test_end_to_end_bench_save_archive_and_cleanup_gates(live_server):
+def test_end_to_end_bench_save_archive_and_cleanup_gates(live_server, monkeypatch):
     base, state, tmp_path = live_server
     src_dir = tmp_path / "footage"
     src_dir.mkdir()
@@ -242,7 +244,16 @@ def test_end_to_end_bench_save_archive_and_cleanup_gates(live_server):
     )
     assert status == 200 and preflight["job_path"]
 
-    # Run archive job.
+    # Run archive job. A second request that redirects stdout midway must not swallow its log.
+    log, stray, broadcast = [], io.StringIO(), state.broadcast
+
+    def record(event):
+        if event["type"] == "archive_log":
+            log.append(event["message"])
+            monkeypatch.setattr(sys, "stdout", stray)
+        broadcast(event)
+
+    monkeypatch.setattr(state, "broadcast", record)
     status, _ = _req(
         f"{base}/api/archive/run",
         method="POST",
@@ -261,6 +272,9 @@ def test_end_to_end_bench_save_archive_and_cleanup_gates(live_server):
             break
         time.sleep(0.25)
     assert cur["last_archive_status"]["status"] == "completed"
+    assert "Verifying complete output..." in log
+    assert any("% saved" in line for line in log)
+    assert stray.getvalue() == ""
 
     # Cleanup before acceptance must have zero eligible originals.
     status, preview_before = _req(
