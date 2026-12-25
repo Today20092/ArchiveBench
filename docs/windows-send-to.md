@@ -1,6 +1,6 @@
 # Windows Send to launcher
 
-[Back to the README](../README.md#windows-send-to) · [Web UI](web-ui.md) · [Archive jobs](archiving.md)
+[Back to the README](../README.md#archive-projects) · [Web UI](web-ui.md) · [Archive jobs](archiving.md)
 
 Select folders, clips or a mixture in Explorer, then choose **Send to > Archive footage**. Windows 11 may require **Show more options** first. Send to launches the local [Web UI](web-ui.md) with those sources loaded in the Archive workspace. Review preflight and click **Run verified archive**. It does not start a benchmark or delete originals.
 

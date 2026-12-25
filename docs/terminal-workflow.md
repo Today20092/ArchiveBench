@@ -4,6 +4,8 @@ For an interactive interface with scene suggestions, the Hardware × Format Matr
 
 The command and agent skill share one engine, preset format and job records. No agent or API key is needed here. Install the current revision using [installation](installation.md); the initial published 0.1.0 wheel may lack these commands. Check `archivebench --help`.
 
+![Six steps: check the computer, choose footage, set the comparison, run the benchmark, review and save a preset, then archive future projects while keeping originals.](diagrams/user-flow.svg)
+
 ## Compare a small sample
 
 ```powershell

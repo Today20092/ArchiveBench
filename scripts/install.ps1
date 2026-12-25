@@ -5,7 +5,7 @@
 #   pwsh -File scripts/install.ps1 -Workspace "$HOME\Documents\ArchiveBench Workspace" -WithSkill
 [CmdletBinding()]
 param(
-    [string]$Source = "git+https://github.com/Today20092/ArchiveBench.git",
+    [string]$Source = "https://github.com/Today20092/ArchiveBench/archive/refs/heads/main.zip",
     [string]$Workspace = "",
     [switch]$NoSendTo,
     [switch]$WithSkill,
@@ -51,9 +51,10 @@ $status = [ordered]@{
 if ($CheckOnly) {
     Write-Output ($status | ConvertTo-Json -Depth 3)
     if ($status.uv -and $status.ffmpeg -and $status.ffprobe -and $status.libvmaf) {
-        exit 0
+        return
     }
-    exit 1
+    # throw, not exit: exit would close the terminal when run as a script block.
+    throw "Missing prerequisites: see the false values above. Run without -CheckOnly to install them."
 }
 
 Write-Host "ArchiveBench installer (Windows)" -ForegroundColor Cyan
@@ -93,7 +94,8 @@ Refresh-SessionPath
 
 if (-not $NoSendTo -and (Has-Cmd "archivebench-send-to")) {
     Write-Host "Refreshing Windows Send to shortcuts..."
-    & archivebench-send-to
+    & archivebench-send-to --install
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Send to shortcuts were not installed. Retry: archivebench-send-to --install" }
 }
 
 if ($WithSkill -and (Has-Cmd "archivebench-skill")) {

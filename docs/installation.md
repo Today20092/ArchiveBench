@@ -25,16 +25,33 @@ macOS and Linux (experimental hardware encoders):
 curl -fsSL https://raw.githubusercontent.com/Today20092/ArchiveBench/main/scripts/install.sh | sh
 ```
 
-Check prerequisites without changing anything using `-CheckOnly` (PowerShell) or `--check-only` (POSIX). Pass `-Workspace <folder>` / `--workspace <folder>` to also create an ICM ArchiveBench workspace, and `-WithSkill` / `--with-skill` to install the bundled agent skill.
+The installers download the current `main` branch as a ZIP, so Git is not needed. To pass options, run the script this way:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Today20092/ArchiveBench/main/scripts/install.ps1))) -CheckOnly
+```
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Today20092/ArchiveBench/main/scripts/install.sh | sh -s -- --check-only
+```
+
+| PowerShell | POSIX | Effect |
+| --- | --- | --- |
+| `-CheckOnly` | `--check-only` | Report missing prerequisites and change nothing. |
+| `-Workspace <folder>` | `--workspace <folder>` | Also create an ArchiveBench workspace folder. |
+| `-WithSkill` | `--with-skill` | Also install the bundled agent skill. |
+| `-NoSendTo` | not applicable | Skip the Explorer **Send to** shortcuts. |
 
 ## Install the command
 
-Install the v0.2.0 wheel from [GitHub Releases](https://github.com/Today20092/ArchiveBench/releases/tag/v0.2.0). It includes the terminal UI, Send to installer, fixed comparisons, archive jobs and optional agent skill.
+Install uv and FFmpeg yourself (see [Requirements](#requirements)), then install the current `main` branch:
 
 ```powershell
-uv tool install --python 3.15 https://github.com/Today20092/ArchiveBench/releases/download/v0.2.0/archivebench-0.2.0-py3-none-any.whl
+uv tool install --python 3.15 https://github.com/Today20092/ArchiveBench/archive/refs/heads/main.zip
 uv tool update-shell
 ```
+
+For a fixed version, install the older [v0.2.0 wheel](https://github.com/Today20092/ArchiveBench/releases/download/v0.2.0/archivebench-0.2.0-py3-none-any.whl) instead. It has the retired terminal UI, fixed comparisons and archive jobs. It does not have the Web UI, `bench`, `matrix`, `calibrate` or `workspace`.
 
 Open a new terminal so the executable directory is on PATH, then run:
 
@@ -49,7 +66,7 @@ Review the saved configuration before benchmarking. The default fixed comparison
 
 To replace an older installation, finish any running jobs, then run the install command with `--force`. Keep presets and job files. Refresh [Windows Send to shortcuts](windows-send-to.md) separately after upgrading. Release assets include SHA-256 checksums for the wheel, source distribution and synthetic demo.
 
-Without installing a persistent command, use `uv tool run --from` with the same wheel URL and `archivebench` followed by a subcommand. This project is distributed through GitHub Releases; these commands do not assume a PyPI release.
+Without installing a persistent command, use `uv tool run --from` with the same URL and `archivebench` followed by a subcommand. This project is distributed through GitHub Releases; these commands do not assume a PyPI release.
 
 ## Install a source checkout
 
