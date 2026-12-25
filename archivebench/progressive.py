@@ -27,6 +27,7 @@ from .formats import VARIANT_PRESETS, format_variants, output_video
 from .hardware import availability, inventory, probe_encode
 from .hardware_limits import check_capability
 from .presets import make_preset, resolve_settings
+from .telemetry import TelemetrySampler, aggregate_telemetry
 from .validation import validation_sections
 
 DEPTHS: dict[str, dict[str, Any]] = {
@@ -139,6 +140,50 @@ PACK_SLOTS: tuple[dict[str, Any], ...] = (
 )
 
 FAST_CHUNK = 1024 * 1024
+
+
+def default_progressive_encoders(
+    hardware: dict[str, Any],
+    clips: list[dict[str, Any]],
+    lanes: list[dict[str, Any]],
+    *,
+    limit: int = 4,
+) -> list[str]:
+    """Pick a fast, hardware-first default encoder set (no slow research codecs or OS stubs)."""
+    configured = list(hardware.get("configured", []))
+    hw_preferred = (
+        "hevc_nvenc",
+        "av1_nvenc",
+        "hevc_qsv",
+        "hevc_amf",
+        "hevc_videotoolbox",
+        "hevc_vaapi",
+    )
+    cpu_preferred = ("libx265", "libsvtav1", "libx264")
+    candidates_list = [e for e in (*hw_preferred, *cpu_preferred) if e in configured]
+    chosen: list[str] = []
+    for encoder in candidates_list:
+        supported_somewhere = False
+        for lane in lanes:
+            for clip in clips:
+                pix_fmt = (
+                    clip.get("pix_fmt", "yuv420p")
+                    if lane["pixel_format"] == "source"
+                    else lane["pixel_format"]
+                )
+                cap = check_capability(hardware, encoder, pix_fmt)
+                if cap["status"] in ("verified", "candidate"):
+                    supported_somewhere = True
+                    break
+            if supported_somewhere:
+                break
+        if supported_somewhere:
+            chosen.append(encoder)
+        if len(chosen) >= limit:
+            break
+    if not chosen:
+        chosen = [e for e in cpu_preferred if e in configured][:limit]
+    return chosen
 
 
 def _encoder_sort_key(name: str) -> tuple[int, int, str]:
@@ -1254,23 +1299,24 @@ def _measure_trial(
         }
     )
     encode_start = time.monotonic()
-    core.run(
-        core.encode_args(
-            ffmpeg,
-            source_path,
-            sample["start"],
-            video["frames"],
-            temporary,
-            encoder,
-            quality,
-            target["pix_fmt"],
-            video,
-            target,
-            hardware,
-            effort=effort,
-        ),
-        max(1.0, work_end - time.monotonic()),
-    )
+    with TelemetrySampler(interval=1.0) as sampler:
+        core.run(
+            core.encode_args(
+                ffmpeg,
+                source_path,
+                sample["start"],
+                video["frames"],
+                temporary,
+                encoder,
+                quality,
+                target["pix_fmt"],
+                video,
+                target,
+                hardware,
+                effort=effort,
+            ),
+            max(1.0, work_end - time.monotonic()),
+        )
     encode_seconds = time.monotonic() - encode_start
     core.validate_output(temporary, target, encoder, target["pix_fmt"], ffprobe)
 
@@ -1321,6 +1367,7 @@ def _measure_trial(
         "preview": preview_url,
         "cache_hit": "miss",
         "work_seconds": time.monotonic() - tick,
+        "telemetry": sampler.summary,
         **measured,
     }
     result["trials"].append(trial)
@@ -1944,6 +1991,30 @@ def run_progressive(
                 {"variant": v, "encoder": e, "effort": ef, "quality": q}
                 for v, e, ef, q in _frontier_keys(tuning_trials)
             ]
+            result["telemetry"] = aggregate_telemetry(
+                [t["telemetry"] for t in result["trials"] if t.get("telemetry")]
+            )
+            warnings: list[str] = []
+            if result["telemetry"].get("throttled"):
+                reasons_text = ", ".join(result["telemetry"].get("throttle_reasons", []))
+                warnings.append(
+                    f"Hardware throttling detected during encoding ({reasons_text}). "
+                    "Longer archive jobs may encode slower than these short samples."
+                )
+            if result["status"] == "budget_exhausted":
+                warnings.append(
+                    "Wall-clock budget exhausted before all planned trials finished; "
+                    "rerun the same command with a larger --budget to continue from cache."
+                )
+            if any(
+                "422" in str(s.get("video", {}).get("pix_fmt", ""))
+                for s in result.get("samples", [])
+            ) and any(s.get("stage") == "capability" for s in result.get("skipped", [])):
+                warnings.append(
+                    "4:2:2 footage excluded some GPU/AV1 encoders in Match source; "
+                    "add --lane 420-10-original to explicitly compare 10-bit 4:2:0."
+                )
+            result["warnings"] = warnings
             result["preset_pack"] = build_preset_pack(result)
             result["session_seconds"] = time.monotonic() - started
             result["budget_overrun_seconds"] = max(0.0, result["session_seconds"] - budget_seconds)

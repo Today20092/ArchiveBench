@@ -1,6 +1,23 @@
 # Compare quality, space and time
 
-## Quick comparison
+## Progressive comparison (default)
+
+Use the progressive CLI commands for new comparisons; they share one content-addressed cache and run fast hardware encoders first:
+
+```powershell
+archivebench --json matrix SOURCE
+archivebench --json scenes SOURCE --count 3
+archivebench --json bench SOURCE --output RUN --depth scout
+archivebench --json pack RUN/results.json --save PRESETS_DIR
+```
+
+- `matrix --json` filters out unsupported/unknown-only encoders by default (pass `--all` to list every installed encoder) and reports `warnings` when 4:2:2 footage sidelines GPU/AV1 encoders. Never add `--lane 420-10-original` silently; surface the chroma reduction explicitly first.
+- `scenes --json` omits base64 thumbnails unless `--thumbnails` is passed, keeping context small.
+- `bench --json` auto-selects a smart hardware-first subset (pass `--encoder` or `--all-encoders` to override), emits `telemetry` (peak GPU/CPU temp, power, throttle flags from zero-admin OS/driver probes), `warnings`, and `next` commands. Always report throttling warnings before relying on short-sample speeds for long archive jobs.
+- Upgrade in place by re-running `bench` with the same `--output` folder and `--depth quick`, `standard`, or `thorough`; finished encodes are reused from cache.
+- Inspect `RUN/report.html` offline or open it interactively with `archivebench ui --run RUN`.
+
+## Quick fixed comparison (custom config)
 
 Before launching or resuming, read [wait-what](wait-what.md) and show a concise brief from the saved config, plan and local discovery. This disclosure is required even when execution is already authorized; reuse that authorization rather than adding a confirmation gate.
 

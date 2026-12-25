@@ -13,6 +13,7 @@ from archivebench.encoders import available_efforts, is_hardware_encoder, option
 from archivebench.presets import resolve_settings
 from archivebench.progressive import (
     build_preset_pack,
+    default_progressive_encoders,
     fast_source_fingerprint,
     hardware_matrix,
     predict_quality,
@@ -183,11 +184,21 @@ def test_progressive_scout_upgrade_refine_and_pack_library(tmp_path, monkeypatch
     archive(tmp_path, tmp_path / "out-dry", Path(saved[0]["path"]), False)
     capsys.readouterr()
 
-    # CLI matrix & pack --json smoke tests.
+    # CLI matrix, scenes & pack --json smoke tests.
     monkeypatch.setattr(sys, "argv", ["archivebench", "--json", "matrix", str(clip)])
     main()
     matrix_out = json.loads(capsys.readouterr().out)
     assert matrix_out["clips"][0]["name"] == "source.mkv"
+    assert "warnings" in matrix_out and "next" in matrix_out and "filtered_out" in matrix_out
+
+    monkeypatch.setattr(
+        sys, "argv", ["archivebench", "--json", "scenes", str(clip), "--count", "2"]
+    )
+    main()
+    scenes_out = json.loads(capsys.readouterr().out)
+    assert scenes_out["thumbnails_omitted"] is True
+    assert all("thumbnail" not in s for s in scenes_out["scenes"])
+    assert scenes_out["next"]
 
     monkeypatch.setattr(
         sys, "argv", ["archivebench", "--json", "pack", str(run_dir / "results.json")]
@@ -195,3 +206,29 @@ def test_progressive_scout_upgrade_refine_and_pack_library(tmp_path, monkeypatch
     main()
     pack_out = json.loads(capsys.readouterr().out)
     assert len(pack_out["slots"]) == 4
+    assert pack_out["next"]
+
+
+def test_default_progressive_encoders_skips_slow_research_codecs():
+    hw = {
+        "configured": [
+            "hevc_nvenc",
+            "av1_nvenc",
+            "libx265",
+            "libsvtav1",
+            "libx264",
+            "libaom-av1",
+            "librav1e",
+            "libvpx-vp9",
+        ],
+        "devices": [{"name": "NVIDIA GeForce RTX 3070 Ti", "vendor": "NVIDIA"}],
+        "inventory_errors": [],
+    }
+    clips = [{"pix_fmt": "yuv420p10le"}]
+    lanes = [{"id": "match-source", "pixel_format": "source"}]
+    picked = default_progressive_encoders(hw, clips, lanes)
+    assert "libaom-av1" not in picked
+    assert "librav1e" not in picked
+    assert "libvpx-vp9" not in picked
+    assert "hevc_nvenc" in picked
+    assert len(picked) <= 4
