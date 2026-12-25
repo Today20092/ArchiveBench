@@ -9,7 +9,7 @@
 - Install FFmpeg and ffprobe on PATH. Choose a full build with `libvmaf` and the software encoders you want to test. The [FFmpeg download page](https://ffmpeg.org/download.html) links to platform builds. Windows full builds are available from [Gyan](https://www.gyan.dev/ffmpeg/builds/).
 - Allow scratch space for lossless sample references, candidate clips and optional review assets. The source files remain in place.
 
-The current package depends on Textual for its terminal UI; uv installs the Python dependencies. Node is not needed to run ArchiveBench or view its reports. Git is needed only for the source-checkout route below. FFmpeg is installed separately and is not bundled with ArchiveBench.
+ArchiveBench has zero Python runtime dependencies (it uses the standard library HTTP/SSE server for its local Web UI). Node is not needed to run ArchiveBench, open the Web UI, or view reports. Git is needed only for the source-checkout route below. FFmpeg is installed separately and is not bundled with ArchiveBench.
 
 ## Install the command
 
@@ -53,10 +53,10 @@ Follow [AGENTS.md](../AGENTS.md) and the [agent workflow](agent-workflow.md) whe
 If you already have presets, open the interactive archive workflow directly:
 
 ```powershell
-uv run archivebench-tui --preset-directory "D:\Archive Presets" "D:\Project"
+uv run archivebench-ui --preset-directory "D:\Archive Presets" "D:\Project"
 ```
 
-Omit the source path to start with an empty selection. See [the TUI guide](terminal-ui.md). To install persistent commands from this checkout, finish any running jobs, then run `uv tool install --python 3.15 --force .` and `uv tool update-shell`. Follow [Windows Send to](windows-send-to.md) to add or refresh the Explorer shortcuts.
+Omit the source path to start with an empty selection. See [the Web UI guide](web-ui.md). To install persistent commands from this checkout, finish any running jobs, then run `uv tool install --python 3.15 --force .` and `uv tool update-shell`. Follow [Windows Send to](windows-send-to.md) to add or refresh the Explorer shortcuts.
 
 ## Check the environment
 
@@ -89,7 +89,7 @@ For the benchmark, saved `ffmpeg` and `ffprobe` fields can select explicit execu
 
 For preset-based archiving through Explorer, see the optional [Windows Send to installer](windows-send-to.md). It uses the same installed CLI and keeps originals.
 
-The skill is optional. Use it to get help choosing presets, reviewing measurements or planning an archive job. Once you have presets, use the CLI or terminal UI directly for similar projects. A global skill installation is not required.
+The skill is optional. Use it to get help choosing presets, reviewing measurements or planning an archive job. Once you have presets, use the CLI or Web UI directly for similar projects. A global skill installation is not required.
 
 ### Use once without installing
 

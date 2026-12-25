@@ -3,8 +3,7 @@ param(
     [string]$InstallDirectory = (Join-Path $env:LOCALAPPDATA 'ArchiveBench\SendTo'),
     [string]$SendToDirectory = ([Environment]::GetFolderPath('SendTo')),
     [switch]$Legacy,
-    [string]$TuiExecutable,
-    [ValidateSet('wezterm', 'conhost')][string]$Terminal = 'conhost'
+    [string]$UiExecutable
 )
 $ErrorActionPreference = 'Stop'
 try {
@@ -15,58 +14,65 @@ try {
     if ($presetRoot.Contains('"') -or $presetRoot.Contains("`n") -or $presetRoot.Contains("`r")) {
         throw 'Choose a valid Windows preset directory.'
     }
-    if (-not $Legacy) {
-        if (-not $TuiExecutable) { $TuiExecutable = (Get-Command archivebench-tui -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source }
-        $TuiExecutable = (Get-Item -LiteralPath $TuiExecutable -ErrorAction Stop).FullName
-        if ($TuiExecutable.Contains('"')) { throw 'Invalid TUI executable path.' }
-    }
     New-Item -ItemType Directory -Path $presetRoot, $InstallDirectory, $SendToDirectory -Force | Out-Null
-    $installedScript = Join-Path ([IO.Path]::GetFullPath($InstallDirectory)) 'archivebench-send-to.ps1'
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'archivebench-send-to.ps1') -Destination $installedScript -Force
     $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut((Join-Path $SendToDirectory 'Archive footage (terminal).lnk'))
-    $shortcut.TargetPath = Join-Path $env:SystemRoot 'System32\conhost.exe'
-    $consoleCommand = '"' + (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') + '" '
-    $shortcut.Arguments = $consoleCommand + '-NoProfile -NoExit -File "' + $installedScript + '" -PresetDirectory "' + $presetRoot + '"'
-    $shortcut.WorkingDirectory = $InstallDirectory
-    $shortcut.Description = 'Choose an archive preset and archive or resume one folder; originals are kept.'
-    $shortcut.Save()
-    $desktopScript = Join-Path ([IO.Path]::GetFullPath($InstallDirectory)) 'archivebench-desktop.ps1'
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'archivebench-desktop.ps1') -Destination $desktopScript -Force
-    $desktop = $shell.CreateShortcut((Join-Path $SendToDirectory 'Archive footage.lnk'))
-    $desktop.TargetPath = $shortcut.TargetPath
-    $desktop.Arguments = $consoleCommand + '-NoProfile -STA -NoExit -File "' + $desktopScript + '" -PresetDirectory "' + $presetRoot + '" -Root'
-    $desktop.WorkingDirectory = $InstallDirectory
-    $desktop.Description = 'Archive selected folders, clips, or a mixture; add sources in the window.'
-    $desktop.Save()
-    if (-not $Legacy) {
-        $wezterm = $null
-        if ($Terminal -eq 'wezterm') {
-            $wezterm = (Get-Command wezterm-gui.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-            if (-not $wezterm -and (Test-Path -LiteralPath "$env:ProgramFiles\WezTerm\wezterm-gui.exe")) { $wezterm = "$env:ProgramFiles\WezTerm\wezterm-gui.exe" }
-            if ($Terminal -eq 'wezterm' -and -not $wezterm) { throw 'WezTerm is not installed.' }
+
+    if ($Legacy) {
+        $installedScript = Join-Path ([IO.Path]::GetFullPath($InstallDirectory)) 'archivebench-send-to.ps1'
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'archivebench-send-to.ps1') -Destination $installedScript -Force
+        $shortcut = $shell.CreateShortcut((Join-Path $SendToDirectory 'Archive footage (terminal).lnk'))
+        $shortcut.TargetPath = Join-Path $env:SystemRoot 'System32\conhost.exe'
+        $consoleCommand = '"' + (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') + '" '
+        $shortcut.Arguments = $consoleCommand + '-NoProfile -NoExit -File "' + $installedScript + '" -PresetDirectory "' + $presetRoot + '"'
+        $shortcut.WorkingDirectory = $InstallDirectory
+        $shortcut.Description = 'Choose an archive preset and archive or resume one folder; originals are kept.'
+        $shortcut.Save()
+
+        $desktopScript = Join-Path ([IO.Path]::GetFullPath($InstallDirectory)) 'archivebench-desktop.ps1'
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'archivebench-desktop.ps1') -Destination $desktopScript -Force
+        $desktop = $shell.CreateShortcut((Join-Path $SendToDirectory 'Archive footage.lnk'))
+        $desktop.TargetPath = $shortcut.TargetPath
+        $desktop.Arguments = $consoleCommand + '-NoProfile -STA -NoExit -File "' + $desktopScript + '" -PresetDirectory "' + $presetRoot + '" -Root'
+        $desktop.WorkingDirectory = $InstallDirectory
+        $desktop.Description = 'Archive selected folders, clips, or a mixture; add sources in the window.'
+        $desktop.Save()
+
+        $cleanup = $shell.CreateShortcut((Join-Path $SendToDirectory 'Review originals for deletion.lnk'))
+        $cleanup.TargetPath = $shortcut.TargetPath
+        $cleanup.Arguments = $consoleCommand + '-NoProfile -STA -NoExit -File "' + $desktopScript + '" -PresetDirectory "' + $presetRoot + '" -Cleanup -Root'
+        $cleanup.WorkingDirectory = $InstallDirectory
+        $cleanup.Description = 'Review accepted, verified originals before separately confirmed deletion.'
+        $cleanup.Save()
+    } else {
+        if (-not $UiExecutable) {
+            $UiExecutable = (Get-Command archivebench-ui -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         }
-        foreach ($archiveShortcut in @($shortcut, $desktop)) {
-            $archiveShortcut.Arguments = '"' + $TuiExecutable + '" --fit-window --preset-directory "' + $presetRoot + '"'
-            if ($wezterm) {
-                $archiveShortcut.TargetPath = $wezterm
-                $archiveShortcut.Arguments = 'start --always-new-process -- "' + $TuiExecutable + '" --preset-directory "' + $presetRoot + '"'
-            }
-            $archiveShortcut.Description = 'ArchiveBench TUI: review sources, presets, preflight, encode and resume.'
-            $archiveShortcut.Save()
-        }
+        $UiExecutable = (Get-Item -LiteralPath $UiExecutable -ErrorAction Stop).FullName
+        if ($UiExecutable.Contains('"')) { throw 'Invalid UI executable path.' }
+
+        $archive = $shell.CreateShortcut((Join-Path $SendToDirectory 'Archive footage.lnk'))
+        $archive.TargetPath = $UiExecutable
+        $archive.Arguments = '--preset-directory "' + $presetRoot + '" --view archive'
+        $archive.WorkingDirectory = $InstallDirectory
+        $archive.Description = 'ArchiveBench Web UI: benchmark, manage presets, preflight, encode and resume.'
+        $archive.Save()
+
+        $cleanup = $shell.CreateShortcut((Join-Path $SendToDirectory 'Review originals for deletion.lnk'))
+        $cleanup.TargetPath = $UiExecutable
+        $cleanup.Arguments = '--preset-directory "' + $presetRoot + '" --view cleanup'
+        $cleanup.WorkingDirectory = $InstallDirectory
+        $cleanup.Description = 'ArchiveBench Web UI: review accepted, verified originals before deletion.'
+        $cleanup.Save()
+
+        $oldTerminal = Join-Path $SendToDirectory 'Archive footage (terminal).lnk'
+        if (Test-Path -LiteralPath $oldTerminal) { Remove-Item -LiteralPath $oldTerminal }
     }
-    $cleanup = $shell.CreateShortcut((Join-Path $SendToDirectory 'Review originals for deletion.lnk'))
-    $cleanup.TargetPath = Join-Path $env:SystemRoot 'System32\conhost.exe'
-    $cleanup.Arguments = $consoleCommand + '-NoProfile -STA -NoExit -File "' + $desktopScript + '" -PresetDirectory "' + $presetRoot + '" -Cleanup -Root'
-    $cleanup.WorkingDirectory = $InstallDirectory
-    $cleanup.Description = 'Review accepted, verified originals before separately confirmed deletion.'
-    $cleanup.Save()
+
     foreach ($oldName in @('ArchiveBench.lnk', 'ArchiveBench Desktop.lnk', 'ArchiveBench Cleanup.lnk')) {
         $oldPath = Join-Path $SendToDirectory $oldName
         if (Test-Path -LiteralPath $oldPath) { Remove-Item -LiteralPath $oldPath }
     }
-    Write-Host "Installed archive, terminal and cleanup shortcuts. Presets: $presetRoot"
+    Write-Host "Installed ArchiveBench shortcuts. Presets: $presetRoot"
 } catch {
     Write-Error $_ -ErrorAction Continue
     exit 1

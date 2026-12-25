@@ -4,8 +4,9 @@ ArchiveBench compares local video encodes and produces offline reports and reusa
 
 ## Project layout and setup
 
-- `archivebench/`: Python application and bundled report assets.
-- `report/`: report JavaScript source, build and browser checks; rebuild bundled assets after source changes.
+- `archivebench/`: Python application (`progressive.py`, `ui.py`, `estimates.py`, etc.) and bundled report/UI assets.
+- `report/`: offline report JavaScript source, math tests, and browser checks.
+- `web/`: local Web UI JavaScript source, dual-bundle build script (`web/build.mjs`), and Playwright E2E check (`web/ui-check.mjs`). Rebuild bundled assets (`pnpm run build`) after `report/` or `web/` source changes.
 - `tests/`: Python tests and synthetic demo generators.
 - `docs/`: user, contributor and agent guides.
 - `skills/archivebench/`: packaged agent skill.
@@ -22,7 +23,7 @@ Use the saved configuration and canonical `results.json` as the source of experi
 
 Preserve originals during benchmarking and archive encoding. After a finished job, cleanup requires current identity-bound visual/editor acceptance or explicit quality-tradeoff acceptance without inspection, followed by separate approval of the exact deletion preview. Keep hash, boundary, savings and decode checks intact.
 
-For code changes, run pytest, Ruff format/check, ty and the report math tests through the commands in [docs/development.md](docs/development.md). Pin uv to Python 3.15 for the minimum-runtime check. For report changes, rebuild the bundled JS and run the offline browser, native-still and playback checks. Keep generated media, local configs, logs and private paths out of Git.
+For code changes, run pytest, Ruff format/check, ty and the report math tests through the commands in [docs/development.md](docs/development.md). Pin uv to Python 3.15 for the minimum-runtime check. For report or Web UI changes, rebuild the bundled JS (`archivebench/assets/report.js` and `archivebench/assets/app.js`) and run the offline browser, native-still, playback, and `web/ui-check.mjs` checks. Keep generated media, local configs, logs and private paths out of Git.
 
 Before creating or merging any pull request, complete the [documentation review](docs/development.md#pull-request-documentation-review). For substantial user-facing changes, assign a documentation subagent to update the README and guides, following the documented exceptions.
 

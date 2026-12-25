@@ -455,6 +455,54 @@ def main() -> None:
     acceptance.add_argument("--project-copy", default="", help="Reviewed separate project copy")
     acceptance.add_argument("--note", default="")
     acceptance.add_argument("--unmet-requirement", action="append", default=[])
+    matrix = commands.add_parser(
+        "matrix", help="Inspect Hardware x Format compatibility matrix for footage"
+    )
+    matrix.add_argument("sources", type=Path, nargs="+")
+    matrix.add_argument("--refresh", action="store_true")
+    matrix.add_argument("--probe", action="store_true")
+    pbench = commands.add_parser(
+        "bench", help="Run, upgrade, or refine a progressive benchmark and build a Preset Pack"
+    )
+    pbench.add_argument("sources", type=Path, nargs="*")
+    pbench.add_argument("--output", type=Path, required=True)
+    pbench.add_argument(
+        "--depth", choices=("scout", "quick", "standard", "thorough"), default="quick"
+    )
+    pbench.add_argument("--budget", type=float, help="Wall-clock allowance in minutes")
+    pbench.add_argument(
+        "--lane",
+        action="append",
+        dest="lanes",
+        help="Format lane id (e.g. match-source, 420-10-original)",
+    )
+    pbench.add_argument("--encoder", action="append", dest="encoders")
+    pbench.add_argument(
+        "--effort", action="append", dest="efforts", choices=("fast", "balanced", "compact")
+    )
+    pbench.add_argument("--sample-seconds", type=float, default=5.0)
+    pbench.add_argument("--scenes", type=int, default=1)
+    pbench.add_argument(
+        "--refine",
+        help="Refine one point in an existing progressive run: variant:encoder:effort:quality",
+    )
+    pack = commands.add_parser(
+        "pack", help="Build or save a 4-slot Preset Pack from progressive benchmark results.json"
+    )
+    pack.add_argument("results", type=Path)
+    pack.add_argument("--save", type=Path, dest="save_dir", help="Preset library directory")
+    pack.add_argument(
+        "--slots", help="Comma-separated slot ids (max_quality,balanced,smallest,fastest)"
+    )
+    pack.add_argument("--variant", help="Optional variant id to save from")
+    pack.add_argument("--overwrite", action="store_true")
+    ui = commands.add_parser("ui", help="Launch the local ArchiveBench Web UI")
+    ui.add_argument("--host", default="127.0.0.1")
+    ui.add_argument("--port", type=int, default=8765)
+    ui.add_argument("--preset-directory", type=Path)
+    ui.add_argument("--view", choices=("bench", "library", "archive", "cleanup"), default="bench")
+    ui.add_argument("--no-browser", action="store_true")
+    ui.add_argument("paths", type=Path, nargs="*")
     args = parser.parse_args()
     try:
         if args.command == "acceptance":
@@ -697,6 +745,111 @@ def main() -> None:
             archive(args.source, args.output, args.settings, args.execute)
         elif args.command == "cleanup":
             cleanup(args.output, args.execute, args.reviewed)
+        elif args.command == "matrix":
+            from .progressive import hardware_matrix
+
+            value = hardware_matrix(args.sources, refresh=args.refresh, probe=args.probe)
+            print(json.dumps(value, indent=2))
+        elif args.command == "bench":
+            from .progressive import DEPTHS, refine_progressive, run_progressive, suggest_scenes
+
+            if args.refine:
+                parts = args.refine.split(":")
+                if len(parts) != 4:
+                    raise ValueError("--refine expects variant:encoder:effort:quality")
+                var_id, enc_name, eff_name, q_text = parts
+                value = refine_progressive(
+                    args.output,
+                    variant_id=var_id,
+                    encoder=enc_name,
+                    effort=eff_name,
+                    quality=int(q_text),
+                )
+            else:
+                if not args.sources:
+                    raise ValueError("Supply at least one source clip or folder")
+                depth_cfg = DEPTHS[args.depth]
+                scene_count = max(1, args.scenes or int(depth_cfg["max_scenes"]))
+                with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+                    scenes = suggest_scenes(
+                        args.sources,
+                        count=scene_count,
+                        sample_seconds=args.sample_seconds or depth_cfg["default_sample_seconds"],
+                    )
+                selected_lanes = args.lanes or ["match-source"]
+                variants = []
+                for lane_id in selected_lanes:
+                    match = next((v for v in VARIANT_PRESETS if v["id"] == lane_id), None)
+                    if match is None:
+                        raise ValueError(f"Unknown lane id: {lane_id}")
+                    variants.append(dict(match))
+                bench_config = {
+                    "version": 1,
+                    "strategy": "progressive",
+                    "depth": args.depth,
+                    "budget_minutes": args.budget or depth_cfg["budget_minutes"],
+                    "variants": variants,
+                    "samples": [
+                        {
+                            "path": s["path"],
+                            "label": s["label"],
+                            "start": s["start"],
+                            "seconds": s["seconds"],
+                        }
+                        for s in scenes
+                    ],
+                }
+                if args.encoders:
+                    bench_config["encoders"] = args.encoders
+                if args.efforts:
+                    bench_config["efforts"] = args.efforts
+                with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+                    value = run_progressive(bench_config, args.output)
+            if args.json:
+                summary = {
+                    "status": value.get("status", "completed"),
+                    "output": str(args.output.resolve()),
+                    "report": str((args.output / "report.html").resolve()),
+                    "completed_trials": len(value.get("trials", value.get("added", []))),
+                    "validation_status": value.get("validation_status", "measured starting points"),
+                    "preset_pack": value.get("preset_pack"),
+                }
+                print(json.dumps(summary, indent=2))
+            else:
+                print(
+                    comparison_summary(value) if "trials" in value else json.dumps(value, indent=2)
+                )
+                print(args.output / "report.html")
+        elif args.command == "pack":
+            from .progressive import build_preset_pack, save_pack_to_library
+
+            data = json.loads(args.results.read_text(encoding="utf-8"))
+            built = data.get("preset_pack") or build_preset_pack(data)
+            if args.save_dir:
+                slot_list = (
+                    [s.strip() for s in args.slots.split(",") if s.strip()] if args.slots else None
+                )
+                saved = save_pack_to_library(
+                    built,
+                    args.save_dir,
+                    slots=slot_list,
+                    variant=args.variant,
+                    overwrite=args.overwrite,
+                )
+                print(json.dumps({"saved": saved}, indent=2))
+            else:
+                print(json.dumps(built, indent=2))
+        elif args.command == "ui":
+            from .ui import serve_ui
+
+            serve_ui(
+                host=args.host,
+                port=args.port,
+                preset_directory=args.preset_directory,
+                initial_view=args.view,
+                initial_paths=args.paths,
+                open_browser=not args.no_browser,
+            )
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         if args.json:
             print(json.dumps(failure(error, sys.argv[1:])), file=sys.stderr)

@@ -1,0 +1,1611 @@
+import { createMark, defineChart, dot, lineY, mountChart } from '@tanstack/charts';
+import { tooltip } from '@tanstack/charts/tooltip';
+import { portal } from '@tanstack/charts/tooltip/portal';
+import { scaleLinear } from '@tanstack/charts/scales/linear';
+import { pareto } from '../report/math.js';
+
+const $ = (id) => document.getElementById(id);
+const csrfToken = document.querySelector('meta[name="archivebench-csrf"]')?.getAttribute('content') ?? '';
+const boot = JSON.parse($('boot').textContent || '{}');
+
+const esc = (value) =>
+  String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  })[ch]);
+
+const fmtBytes = (bytes) => {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(2)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+};
+
+const fmtNum = (val, digits = 2) => (Number.isFinite(val) ? val.toFixed(digits) : 'n/a');
+const fmtDur = (seconds) => {
+  if (!Number.isFinite(seconds) || seconds < 0) return 'n/a';
+  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+  const m = Math.floor(seconds / 60);
+  const s = Math.round(seconds % 60);
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+};
+
+const codecOf = (encoder) => {
+  if (encoder.includes('264')) return 'H.264';
+  if (encoder.includes('265') || encoder.includes('hevc')) return 'H.265';
+  if (encoder.includes('vp9')) return 'VP9';
+  return 'AV1';
+};
+
+const seriesVar = (encoder) => `--series-${codecOf(encoder).toLowerCase().replace('.', '')}`;
+const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const seriesColor = (encoder) => cssVar(seriesVar(encoder)) || cssVar('--fg');
+
+// Human names beside encoder IDs: "H.265 · NVIDIA NVENC" for hevc_nvenc.
+const HW_NAMES = {
+  nvenc: 'NVIDIA NVENC',
+  qsv: 'Intel Quick Sync',
+  amf: 'AMD AMF',
+  videotoolbox: 'Apple VideoToolbox',
+  vaapi: 'VA-API',
+};
+const SW_NAMES = {
+  libx264: 'x264',
+  libx265: 'x265',
+  libsvtav1: 'SVT-AV1',
+  'libaom-av1': 'libaom',
+  librav1e: 'rav1e',
+  'libvpx-vp9': 'libvpx',
+};
+const encoderEngine = (encoder) => HW_NAMES[encoder.split('_').pop()] || SW_NAMES[encoder] || encoder;
+const encoderKind = (encoder) => (HW_NAMES[encoder.split('_').pop()] ? 'GPU' : 'CPU');
+const encoderName = (encoder) => `${codecOf(encoder)} · ${encoderEngine(encoder)}`;
+
+// "yuv420p10le" -> "4:2:0 10-bit"; unknown formats are shown as they are.
+const chromaLabel = (pixFmt) => {
+  const fmt = String(pixFmt ?? '');
+  if (fmt === 'source') return 'source chroma and depth';
+  if (fmt.startsWith('p010')) return '4:2:0 10-bit';
+  if (fmt === 'nv12') return '4:2:0 8-bit';
+  const sub = /4(20|22|44)/.exec(fmt);
+  if (!sub) return fmt;
+  const bits = /p(\d\d)/.exec(fmt)?.[1] || '8';
+  return `4:${sub[1][0]}:${sub[1][1]} ${bits}-bit`;
+};
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+// One loud button per state: the step the person is on carries the accent.
+function setPrimary(id, on) {
+  $(id).classList.toggle('primary', on);
+}
+
+function setStepState(id, text) {
+  const el = $(id);
+  el.textContent = text;
+  el.hidden = !text;
+}
+
+const state = {
+  depths: boot.depths || {},
+  selectedDepth: 'scout',
+  matrix: null,
+  matrixHideUnsupported: true,
+  selectedLanes: new Set(['match-source']),
+  selectedEncoders: new Set(),
+  scenes: [],
+  activeRunId: null,
+  activeRunDir: null,
+  result: null,
+  benchRunning: false,
+  selectedPackSlots: new Set(['max_quality', 'balanced', 'smallest', 'fastest']),
+  library: { preset_directory: boot.preset_directory || '', user: [], starters: [] },
+  archiveScan: null,
+  archiveSelected: new Set(),
+  archivePreflight: null,
+  archiveRunning: false,
+  cleanupInspection: null,
+  cleanupPreview: null,
+  cleanupSelected: new Set(),
+  pendingDeletePreset: null,
+  fsTargetCallback: null,
+  fsParent: '',
+  fsCurrent: '',
+  charts: {},
+  toastTimer: null,
+  trialSort: { key: null, dir: 1 },
+  packSaved: false,
+};
+
+// Apply stored theme immediately.
+const storedTheme = (() => {
+  try {
+    return localStorage.getItem('archivebench-theme');
+  } catch {
+    return null;
+  }
+})();
+if (storedTheme === 'light') {
+  document.documentElement.classList.add('light');
+}
+function syncThemeToggle() {
+  const next = document.documentElement.classList.contains('light') ? 'Dark' : 'Light';
+  $('theme-toggle').textContent = next;
+  $('theme-toggle').setAttribute('aria-label', `Switch to ${next.toLowerCase()} theme`);
+}
+syncThemeToggle();
+
+function showToast(message) {
+  const el = $('toast');
+  el.textContent = message;
+  el.hidden = false;
+  if (state.toastTimer) clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => {
+    el.hidden = true;
+  }, 4500);
+}
+
+function setStatus(message, isError = false) {
+  const el = $('global-status');
+  el.textContent = message;
+  el.className = isError ? 'status-line danger-text' : 'status-line';
+}
+
+async function apiGet(url) {
+  const res = await fetch(url, { cache: 'no-store' });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  return data;
+}
+
+async function apiPost(url, body = {}) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-ArchiveBench-Token': csrfToken,
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  return data;
+}
+
+// Accessible WAI-ARIA tabs with roving tabindex & Arrow/Home/End keys.
+const tabs = ['bench', 'library', 'archive'];
+function activateTab(name, focusTab = false) {
+  if ($(`tab-${name}`).getAttribute('aria-selected') !== 'true') {
+    // A new workspace starts at its top, without the previous one's status line.
+    window.scrollTo(0, 0);
+    setStatus('');
+  }
+  for (const id of tabs) {
+    const selected = id === name;
+    const tab = $(`tab-${id}`);
+    const panel = $(`panel-${id}`);
+    tab.setAttribute('aria-selected', String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    panel.hidden = !selected;
+    if (selected && focusTab) tab.focus();
+  }
+  if (name === 'library') {
+    refreshLibrary().catch((err) => setStatus(err.message, true));
+  }
+  if (name === 'bench' && state.result) {
+    renderLiveCharts();
+  }
+}
+
+for (let i = 0; i < tabs.length; i += 1) {
+  const id = tabs[i];
+  const tab = $(`tab-${id}`);
+  tab.addEventListener('click', () => activateTab(id));
+  tab.addEventListener('keydown', (event) => {
+    let next = i;
+    if (event.key === 'ArrowRight') next = (i + 1) % tabs.length;
+    else if (event.key === 'ArrowLeft') next = (i - 1 + tabs.length) % tabs.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = tabs.length - 1;
+    else return;
+    event.preventDefault();
+    activateTab(tabs[next], true);
+  });
+}
+
+function setArchiveSubmode(mode) {
+  const isCleanup = mode === 'cleanup';
+  $('mode-archive-btn').setAttribute('aria-pressed', String(!isCleanup));
+  $('mode-cleanup-btn').setAttribute('aria-pressed', String(isCleanup));
+  $('archive-subpanel').hidden = isCleanup;
+  $('cleanup-subpanel').hidden = !isCleanup;
+}
+
+$('mode-archive-btn').addEventListener('click', () => setArchiveSubmode('archive'));
+$('mode-cleanup-btn').addEventListener('click', () => setArchiveSubmode('cleanup'));
+
+$('theme-toggle').addEventListener('click', () => {
+  const light = document.documentElement.classList.toggle('light');
+  try {
+    localStorage.setItem('archivebench-theme', light ? 'light' : 'dark');
+  } catch {
+    // Ignore storage quota errors in private browsing.
+  }
+  syncThemeToggle();
+  if (state.result) renderLiveCharts();
+});
+
+// Folder / file picker dialog.
+async function openFsDialog(onSelect, initialPath = '') {
+  state.fsTargetCallback = onSelect;
+  await loadFs(initialPath);
+  $('fs-dialog').showModal();
+}
+
+async function loadFs(path = '') {
+  try {
+    const data = await apiGet(`/api/fs?path=${encodeURIComponent(path)}`);
+    state.fsCurrent = data.path;
+    state.fsParent = data.parent;
+    $('fs-current-path').textContent = data.path || 'Available drives';
+    $('fs-up-btn').disabled = !data.path;
+    $('fs-select-current-btn').disabled = !data.path;
+    const list = $('fs-list');
+    if (!data.entries.length) {
+      list.innerHTML = '<p class="note" style="padding:16px 0">No folders or video clips here.</p>';
+      return;
+    }
+    list.innerHTML = data.entries
+      .map((entry, idx) => {
+        const meta = entry.type === 'file' ? `<span class="note tabular">${esc(fmtBytes(entry.size_bytes))}</span>` : '<span class="note">Folder</span>';
+        return `<div class="fs-item">
+          <button type="button" class="linkish" data-fs-idx="${idx}">${entry.type === 'dir' ? '▸ ' : ''}${esc(entry.name)}</button>
+          <div class="row">${meta}${
+          entry.type === 'file'
+            ? `<button type="button" class="small" data-fs-pick="${idx}">Select</button>`
+            : ''
+        }</div>
+        </div>`;
+      })
+      .join('');
+    list.querySelectorAll('[data-fs-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const entry = data.entries[Number(btn.dataset.fsIdx)];
+        if (entry.type === 'dir') loadFs(entry.path);
+        else {
+          $('fs-dialog').close();
+          state.fsTargetCallback?.(entry.path);
+        }
+      });
+    });
+    list.querySelectorAll('[data-fs-pick]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const entry = data.entries[Number(btn.dataset.fsPick)];
+        $('fs-dialog').close();
+        state.fsTargetCallback?.(entry.path);
+      });
+    });
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+
+$('fs-close-btn').addEventListener('click', () => $('fs-dialog').close());
+$('fs-up-btn').addEventListener('click', () => loadFs(state.fsParent));
+$('fs-select-current-btn').addEventListener('click', () => {
+  if (state.fsCurrent) {
+    $('fs-dialog').close();
+    state.fsTargetCallback?.(state.fsCurrent);
+  }
+});
+
+// Depth selector: four steps of rising cost, drawn as a filling meter.
+function renderDepthGrid() {
+  const descriptions = {
+    scout: 'A fast first look. Two anchor encodes per encoder on one scene.',
+    quick: 'Adds a fitted quality curve, so each goal gets a closer setting.',
+    standard: 'Adds fast and compact effort levels, on up to three scenes.',
+    thorough: 'Full VMAF and SSIM, checked on fresh footage it has not seen.',
+  };
+  const order = ['scout', 'quick', 'standard', 'thorough'];
+  $('depth-grid').innerHTML = order
+    .map((key, idx) => {
+      const cfg = state.depths[key] || { label: key, budget_minutes: 5 };
+      const meter = order.map((_, i) => `<i class="${i <= idx ? 'on' : ''}"></i>`).join('');
+      return `<button type="button" class="depth-card" data-depth="${esc(key)}" aria-pressed="${state.selectedDepth === key}">
+        <span class="depth-meter" aria-hidden="true">${meter}</span>
+        <span class="depth-title">${esc(cfg.label)} <span>~${esc(cfg.budget_minutes)} min</span></span>
+        <span class="depth-desc">${esc(descriptions[key] || '')}</span>
+      </button>`;
+    })
+    .join('');
+  $('depth-grid').querySelectorAll('[data-depth]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.selectedDepth = btn.dataset.depth;
+      const cfg = state.depths[state.selectedDepth];
+      if (cfg) $('bench-budget').value = String(cfg.budget_minutes);
+      renderDepthGrid();
+      syncBench();
+    });
+  });
+}
+
+// Which button is loud, and the quiet one-line summary each finished step settles into.
+function syncBench() {
+  const ready = Boolean(state.matrix);
+  const hasPack = Boolean(state.result?.preset_pack?.slots?.length);
+  setPrimary('bench-load-btn', !ready && !hasPack);
+  setPrimary('bench-start-btn', ready && !hasPack);
+  setPrimary('save-pack-btn', hasPack && !state.packSaved);
+  $('pack-open-library-btn').hidden = !state.packSaved;
+
+  const scenes = state.scenes.filter((sc) => sc.enabled).length;
+  const lanes = state.matrix ? state.matrix.lanes.filter((l) => state.selectedLanes.has(l.id)).length : 0;
+  const encoders = state.selectedEncoders.size;
+  setStepState(
+    'bench-state-footage',
+    ready ? `✓ ${plural(state.matrix.clips.length, 'clip')} · ${scenes} of ${plural(state.scenes.length, 'scene')} ticked` : '',
+  );
+  setStepState('bench-state-matrix', ready ? `✓ ${plural(lanes, 'lane')} × ${plural(encoders, 'encoder')}` : '');
+  const depth = state.depths[state.selectedDepth]?.label || state.selectedDepth;
+  $('bench-plan-note').textContent = ready
+    ? `Will run ${plural(scenes, 'scene')} × ${plural(lanes, 'lane')} × ${plural(encoders, 'encoder')} at ${depth} depth, and stop when the budget runs out.`
+    : 'Inspect footage first; the benchmark needs at least one scene, lane and encoder.';
+  $('matrix-container').querySelectorAll('td[data-cell-lane]').forEach((td) => {
+    td.classList.toggle(
+      'will-run',
+      td.dataset.cellStatus !== 'unsupported' &&
+        state.selectedLanes.has(td.dataset.cellLane) &&
+        state.selectedEncoders.has(td.dataset.cellEnc),
+    );
+  });
+  const optIn = $('matrix-422-optin');
+  optIn.checked = state.selectedLanes.has('420-10-original');
+}
+
+// Workspace 1: Find Presets.
+function parsePaths(raw) {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/^"(.*)"$/, '$1'))
+    .filter(Boolean);
+}
+
+async function inspectFootage(probe = false) {
+  const paths = parsePaths($('bench-path-input').value);
+  if (!paths.length) {
+    showToast('Choose a clip or folder first.');
+    return;
+  }
+  setStatus(probe ? 'Running bounded synthetic encode probes…' : 'Inspecting footage and hardware matrix…');
+  try {
+    const matrix = await apiPost('/api/matrix', { paths, probe });
+    state.matrix = matrix;
+    if (!state.selectedEncoders.size) {
+      const hwFirst = matrix.encoders.map((e) => e.encoder);
+      for (const enc of hwFirst.slice(0, 4)) state.selectedEncoders.add(enc);
+    }
+    renderMatrix();
+    renderClipsSummary();
+    setStatus(`Inspected ${plural(matrix.clips.length, 'clip')}.`);
+    if (!state.scenes.length) {
+      await loadSuggestedScenes();
+    }
+  } catch (err) {
+    setStatus(err.message, true);
+    showToast(err.message);
+  }
+}
+
+async function loadSuggestedScenes() {
+  const paths = parsePaths($('bench-path-input').value);
+  if (!paths.length) return;
+  setStatus('Suggesting distinct sample scenes…');
+  try {
+    const count = state.selectedDepth === 'standard' || state.selectedDepth === 'thorough' ? 3 : 3;
+    const data = await apiPost('/api/scenes', { paths, count, sample_seconds: 5.0 });
+    state.scenes = data.scenes.map((scene, idx) => ({
+      ...scene,
+      enabled: idx === 0,
+    }));
+    renderScenes();
+    setStatus(`Suggested ${plural(state.scenes.length, 'scene')}. Tick the ones to include.`);
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+
+function renderClipsSummary() {
+  const box = $('bench-clips-summary');
+  const clips = state.matrix?.clips || [];
+  box.hidden = !clips.length;
+  if (!clips.length) return;
+  const shown = clips.slice(0, 6);
+  box.innerHTML = `<div class="clip-list">${shown
+    .map(
+      (c) => `<div class="clip-row">
+        <strong class="grow">${esc(c.name)}</strong>
+        <span class="tabular">${esc(c.width)}×${esc(c.height)}</span>
+        <span class="tabular">${esc(fmtDur(c.duration))}</span>
+        <span class="chip">${esc(String(c.codec).toUpperCase())}</span>
+        <span class="chip ${c.is_422 ? 'warn' : ''}">${esc(chromaLabel(c.pix_fmt))}</span>
+      </div>`,
+    )
+    .join('')}</div>${
+    clips.length > shown.length ? `<p class="note" style="margin-top:8px">and ${clips.length - shown.length} more clips</p>` : ''
+  }`;
+}
+
+function renderScenes() {
+  const grid = $('bench-scenes');
+  $('bench-scenes-block').hidden = !state.scenes.length;
+  grid.innerHTML = state.scenes
+    .map(
+      (scene, idx) => `<article class="scene-card ${scene.enabled ? 'selected' : ''}">
+        ${
+          scene.thumbnail
+            ? `<img class="scene-thumb" src="${esc(scene.thumbnail)}" alt="Frame from ${esc(scene.label)}">`
+            : '<div class="scene-thumb none">No preview</div>'
+        }
+        <div class="scene-body">
+          <label class="check scene-pick">
+            <span><input type="checkbox" data-scene-enable="${idx}" ${scene.enabled ? 'checked' : ''}>Include</span>
+            <span class="chip">${esc(scene.role)}</span>
+          </label>
+          <p class="note scene-file">${esc(String(scene.path).split(/[\\/]/).pop())}</p>
+          <div class="scene-inputs">
+            <label class="field">Start (s)
+              <input type="number" min="0" step="0.1" data-scene-start="${idx}" value="${esc(scene.start)}">
+            </label>
+            <label class="field">Length (s)
+              <input type="number" min="0.2" max="60" step="0.1" data-scene-len="${idx}" value="${esc(scene.seconds)}">
+            </label>
+          </div>
+        </div>
+      </article>`,
+    )
+    .join('');
+
+  grid.querySelectorAll('[data-scene-enable]').forEach((input) => {
+    input.addEventListener('change', () => {
+      state.scenes[Number(input.dataset.sceneEnable)].enabled = input.checked;
+      input.closest('.scene-card').classList.toggle('selected', input.checked);
+      syncBench();
+    });
+  });
+  grid.querySelectorAll('[data-scene-start]').forEach((input) => {
+    input.addEventListener('change', () => {
+      state.scenes[Number(input.dataset.sceneStart)].start = Math.max(0, Number(input.value) || 0);
+    });
+  });
+  grid.querySelectorAll('[data-scene-len]').forEach((input) => {
+    input.addEventListener('change', () => {
+      state.scenes[Number(input.dataset.sceneLen)].seconds = Math.max(0.2, Math.min(60, Number(input.value) || 5));
+    });
+  });
+  syncBench();
+}
+
+const CELL_STATUS = {
+  verified: ['✓', 'Verified'],
+  candidate: ['○', 'Candidate'],
+  unsupported: ['–', 'Unsupported'],
+  unknown: ['?', 'Needs probe'],
+};
+
+function renderMatrix() {
+  const m = state.matrix;
+  if (!m) return;
+  $('matrix-422-banner').hidden = !m.has_422;
+  $('matrix-toolbar').hidden = false;
+
+  // GPU columns first, then CPU, each under its own group heading.
+  const allEncoders = [...m.encoders].sort((a, b) => Number(b.hardware) - Number(a.hardware));
+  const cellMap = new Map(m.cells.map((c) => [`${c.lane}::${c.encoder}`, c]));
+  const encoders = state.matrixHideUnsupported
+    ? allEncoders.filter((enc) => {
+        if (state.selectedEncoders.has(enc.encoder)) return true;
+        return m.lanes.some((lane) => {
+          const st = cellMap.get(`${lane.id}::${enc.encoder}`)?.status;
+          return st === 'verified' || st === 'candidate';
+        });
+      })
+    : allEncoders;
+  const hiddenCount = allEncoders.length - encoders.length;
+  const filterBtn = $('matrix-filter-btn');
+  filterBtn.setAttribute('aria-pressed', String(state.matrixHideUnsupported));
+  filterBtn.textContent = state.matrixHideUnsupported
+    ? `Show all ${allEncoders.length} encoders${hiddenCount > 0 ? ` (${hiddenCount} hidden)` : ''}`
+    : 'Show compatible encoders only';
+
+  const gpuCount = encoders.filter((enc) => enc.hardware).length;
+  const cpuCount = encoders.length - gpuCount;
+  const groupStart = (idx) => (gpuCount && idx === gpuCount ? 'group-start' : '');
+
+  $('matrix-container').innerHTML = `<div class="table-wrap">
+    <table class="matrix-table">
+      <thead>
+        <tr>
+          <th class="lane-col" scope="col" rowspan="2">Format lane</th>
+          ${gpuCount ? `<th class="group-head" scope="colgroup" colspan="${gpuCount}"><span class="group-label">GPU · hardware encoders</span></th>` : ''}
+          ${cpuCount ? `<th class="group-head ${groupStart(gpuCount)}" scope="colgroup" colspan="${cpuCount}"><span class="group-label">CPU · software encoders</span></th>` : ''}
+        </tr>
+        <tr>
+          ${encoders
+            .map(
+              (enc, idx) => `<th scope="col" class="${groupStart(idx)}">
+                <label class="enc-head">
+                  <input type="checkbox" data-enc-toggle="${esc(enc.encoder)}" ${state.selectedEncoders.has(enc.encoder) ? 'checked' : ''}>
+                  <span>${esc(encoderName(enc.encoder))}<code class="enc-id">${esc(enc.encoder)}</code></span>
+                </label>
+              </th>`,
+            )
+            .join('')}
+        </tr>
+      </thead>
+      <tbody>
+        ${m.lanes
+          .map(
+            (lane) => `<tr>
+              <th class="lane-col" scope="row">
+                <label class="check">
+                  <input type="checkbox" data-lane-toggle="${esc(lane.id)}" ${state.selectedLanes.has(lane.id) ? 'checked' : ''}>
+                  <span>
+                    <span class="lane-name">${esc(lane.label)}${lane.recommended_opt_in ? ' <span class="chip warn">Opt-in</span>' : ''}</span>
+                    <span class="lane-note">${esc(lane.note)}</span>
+                  </span>
+                </label>
+              </th>
+              ${encoders
+                .map((enc, idx) => {
+                  const cell = cellMap.get(`${lane.id}::${enc.encoder}`);
+                  const status = CELL_STATUS[cell?.status] ? cell.status : 'unknown';
+                  const [glyph, label] = CELL_STATUS[status];
+                  return `<td class="${groupStart(idx)}" data-cell-lane="${esc(lane.id)}" data-cell-enc="${esc(enc.encoder)}" data-cell-status="${status}" title="${esc(cell?.reason || '')}"><span class="st ${status}"><b aria-hidden="true">${glyph}</b>${label}</span></td>`;
+                })
+                .join('')}
+            </tr>`,
+          )
+          .join('')}
+      </tbody>
+    </table>
+  </div>
+  <p class="note" style="margin-top:16px">Tinted cells are what the benchmark will run; unsupported pairs are skipped. Candidate means the driver tables say it should work; a quick probe turns it into Verified or Unsupported.</p>`;
+
+  $('matrix-container').querySelectorAll('[data-lane-toggle]').forEach((input) => {
+    input.addEventListener('change', () => {
+      if (input.checked) state.selectedLanes.add(input.dataset.laneToggle);
+      else state.selectedLanes.delete(input.dataset.laneToggle);
+      syncBench();
+    });
+  });
+  $('matrix-container').querySelectorAll('[data-enc-toggle]').forEach((input) => {
+    input.addEventListener('change', () => {
+      if (input.checked) state.selectedEncoders.add(input.dataset.encToggle);
+      else state.selectedEncoders.delete(input.dataset.encToggle);
+      syncBench();
+    });
+  });
+  syncBench();
+}
+
+// The 4:2:2 callout carries its own opt-in, mirrored onto the lane row.
+$('matrix-422-optin').addEventListener('change', (event) => {
+  const lane = '420-10-original';
+  if (event.target.checked) state.selectedLanes.add(lane);
+  else state.selectedLanes.delete(lane);
+  const rowBox = $('matrix-container').querySelector(`[data-lane-toggle="${lane}"]`);
+  if (rowBox) rowBox.checked = event.target.checked;
+  syncBench();
+});
+
+$('bench-browse-btn').addEventListener('click', () =>
+  openFsDialog((picked) => {
+    $('bench-path-input').value = picked;
+    inspectFootage(false);
+  }),
+);
+$('bench-native-btn').addEventListener('click', async () => {
+  try {
+    const res = await apiPost('/api/pick-dialog', { mode: 'files' });
+    if (!res.supported) {
+      showToast('Native picker unavailable; use Browse files / folders.');
+      return;
+    }
+    if (res.paths?.length) {
+      $('bench-path-input').value = res.paths[0];
+      inspectFootage(false);
+    }
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+$('bench-load-btn').addEventListener('click', () => inspectFootage(false));
+$('matrix-filter-btn').addEventListener('click', () => {
+  state.matrixHideUnsupported = !state.matrixHideUnsupported;
+  renderMatrix();
+});
+$('matrix-probe-btn').addEventListener('click', () => inspectFootage(true));
+$('bench-suggest-btn').addEventListener('click', () => loadSuggestedScenes());
+
+function selectedVariantsPayload() {
+  const lanes = state.matrix?.lanes || [];
+  return lanes
+    .filter((l) => state.selectedLanes.has(l.id))
+    .map(({ id, label, pixel_format, resolution }) => ({ id, label, pixel_format, resolution }));
+}
+
+function selectedSamplesPayload() {
+  return state.scenes
+    .filter((s) => s.enabled)
+    .map(({ path, label, start, seconds }) => ({ path, label, start, seconds }));
+}
+
+async function startBenchmark(depthOverride = null, upgrade = false) {
+  const depth = depthOverride || state.selectedDepth;
+  const variants = selectedVariantsPayload();
+  const samples = selectedSamplesPayload();
+  if (!upgrade && (!variants.length || !samples.length)) {
+    showToast('Select at least one scene and one format lane first.');
+    return;
+  }
+  const body = {
+    depth,
+    budget_minutes: Number($('bench-budget').value) || state.depths[depth]?.budget_minutes || 5,
+    variants: variants.length ? variants : undefined,
+    samples: samples.length ? samples : undefined,
+    encoders: state.selectedEncoders.size ? [...state.selectedEncoders] : undefined,
+  };
+  if (upgrade && state.activeRunDir) body.run_dir = state.activeRunDir;
+  try {
+    const endpoint = upgrade ? '/api/bench/upgrade' : '/api/bench/start';
+    const data = await apiPost(endpoint, body);
+    state.activeRunId = data.run_id;
+    state.activeRunDir = data.run_dir;
+    state.benchRunning = true;
+    state.packSaved = false;
+    $('bench-start-btn').disabled = true;
+    $('bench-stop-btn').hidden = false;
+    $('bench-progress').hidden = false;
+    $('bench-progress-stage').textContent = `Running ${depth} benchmark…`;
+    $('bench-progress-meta').textContent = '';
+    setStatus(`Benchmark (${depth}) started.`);
+  } catch (err) {
+    setStatus(err.message, true);
+    showToast(err.message);
+  }
+}
+
+$('bench-start-btn').addEventListener('click', () => startBenchmark(null, false));
+$('bench-stop-btn').addEventListener('click', async () => {
+  await apiPost('/api/bench/stop');
+  showToast('Stop requested; finishing current encode cleanly.');
+});
+$('upgrade-quick-btn').addEventListener('click', () => startBenchmark('quick', true));
+$('upgrade-standard-btn').addEventListener('click', () => startBenchmark('standard', true));
+$('upgrade-thorough-btn').addEventListener('click', () => startBenchmark('thorough', true));
+
+function renderLiveCharts() {
+  const result = state.result;
+  if (!result?.trials?.length) return;
+  const rows = result.trials.filter((t) => (t.stage || 'tuning') === 'tuning').map((t) => ({
+    ...t,
+    mib: t.bytes / 1024 ** 2,
+  }));
+  if (!rows.length) return;
+  const theme = {
+    foreground: cssVar('--fg'),
+    background: cssVar('--bg'),
+    muted: cssVar('--muted'),
+    grid: cssVar('--line'),
+  };
+
+  // One legend for both plots: a swatch per codec, naming the encoders drawn in it.
+  const byCodec = new Map();
+  for (const enc of new Set(rows.map((r) => r.encoder))) {
+    byCodec.set(codecOf(enc), [...(byCodec.get(codecOf(enc)) || []), enc]);
+  }
+  $('live-legend').innerHTML =
+    [...byCodec]
+      .map(
+        ([codec, encs]) =>
+          `<span><i style="--swatch:var(${seriesVar(encs[0])})"></i>${esc(codec)} <code>${esc(encs.join(', '))}</code></span>`,
+      )
+      .join('') +
+    '<span><i class="line"></i>Best tradeoff line</span><span><i class="zone"></i>Better region</span>';
+
+  for (const [id, xKey, yKey, xLabel, yLabel] of [
+    ['live-time-chart', 'mib', 'encode_seconds', 'Size (MiB)', 'Encode time (s)'],
+    ['live-quality-chart', 'mib', 'vmaf', 'Size (MiB)', 'VMAF'],
+  ]) {
+    const frontier = pareto(
+      rows,
+      yKey === 'vmaf' ? [[xKey, 1], [yKey, -1]] : [[xKey, 1], [yKey, 1]],
+    ).sort((a, b) => a[xKey] - b[xKey]);
+    const marks = [
+      createMark(() => ({
+        id: 'hint-corner',
+        channels: {},
+        render: ({ chart }) => ({
+          nodes: [
+            {
+              kind: 'rect',
+              key: 'hint-corner',
+              x: chart.x,
+              y: chart.y + (yKey === 'vmaf' ? 0 : chart.height / 2),
+              width: chart.width / 2,
+              height: chart.height / 2,
+              style: { fill: 'var(--accent)', fillOpacity: 0.1 },
+            },
+          ],
+        }),
+      })),
+    ];
+    if (frontier.length > 1) {
+      marks.push(lineY(frontier, { x: xKey, y: yKey, stroke: theme.muted, strokeWidth: 1.5 }));
+    }
+    const encs = [...new Set(rows.map((r) => r.encoder))];
+    for (const enc of encs) {
+      marks.push(
+        dot(
+          rows.filter((r) => r.encoder === enc),
+          { x: xKey, y: yKey, r: 6, fill: seriesColor(enc), stroke: theme.background, strokeWidth: 2 },
+        ),
+      );
+    }
+    const def = defineChart({
+      marks,
+      theme,
+      focus: 'nearest',
+      maxFocusDistance: 24,
+      tooltip: {
+        use: tooltip,
+        portal,
+        anchor: 'point',
+        placement: ['top', 'bottom'],
+        offset: 18,
+        content: (pts) => {
+          const d = pts[0]?.datum;
+          if (!d?.encoder) return { title: '', rows: [] };
+          return {
+            title: `${encoderName(d.encoder)} · ${d.effort || 'balanced'} · Q${d.quality}`,
+            color: seriesColor(d.encoder),
+            rows: [
+              { label: 'Lane', value: d.variant_label || d.variant },
+              { label: 'VMAF', value: fmtNum(d.vmaf) },
+              { label: 'Size', value: `${fmtNum(d.mib)} MiB` },
+              { label: 'Encode', value: `${fmtNum(d.encode_seconds)} s` },
+            ],
+          };
+        },
+      },
+      scales: {
+        x: { scale: scaleLinear, nice: true, grid: true, axis: { label: xLabel } },
+        y: { scale: scaleLinear, nice: true, grid: true, axis: { label: yLabel } },
+      },
+    });
+    const chartOptions = {
+      definition: def,
+      height: 288,
+      ariaLabel: `${yLabel} against ${xLabel} for ${plural(rows.length, 'measured trial')}. Select a point to refine it.`,
+      onSelect: (pt) => {
+        const d = pt?.datum;
+        if (!d?.encoder) return;
+        $('refine-variant').value = d.variant;
+        $('refine-encoder').value = d.encoder;
+        $('refine-effort').value = d.effort || 'balanced';
+      },
+    };
+    const host = $(id);
+    if (state.charts[id]) {
+      state.charts[id].update(chartOptions);
+    } else {
+      state.charts[id] = mountChart(host, chartOptions);
+    }
+  }
+}
+
+const DEPTH_ORDER = ['scout', 'quick', 'standard', 'thorough'];
+const TRIAL_COLS = [
+  ['encoder', 'Encoder'],
+  ['variant_label', 'Lane'],
+  ['sample', 'Scene'],
+  ['effort', 'Effort'],
+  ['quality', 'Quality', true],
+  ['vmaf', 'VMAF', true],
+  ['ssim', 'SSIM', true],
+  ['bytes', 'Size (MiB)', true],
+  ['encode_seconds', 'Encode (s)', true],
+];
+
+function renderTrials() {
+  const { key, dir } = state.trialSort;
+  const trials = [...(state.result?.trials || [])];
+  if (key) {
+    trials.sort((a, b) => {
+      const [x, y] = [a[key], b[key]];
+      if (x == null || y == null) return Number(x == null) - Number(y == null);
+      return (typeof x === 'number' ? x - y : String(x).localeCompare(String(y))) * dir;
+    });
+  }
+  $('bench-trials-head').innerHTML =
+    TRIAL_COLS.map(
+      ([k, label, numeric]) =>
+        `<th scope="col" class="${numeric ? 'num' : ''}" ${key === k ? `aria-sort="${dir > 0 ? 'ascending' : 'descending'}"` : ''}><button type="button" class="sort-btn" data-sort="${k}">${label}${key === k ? (dir > 0 ? ' ▲' : ' ▼') : ''}</button></th>`,
+    ).join('') + '<th scope="col" aria-label="Stills"></th>';
+  $('bench-trials-body').innerHTML = trials
+    .map(
+      (t) => `<tr>
+        <td><strong>${esc(encoderName(t.encoder))}</strong><code class="cell-id">${esc(t.encoder)}</code></td>
+        <td>${esc(t.variant_label || t.variant)}</td>
+        <td class="wrap">${esc(t.sample)}</td>
+        <td>${esc(t.effort || 'balanced')}</td>
+        <td class="num">${esc(t.quality)}</td>
+        <td class="num">${esc(fmtNum(t.vmaf))}</td>
+        <td class="num">${t.ssim != null ? esc(fmtNum(t.ssim, 4)) : '<span class="absent">—</span>'}</td>
+        <td class="num">${esc(fmtNum(t.bytes / 1024 ** 2))}</td>
+        <td class="num">${esc(fmtNum(t.encode_seconds))}</td>
+        <td><div class="row" style="flex-wrap:nowrap;justify-content:flex-end">${
+          t.cache_hit && t.cache_hit !== 'miss' ? '<span class="chip">Reused</span>' : ''
+        }<button type="button" class="small" data-review-trial="${esc(t.id)}">Compare stills</button></div></td>
+      </tr>`,
+    )
+    .join('');
+  $('bench-trials-body').querySelectorAll('[data-review-trial]').forEach((btn) => {
+    btn.addEventListener('click', () => openReviewDialog(btn.dataset.reviewTrial));
+  });
+}
+
+$('bench-trials-head').addEventListener('click', (event) => {
+  const key = event.target.closest('[data-sort]')?.dataset.sort;
+  if (!key) return;
+  state.trialSort = { key, dir: state.trialSort.key === key ? -state.trialSort.dir : 1 };
+  renderTrials();
+  $('bench-trials-head').querySelector(`[data-sort="${key}"]`)?.focus();
+});
+
+function syncPackNote() {
+  if (state.packSaved) return;
+  const slots = state.result?.preset_pack?.slots || [];
+  const ticked = slots.filter((slot) => state.selectedPackSlots.has(slot.id)).length;
+  $('save-pack-note').textContent = slots.length ? `${ticked} of ${slots.length} ticked` : '';
+}
+
+function renderResults() {
+  const result = state.result;
+  if (!result) return;
+  $('bench-results-section').hidden = false;
+  const runId = state.activeRunId || result.run_id;
+  if (runId) {
+    const link = $('bench-report-link');
+    link.href = `/api/run-asset?run=${encodeURIComponent(runId)}&path=report.html`;
+    link.hidden = false;
+  }
+  const trials = result.trials || [];
+  const depth = result.config?.depth || 'quick';
+  $('bench-results-meta').textContent = `${plural(trials.length, 'trial')} at ${depth} depth · ${String(result.status).replaceAll('_', ' ')}. Validation: ${result.validation_status || 'measured starting points'}.`;
+
+  // Deeper levels only: the current depth and anything shallower are already done.
+  const current = DEPTH_ORDER.indexOf(depth);
+  for (const key of DEPTH_ORDER.slice(1)) {
+    const btn = $(`upgrade-${key}-btn`);
+    const cfg = state.depths[key];
+    btn.hidden = DEPTH_ORDER.indexOf(key) <= current;
+    btn.disabled = state.benchRunning;
+    if (cfg) btn.textContent = `${cfg.label} · ~${cfg.budget_minutes} min`;
+  }
+  $('upgrade-note').textContent =
+    current >= DEPTH_ORDER.length - 1
+      ? 'This run is already at the deepest level.'
+      : 'Adds measurements on top of this run. Finished encodes are reused.';
+
+  // Refine selectors keep whatever the person already chose.
+  const labels = new Map(trials.map((t) => [t.variant, t.variant_label || t.variant]));
+  const encoders = [...new Set(trials.map((t) => t.encoder))];
+  const keep = [$('refine-variant').value, $('refine-encoder').value];
+  $('refine-variant').innerHTML = [...labels].map(([v, label]) => `<option value="${esc(v)}">${esc(label)}</option>`).join('');
+  $('refine-encoder').innerHTML = encoders.map((e) => `<option value="${esc(e)}">${esc(encoderName(e))} (${esc(e)})</option>`).join('');
+  if (labels.has(keep[0])) $('refine-variant').value = keep[0];
+  if (encoders.includes(keep[1])) $('refine-encoder').value = keep[1];
+
+  // Preset Pack cards: one large figure, two supporting rows, then the recipe.
+  const slots = result.preset_pack?.slots || [];
+  if (!slots.length) {
+    $('pack-grid').innerHTML = '<div class="empty">The preset pack appears here as soon as the first trials finish.</div>';
+  } else {
+    $('pack-grid').innerHTML = slots
+      .map(
+        (slot) => `<article class="pack-card ${slot.met_tier ? '' : 'fallback'}">
+          <div class="stack-tight">
+            <h3><label class="check pack-pick">
+              <input type="checkbox" data-slot-id="${esc(slot.id)}" ${state.selectedPackSlots.has(slot.id) ? 'checked' : ''}>
+              <span>${esc(slot.label)}</span>
+            </label></h3>
+            <p class="pack-goal">${esc(slot.description || '')}</p>
+          </div>
+          <dl class="pack-figure">
+            <dt>Weakest VMAF</dt>
+            <dd>${esc(fmtNum(slot.vmaf))}</dd>
+          </dl>
+          <dl class="pack-rows">
+            <div><dt>Space saved</dt><dd>${slot.estimated_saving_percent != null ? `${esc(slot.estimated_saving_percent)}%` : '<span class="absent">unknown</span>'}</dd></div>
+            <div><dt>Encode time</dt><dd>${esc(fmtNum(slot.encode_seconds))} s</dd></div>
+          </dl>
+          <div class="pack-spec">
+            <strong>${esc(encoderName(slot.encoder))}</strong>
+            <code>${esc(slot.encoder)}</code> · ${esc(slot.effort)} effort · Q${esc(slot.quality)} · ${esc(chromaLabel(slot.pixel_format))}
+          </div>
+          <div class="pack-foot chips">
+            <span class="chip ${slot.met_tier ? 'ok' : 'warn'}">${slot.met_tier ? '✓' : '!'} ${esc(slot.note)}</span>
+            <span class="chip">${esc(slot.evidence_status)}</span>
+          </div>
+        </article>`,
+      )
+      .join('');
+    $('pack-grid').querySelectorAll('[data-slot-id]').forEach((input) => {
+      input.addEventListener('change', () => {
+        if (input.checked) state.selectedPackSlots.add(input.dataset.slotId);
+        else state.selectedPackSlots.delete(input.dataset.slotId);
+        state.packSaved = false;
+        syncPackNote();
+        syncBench();
+      });
+    });
+  }
+
+  renderTrials();
+  syncPackNote();
+  syncBench();
+  renderLiveCharts();
+}
+
+$('pack-open-library-btn').addEventListener('click', () => activateTab('library', true));
+
+$('save-pack-btn').addEventListener('click', async () => {
+  const slots = [...state.selectedPackSlots];
+  if (!slots.length) {
+    showToast('Select at least one Preset Pack slot to save.');
+    return;
+  }
+  try {
+    const res = await apiPost('/api/presets/save-pack', {
+      preset_pack: state.result?.preset_pack,
+      slots,
+    });
+    state.library = res.library;
+    renderLibrary();
+    state.packSaved = true;
+    $('save-pack-note').textContent = `Saved ${plural(res.saved.length, 'preset')} to your library.`;
+    syncBench();
+    showToast(`Saved ${plural(res.saved.length, 'preset')} to library.`);
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('refine-btn').addEventListener('click', async () => {
+  const variant = $('refine-variant').value;
+  const encoder = $('refine-encoder').value;
+  const effort = $('refine-effort').value;
+  const qRaw = $('refine-quality').value.trim();
+  const target = Number($('refine-target').value) || 94;
+  if (!variant || !encoder) return;
+  setStatus(`Refining ${encoder} (${effort})…`);
+  try {
+    const res = await apiPost('/api/bench/refine', {
+      run_dir: state.activeRunDir,
+      variant,
+      encoder,
+      effort,
+      quality: qRaw === '' ? null : Number(qRaw),
+      target_vmaf: qRaw === '' ? target : null,
+    });
+    state.activeRunId = res.run_id;
+    state.result = res.result;
+    state.packSaved = false;
+    renderResults();
+    showToast(res.note || `Added Q${res.quality} measurement.`);
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+async function openReviewDialog(trialId) {
+  $('review-dialog-meta').textContent = `Generating native comparison stills for ${trialId}…`;
+  $('review-body').innerHTML = '<p class="note">Please wait…</p>';
+  $('review-dialog').showModal();
+  try {
+    const data = await apiPost('/api/bench/review-prepare', { trial_id: trialId, run_dir: state.activeRunDir });
+    const moment = data.moments[0];
+    if (!moment?.original_url || !moment?.encoded_url) {
+      $('review-dialog-meta').textContent = trialId;
+      $('review-body').innerHTML = '<p class="note">Stills unavailable for this trial.</p>';
+      return;
+    }
+    $('review-dialog-meta').textContent = `${trialId} · frame ${moment.frame_index} (${fmtNum(moment.seconds)}s) · VMAF ${fmtNum(moment.vmaf)}`;
+    $('review-body').innerHTML = `
+      <div class="wipe-wrap">
+        <img src="${esc(moment.encoded_url)}" alt="Encoded frame">
+        <img class="wipe-orig" id="modal-wipe-orig" src="${esc(moment.original_url)}" alt="Original frame">
+      </div>
+      <label class="field">Drag to wipe between original (left) and encoded (right)
+        <input id="modal-wipe-range" type="range" min="0" max="100" value="50">
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="review-reject-btn">Record visual reject</button>
+        <button type="button" id="review-accept-btn" class="primary">Record visual accept</button>
+      </div>`;
+    $('modal-wipe-range').addEventListener('input', (e) => {
+      $('modal-wipe-orig').style.clipPath = `inset(0 ${100 - Number(e.target.value)}% 0 0)`;
+    });
+    const record = async (decision) => {
+      await apiPost('/api/bench/review-record', {
+        trial_id: trialId,
+        decision,
+        reviewer: 'User',
+        note: `Recorded from Web UI stills review (${decision}).`,
+        method: 'browser',
+      });
+      showToast(`Recorded visual ${decision} for ${trialId}.`);
+      $('review-dialog').close();
+    };
+    $('review-accept-btn').addEventListener('click', () => record('accept').catch((e) => showToast(e.message)));
+    $('review-reject-btn').addEventListener('click', () => record('reject').catch((e) => showToast(e.message)));
+  } catch (err) {
+    $('review-body').innerHTML = `<p class="danger-text">${esc(err.message)}</p>`;
+  }
+}
+
+$('review-close-btn').addEventListener('click', () => $('review-dialog').close());
+
+// Workspace 2: Preset Library.
+async function refreshLibrary() {
+  state.library = await apiGet('/api/presets');
+  renderLibrary();
+}
+
+function renderPresetCard(preset, allowDelete) {
+  const status = String(preset.measurement_status ?? 'unknown');
+  const [statusClass, glyph] = status === 'validated' ? ['ok', '✓'] : status.startsWith('unmeasured') || status === 'unknown' ? ['warn', '?'] : ['info', '○'];
+  return `<article class="preset-card">
+    <div>
+      <h3>${esc(preset.name)}</h3>
+      <p title="${esc(preset.description)}">${esc(preset.description)}</p>
+    </div>
+    <div class="chips">
+      <span class="chip">${esc(codecOf(preset.encoder))}</span>
+      <span class="chip">${esc(encoderKind(preset.encoder))} · ${esc(encoderEngine(preset.encoder))} <code>${esc(preset.encoder)}</code></span>
+      <span class="chip">${esc(preset.effort)} effort</span>
+      <span class="chip">Q${esc(preset.quality)}</span>
+      <span class="chip">${esc(chromaLabel(preset.pixel_format))}</span>
+      <span class="chip ${statusClass}">${glyph} ${esc(status.replaceAll('-', ' '))}</span>
+    </div>
+    <div class="row">
+      <button type="button" class="tonal" data-use-preset="${esc(preset.path)}">Use for Archive →</button>
+      ${
+        allowDelete
+          ? `<button type="button" class="quiet" data-del-preset="${esc(preset.path)}" data-del-name="${esc(preset.name)}">Delete…</button>`
+          : ''
+      }
+    </div>
+  </article>`;
+}
+
+function renderLibrary() {
+  $('library-dir-note').textContent = `Folder: ${state.library.preset_directory}`;
+  $('user-presets-grid').innerHTML = state.library.user.length
+    ? state.library.user.map((p) => renderPresetCard(p, true)).join('')
+    : `<div class="empty stack" style="grid-column:1 / -1">
+        <p>No saved presets yet. Measure your own footage to get a pack of four, or import a preset JSON file.</p>
+        <div><button type="button" class="primary" data-go-bench>Find presets</button></div>
+      </div>`;
+  $('starter-presets-grid').innerHTML = state.library.starters
+    .map((p) => renderPresetCard(p, false))
+    .join('');
+
+  $('user-presets-grid').querySelector('[data-go-bench]')?.addEventListener('click', () => activateTab('bench', true));
+  document.querySelectorAll('[data-use-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      syncArchivePresetDropdown(btn.dataset.usePreset);
+      setArchiveSubmode('archive');
+      activateTab('archive');
+    });
+  });
+  document.querySelectorAll('[data-del-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.pendingDeletePreset = btn.dataset.delPreset;
+      $('confirm-preset-summary').textContent = `"${btn.dataset.delName}" will be removed from your preset library. Archives already made with it are not affected.`;
+      $('confirm-preset-dialog').showModal();
+    });
+  });
+  syncArchivePresetDropdown();
+}
+
+function syncArchivePresetDropdown(selectedPath = null) {
+  const select = $('archive-preset-select');
+  const current = selectedPath || select.value;
+  const group = (label, presets) =>
+    presets.length
+      ? `<optgroup label="${label}">${presets
+          .map(
+            (p) =>
+              `<option value="${esc(p.path)}" ${p.path === current ? 'selected' : ''}>${esc(p.name)} (${esc(p.encoder)} Q${esc(p.quality)})</option>`,
+          )
+          .join('')}</optgroup>`
+      : '';
+  select.innerHTML =
+    group('Your saved presets', state.library.user) + group('Built-in starters (unmeasured)', state.library.starters);
+}
+
+$('library-refresh-btn').addEventListener('click', () => refreshLibrary().catch((e) => showToast(e.message)));
+$('import-preset-file').addEventListener('change', async (event) => {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text());
+    const res = await apiPost('/api/presets/import', { preset: parsed });
+    state.library = res.library;
+    renderLibrary();
+    showToast('Imported preset into library.');
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    event.target.value = '';
+  }
+});
+
+$('confirm-preset-cancel').addEventListener('click', () => $('confirm-preset-dialog').close());
+$('confirm-preset-ok').addEventListener('click', async () => {
+  if (!state.pendingDeletePreset) return;
+  try {
+    const res = await apiPost('/api/presets/delete', { path: state.pendingDeletePreset });
+    state.library = res.library;
+    renderLibrary();
+    showToast('Preset deleted.');
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    state.pendingDeletePreset = null;
+    $('confirm-preset-dialog').close();
+  }
+});
+
+// Workspace 3: Archive & Cleanup.
+$('archive-browse-btn').addEventListener('click', () =>
+  openFsDialog((picked) => {
+    $('archive-source-input').value = picked;
+    scanArchive();
+  }),
+);
+$('archive-scan-btn').addEventListener('click', () => scanArchive());
+
+async function scanArchive() {
+  const paths = parsePaths($('archive-source-input').value);
+  if (!paths.length) {
+    showToast('Enter a source folder or clip path.');
+    return;
+  }
+  try {
+    const data = await apiPost('/api/archive/scan', {
+      paths,
+      preset_path: $('archive-preset-select').value || null,
+    });
+    state.archiveScan = data;
+    state.archiveSelected = new Set(data.files.filter((f) => f.checked).map((f) => f.relative));
+    $('archive-output-input').value = data.output_root;
+    renderArchiveFiles();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+// The accent follows the archive pipeline: scan, then preflight, then run.
+function syncArchive() {
+  const scanned = Boolean(state.archiveScan?.files?.length);
+  const preflighted = Boolean(state.archivePreflight);
+  setPrimary('archive-scan-btn', !scanned);
+  setPrimary('archive-preflight-btn', scanned && !preflighted);
+  const gated = !$('archive-suitability-box').hidden && !$('archive-accept-suitability').checked;
+  $('archive-run-hint').hidden = !gated;
+}
+
+function renderArchiveFiles() {
+  const scan = state.archiveScan;
+  const wrap = $('archive-files-wrap');
+  if (!scan?.files?.length) {
+    wrap.innerHTML = '<div class="empty">No video clips found there. Check the path, or browse to the folder.</div>';
+    setStepState('archive-state-scan', '');
+    syncArchive();
+    return;
+  }
+  setStepState('archive-state-scan', `✓ ${plural(scan.files.length, 'clip')} · ${fmtBytes(scan.total_bytes)}`);
+  wrap.innerHTML = `<p class="note tabular">${plural(scan.files.length, 'clip')} · ${esc(fmtBytes(scan.total_bytes))} · ${esc(fmtDur(scan.total_duration))}${scan.estimated_label ? ` · estimated encode ${esc(scan.estimated_label)}` : ''}</p>
+    <div class="table-wrap" style="margin-top:8px">
+      <table>
+        <thead><tr><th scope="col" class="col-pick">Include</th><th scope="col">Clip</th><th scope="col" class="num">Size</th><th scope="col" class="num">Duration</th></tr></thead>
+        <tbody>
+          ${scan.files
+            .map(
+              (f, idx) => `<tr>
+                <td><input type="checkbox" data-arch-idx="${idx}" ${state.archiveSelected.has(f.relative) ? 'checked' : ''} aria-label="Include ${esc(f.relative)}"></td>
+                <td class="wrap">${esc(f.relative)}</td>
+                <td class="num">${esc(fmtBytes(f.size_bytes))}</td>
+                <td class="num">${esc(fmtDur(f.duration))}</td>
+              </tr>`,
+            )
+            .join('')}
+        </tbody>
+      </table>
+    </div>`;
+  wrap.querySelectorAll('[data-arch-idx]').forEach((input) => {
+    input.addEventListener('change', () => {
+      const rel = scan.files[Number(input.dataset.archIdx)].relative;
+      if (input.checked) state.archiveSelected.add(rel);
+      else state.archiveSelected.delete(rel);
+    });
+  });
+  syncArchive();
+}
+
+$('archive-preflight-btn').addEventListener('click', async () => {
+  if (!state.archiveScan) {
+    showToast('Scan clips first.');
+    return;
+  }
+  setStatus('Running preflight compatibility probes…');
+  try {
+    const res = await apiPost('/api/archive/preflight', {
+      source_root: state.archiveScan.source_root,
+      output_root: $('archive-output-input').value.trim(),
+      preset_path: $('archive-preset-select').value,
+      selected_files: [...state.archiveSelected],
+      policies: {
+        container: $('archive-container').value,
+        timecode_mode: $('archive-timecode').value,
+        data_mode: $('archive-data').value,
+        audio_mode: $('archive-audio').value,
+      },
+    });
+    state.archivePreflight = res;
+    $('archive-preflight-card').hidden = false;
+    $('archive-accept-suitability').checked = false;
+    const needSuitability = res.suitability?.status === 'acceptance-required';
+    $('archive-suitability-box').hidden = !needSuitability;
+    $('archive-run-btn').disabled = needSuitability;
+    $('archive-preflight-summary').textContent = `${res.summary?.encode?.files ?? 0} to encode, ${res.summary?.keep?.files ?? 0} kept as original. Nothing has been encoded yet.`;
+    $('archive-preflight-job').textContent = `Job saved at ${res.job_path}`;
+    $('archive-preflight-body').innerHTML = (res.files || [])
+      .map(
+        (f) => `<tr>
+          <td class="wrap">${esc(f.relative)}</td>
+          <td><span class="chip ${f.action === 'encode' ? '' : 'warn'}">${f.action === 'encode' ? '' : '! '}${esc(f.action)}</span></td>
+          <td class="wrap">${esc(f.compatibility || (f.gaps || []).join('; '))}</td>
+          <td class="num">${f.estimates?.encode_seconds != null ? esc(fmtDur(f.estimates.encode_seconds)) : '—'}</td>
+        </tr>`,
+      )
+      .join('');
+    syncArchive();
+    setStatus('Preflight complete.');
+  } catch (err) {
+    setStatus(err.message, true);
+    showToast(err.message);
+  }
+});
+
+$('archive-accept-suitability').addEventListener('change', (e) => {
+  $('archive-run-btn').disabled = !e.target.checked;
+  syncArchive();
+});
+
+$('archive-to-cleanup-btn').addEventListener('click', () => {
+  setArchiveSubmode('cleanup');
+  inspectCleanup();
+});
+
+$('archive-run-btn').addEventListener('click', async () => {
+  if (!state.archivePreflight?.job_path) return;
+  try {
+    await apiPost('/api/archive/run', {
+      job_path: state.archivePreflight.job_path,
+      accept_uncertain_suitability: $('archive-accept-suitability').checked,
+    });
+    state.archiveRunning = true;
+    $('archive-run-btn').disabled = true;
+    $('archive-stop-btn').hidden = false;
+    $('archive-progress').hidden = false;
+    $('archive-to-cleanup-btn').hidden = true;
+    $('archive-progress-title').textContent = 'Archiving verified copies…';
+    $('archive-log-box').textContent = '';
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('archive-stop-btn').addEventListener('click', async () => {
+  await apiPost('/api/archive/stop');
+  showToast('Stop requested after current file.');
+});
+
+// Cleanup sub-panel.
+$('cleanup-browse-btn').addEventListener('click', () =>
+  openFsDialog((picked) => {
+    $('cleanup-output-input').value = picked;
+    inspectCleanup();
+  }),
+);
+$('cleanup-inspect-btn').addEventListener('click', () => inspectCleanup());
+$('cleanup-preview-btn').addEventListener('click', () => previewCleanup());
+
+async function inspectCleanup() {
+  const outputRoot = $('cleanup-output-input').value.trim();
+  if (!outputRoot) return;
+  try {
+    const data = await apiPost('/api/cleanup/inspect', { output_root: outputRoot });
+    renderCleanupState(data);
+    $('cleanup-accept-card').hidden = !data.mapping.length;
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function syncCleanup() {
+  const inspection = state.cleanupInspection;
+  const eligible = inspection?.eligible?.length || 0;
+  setPrimary('cleanup-inspect-btn', !inspection);
+  setPrimary('accept-submit-btn', Boolean(inspection) && !eligible);
+  setPrimary('cleanup-preview-btn', eligible > 0 && !state.cleanupPreview?.eligible?.length);
+}
+
+function renderCleanupState(data) {
+  state.cleanupInspection = data;
+  const att = data.attestations || {};
+  const tile = (kind) => {
+    const rec = att[kind];
+    const current = rec && rec.binding === data.binding;
+    const [cls, text] = !current ? ['', '○ Not recorded'] : rec.decision === 'accept' ? ['ok', '✓ Accepted'] : ['danger', '✕ Rejected'];
+    return `<div class="accept-tile">
+      <dt>${esc(kind)}</dt>
+      <dd><span class="chip ${cls}">${text}</span>${current && rec.reviewer ? `<span class="note" style="display:block;margin-top:8px">by ${esc(rec.reviewer)}</span>` : ''}</dd>
+    </div>`;
+  };
+  $('cleanup-state-box').innerHTML = `<div class="stack">
+    <dl class="accept-grid">
+      ${tile('visual')}
+      ${tile('editor')}
+      ${tile('quality-tradeoff')}
+      <div class="accept-tile count"><dt>Eligible for deletion</dt><dd>${data.eligible.length}</dd></div>
+    </dl>
+    <p class="note">${plural(data.mapping.length, 'verified archive copy').replace('copys', 'copies')}. ${esc(data.caveat || '')}</p>
+    ${data.gaps.length ? `<div class="callout"><strong>Preservation gaps: keep the originals</strong>${data.gaps.map((gap) => `<p>${esc(gap)}</p>`).join('')}</div>` : ''}
+  </div>`;
+  syncCleanup();
+}
+
+$('accept-submit-btn').addEventListener('click', async () => {
+  const outputRoot = $('cleanup-output-input').value.trim();
+  try {
+    const data = await apiPost('/api/cleanup/accept', {
+      output_root: outputRoot,
+      kind: $('accept-kind').value,
+      decision: $('accept-decision').value,
+      reviewer: $('accept-reviewer').value.trim(),
+      editor: $('accept-editor').value.trim(),
+      project_copy: $('accept-project-copy').value.trim(),
+      note: $('accept-note').value.trim(),
+    });
+    renderCleanupState(data.inspection);
+    showToast('Acceptance decision recorded.');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+async function previewCleanup() {
+  const outputRoot = $('cleanup-output-input').value.trim();
+  if (!outputRoot) return;
+  try {
+    const data = await apiPost('/api/cleanup/preview', { output_root: outputRoot });
+    state.cleanupPreview = data;
+    state.cleanupSelected = new Set();
+    $('cleanup-preview-card').hidden = false;
+    $('cleanup-preview-meta').textContent = `${plural(data.eligible.length, 'original')} eligible, ${fmtBytes(data.total_source_bytes)} in total. Tick the ones to delete; nothing is ticked for you.`;
+    $('cleanup-open-dialog-btn').disabled = true;
+    $('cleanup-selected-note').textContent = 'Nothing selected.';
+    syncCleanup();
+    if (!data.eligible.length) {
+      $('cleanup-eligible-list').innerHTML = '<div class="empty">Nothing is eligible yet. Record the required acceptance above, then preview again.</div>';
+      return;
+    }
+    $('cleanup-eligible-list').innerHTML = `<table>
+      <thead><tr><th scope="col" class="col-pick">Delete</th><th scope="col">Original</th><th scope="col">Verified archive copy</th><th scope="col" class="num">Reclaim</th></tr></thead>
+      <tbody>
+        ${data.eligible
+          .map(
+            (item, idx) => `<tr>
+              <td><input type="checkbox" data-clean-idx="${idx}" aria-label="Select ${esc(item.source)} for deletion"></td>
+              <td class="wrap">${esc(item.source)}</td>
+              <td class="wrap">${esc(item.output)}</td>
+              <td class="num">${esc(fmtBytes(item.source_bytes))}</td>
+            </tr>`,
+          )
+          .join('')}
+      </tbody>
+    </table>`;
+    $('cleanup-eligible-list').querySelectorAll('[data-clean-idx]').forEach((input) => {
+      input.addEventListener('change', () => {
+        const src = data.eligible[Number(input.dataset.cleanIdx)].source;
+        if (input.checked) state.cleanupSelected.add(src);
+        else state.cleanupSelected.delete(src);
+        $('cleanup-open-dialog-btn').disabled = state.cleanupSelected.size === 0;
+        const bytes = data.eligible
+          .filter((item) => state.cleanupSelected.has(item.source))
+          .reduce((sum, item) => sum + item.source_bytes, 0);
+        $('cleanup-selected-note').textContent = state.cleanupSelected.size
+          ? `${state.cleanupSelected.size} selected · ${fmtBytes(bytes)} to reclaim`
+          : 'Nothing selected.';
+      });
+    });
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+$('cleanup-open-dialog-btn').addEventListener('click', () => {
+  if (!state.cleanupSelected.size || !state.cleanupPreview) return;
+  const totalBytes = state.cleanupPreview.eligible
+    .filter((item) => state.cleanupSelected.has(item.source))
+    .reduce((sum, item) => sum + item.source_bytes, 0);
+  $('confirm-delete-summary').textContent = `This will permanently delete ${plural(state.cleanupSelected.size, 'original file')}, reclaiming ${fmtBytes(totalBytes)}. The verified archive copies stay.`;
+  $('confirm-delete-binding').textContent = state.cleanupPreview.binding.slice(0, 16);
+  $('confirm-delete-input').value = '';
+  $('confirm-delete-execute').disabled = true;
+  $('confirm-delete-dialog').showModal();
+  $('confirm-delete-cancel').focus();
+});
+
+$('confirm-delete-input').addEventListener('input', (e) => {
+  $('confirm-delete-execute').disabled = e.target.value.trim() !== 'DELETE ORIGINALS';
+});
+$('confirm-delete-cancel').addEventListener('click', () => $('confirm-delete-dialog').close());
+$('confirm-delete-execute').addEventListener('click', async () => {
+  try {
+    const res = await apiPost('/api/cleanup/execute', {
+      output_root: $('cleanup-output-input').value.trim(),
+      binding: state.cleanupPreview.binding,
+      selected_sources: [...state.cleanupSelected],
+      reviewed: true,
+      confirmation: $('confirm-delete-input').value.trim(),
+    });
+    $('confirm-delete-dialog').close();
+    showToast(`Deleted ${res.deleted.length} original(s).`);
+    await previewCleanup();
+    renderCleanupState(res.inspection);
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+// SSE live updates.
+function connectEvents() {
+  const source = new EventSource('/api/events');
+  source.onopen = () => {
+    $('conn-text').textContent = 'Connected';
+    $('conn-badge').dataset.state = 'ok';
+  };
+  source.onerror = () => {
+    $('conn-text').textContent = 'Reconnecting…';
+    $('conn-badge').dataset.state = 'warn';
+  };
+  source.onmessage = (msg) => {
+    try {
+      const event = JSON.parse(msg.data);
+      if (event.type === 'bench_event') {
+        const inner = event.event || {};
+        if (inner.type === 'progress') {
+          $('bench-progress').hidden = false;
+          $('bench-progress-stage').textContent = `Now: ${String(inner.stage || 'working').replaceAll('_', ' ')}`;
+          $('bench-progress-meta').textContent = `${plural(inner.completed_trials ?? 0, 'trial')} done · ${fmtDur(inner.elapsed_seconds || 0)} elapsed`;
+        } else if (inner.type === 'trial' && inner.trial) {
+          if (!state.result) {
+            state.result = { status: 'running', config: { depth: state.selectedDepth }, trials: [], preset_pack: null };
+          }
+          const idx = state.result.trials.findIndex((t) => t.id === inner.trial.id);
+          if (idx >= 0) state.result.trials[idx] = inner.trial;
+          else state.result.trials.push(inner.trial);
+          renderResults();
+        } else if (inner.type === 'pack' && inner.preset_pack) {
+          if (!state.result) state.result = { status: 'running', config: { depth: state.selectedDepth }, trials: [] };
+          state.result.preset_pack = inner.preset_pack;
+          renderResults();
+        }
+      } else if (event.type === 'bench_finished') {
+        state.benchRunning = false;
+        state.packSaved = false;
+        state.activeRunId = event.run_id;
+        state.result = event.result;
+        $('bench-start-btn').disabled = false;
+        $('bench-stop-btn').hidden = true;
+        $('bench-progress').hidden = true;
+        renderResults();
+        showToast(`Benchmark ${event.status}.`);
+      } else if (event.type === 'bench_error') {
+        state.benchRunning = false;
+        $('bench-start-btn').disabled = false;
+        $('bench-stop-btn').hidden = true;
+        $('bench-progress').hidden = true;
+        setStatus(event.error || 'Benchmark failed', true);
+        showToast(event.error || 'Benchmark failed');
+      } else if (event.type === 'archive_log') {
+        const box = $('archive-log-box');
+        box.textContent += `${event.message}\n`;
+        box.scrollTop = box.scrollHeight;
+      } else if (event.type === 'archive_done') {
+        state.archiveRunning = false;
+        $('archive-stop-btn').hidden = true;
+        $('archive-run-btn').disabled = false;
+        $('archive-progress-title').textContent = `Archive ${event.status}`;
+        if (event.output_root) {
+          $('cleanup-output-input').value = event.output_root;
+          $('archive-to-cleanup-btn').hidden = false;
+        }
+        showToast(`Archive job ${event.status}.`);
+      }
+    } catch {
+      // Ignore malformed SSE packets.
+    }
+  };
+}
+
+async function init() {
+  renderDepthGrid();
+  syncBench();
+  syncArchive();
+  syncCleanup();
+  try {
+    const [appState, lib] = await Promise.all([apiGet('/api/state'), apiGet('/api/presets')]);
+    state.library = lib;
+    renderLibrary();
+    const hw = appState.hardware || {};
+    const gpuLabel = hw.gpu_names?.length ? hw.gpu_names[0] : 'CPU only';
+    const hwText = hw.error
+      ? 'Hardware check unavailable'
+      : [gpuLabel, hw.cpu, plural(hw.configured?.length || 0, 'encoder')].filter(Boolean).join(' · ');
+    $('hw-pill').textContent = hwText;
+    $('hw-pill').title = hwText;
+    if (appState.last_result) {
+      state.activeRunId = appState.active_run_id;
+      state.activeRunDir = appState.active_run_dir;
+      state.result = appState.last_result;
+      renderResults();
+    }
+    if (boot.initial_view === 'library') activateTab('library');
+    else if (boot.initial_view === 'archive') {
+      setArchiveSubmode('archive');
+      activateTab('archive');
+    } else if (boot.initial_view === 'cleanup') {
+      setArchiveSubmode('cleanup');
+      activateTab('archive');
+    }
+    if (boot.initial_paths?.length) {
+      if (boot.initial_view === 'archive') {
+        $('archive-source-input').value = boot.initial_paths[0];
+        scanArchive();
+      } else if (boot.initial_view === 'cleanup') {
+        $('cleanup-output-input').value = boot.initial_paths[0];
+        inspectCleanup();
+      } else {
+        $('bench-path-input').value = boot.initial_paths[0];
+        inspectFootage(false);
+      }
+    }
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+  connectEvents();
+}
+
+init();

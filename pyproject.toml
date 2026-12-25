@@ -6,9 +6,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.15"
-dependencies = [
-    "textual>=6.6,<9",
-]
+dependencies = []
 
 [project.urls]
 Source = "https://github.com/Today20092/ArchiveBench"
@@ -20,7 +18,7 @@ archivebench = "archivebench.cli:main"
 archivebench-skill = "archivebench.skill:main"
 archivebench-send-to = "archivebench.send_to:main"
 archivebench-desktop = "archivebench.desktop:main"
-archivebench-tui = "archivebench.tui:main"
+archivebench-ui = "archivebench.ui:main"
 
 [build-system]
 requires = ["hatchling>=1.27,<2"]

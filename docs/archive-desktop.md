@@ -1,6 +1,6 @@
 # Legacy desktop archive workflow
 
-The [terminal UI](terminal-ui.md) is the current interactive workflow, and both default Send to archive shortcuts open it. This guide describes the older Tkinter window, still available through `archivebench-desktop --root "D:\Project\SD 1" "D:\Project\SD 2" "D:\Project\clip.mov"` or the installer's legacy mode. References below to the terminal-only shortcut mean that legacy mode. The proxy watcher remains separate and unchanged.
+The [Web UI](web-ui.md) is the current interactive workflow, and both default Send to shortcuts open it. This guide describes the older Tkinter window, still available through `archivebench-desktop --root "D:\Project\SD 1" "D:\Project\SD 2" "D:\Project\clip.mov"` or `archivebench-send-to --install --legacy`. References below to the terminal-only shortcut mean that legacy mode. The proxy watcher remains separate and unchanged.
 
 The archive window accepts multiple folders, individual clips, or a mixture on one source drive. Add folder and Add files extend the list; overlapping selections are deduplicated and existing checkmarks are retained. Paths beneath the common source folder are preserved, so `SD 1/clip.mov` and `SD 2/clip.mov` cannot collide. The proposed output is Archived Footage beneath that common folder. Review or change that destination when combining unrelated projects. Different source drives require separate jobs; the output may be on another drive. The terminal-only shortcut retains its single-folder workflow. Cleanup still requires one project/archive folder.
 

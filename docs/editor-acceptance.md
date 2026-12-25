@@ -10,7 +10,7 @@ Actual native UI observation displayed the beginning and a moving frame at 00:00
 
 ## Accept without inspection
 
-After processing ends, use the guided **Accept / cleanup** tab: enter your name and decision note, choose **Accept quality tradeoff without inspection**, then separately preview deletion. The preview lists exact eligible original paths. Only **Approve permanent deletion of previewed originals** deletes them; accepting or encoding never does. Existing completed jobs can be loaded with `archivebench-tui --job SAVED.job.json` (or the desktop launcher).
+After processing ends, open the Web UI's **Review originals for deletion** panel (`archivebench ui --view cleanup DESTINATION`): enter your name and decision note, record acceptance (`visual`, `editor`, or `quality-tradeoff`), then separately preview deletion. The preview lists exact eligible original paths (nothing pre-selected). Permanent deletion requires a separate confirmation dialog with **Cancel** focused by default and typing `DELETE ORIGINALS`.
 
 The same explicit decision is available from the CLI:
 

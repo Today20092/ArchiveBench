@@ -16,13 +16,14 @@ uv run ruff check .
 uv run ty check
 pnpm install --frozen-lockfile
 pnpm run build
-git diff --exit-code -- archivebench/assets/report.js
+git diff --exit-code -- archivebench/assets/report.js archivebench/assets/app.js
 pnpm test
 node --test report/playback.test.mjs
+node web/ui-check.mjs
 uv build
 ```
 
-The bundle diff check matches CI: a changed bundle must be included with its source changes. After building the wheel, run the isolated installed-wheel smoke procedure in [the CI workflow](../.github/workflows/check.yml) (the “Smoke-test the installed wheel” step). It checks the installed CLI, doctor and TUI entry point independently of the checkout.
+The bundle diff check matches CI: a changed bundle must be included with its source changes. After building the wheel, run the isolated installed-wheel smoke procedure in [the CI workflow](../.github/workflows/check.yml) (the “Smoke-test the installed wheel” step). It checks the installed CLI, doctor, `archivebench ui --help`, and `archivebench-ui --help` entry points independently of the checkout.
 
 During iteration, run a focused test file, for example:
 

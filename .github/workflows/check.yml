@@ -71,13 +71,14 @@ jobs:
       - run: pnpm test
       - run: pnpm exec playwright install chromium-headless-shell
       - run: node --test report/playback.test.mjs
-      - run: git diff --exit-code -- archivebench/assets/report.js
+      - run: git diff --exit-code -- archivebench/assets/report.js archivebench/assets/app.js
       - run: uv run tests/create_demo.py
       - run: node report/browser-check.mjs runs/demo/benchmark/report.html
       - run: node report/stills-check.mjs runs/demo/benchmark/report.html
       - run: uv run tests/create_fixed_demo.py
       - run: node report/fixed-check.mjs
       - run: node report/stills-check.mjs runs/fixed-demo/benchmark/report.html
+      - run: node web/ui-check.mjs
       - run: uv build
       - name: Smoke-test the installed wheel
         shell: pwsh
@@ -87,8 +88,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Installed CLI failed' }
           uv tool run --isolated --from $wheel.FullName archivebench doctor
           if ($LASTEXITCODE -ne 0) { throw 'Installed doctor failed' }
-          uv tool run --isolated --from $wheel.FullName archivebench-tui --help
-          if ($LASTEXITCODE -ne 0) { throw 'Installed TUI entry point failed' }
+          uv tool run --isolated --from $wheel.FullName archivebench ui --help
+          if ($LASTEXITCODE -ne 0) { throw 'Installed ui subcommand failed' }
+          uv tool run --isolated --from $wheel.FullName archivebench-ui --help
+          if ($LASTEXITCODE -ne 0) { throw 'Installed UI entry point failed' }
   ci-ok:
     if: always()
     needs: [changes, source]

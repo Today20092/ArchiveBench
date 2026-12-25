@@ -273,6 +273,7 @@ def encode_args(
     video: dict[str, Any],
     target: dict[str, Any] | None = None,
     hardware: dict[str, Any] | None = None,
+    effort: str = "balanced",
 ) -> list[str]:
     if hardware is not None:
         require_capability(hardware, encoder, pixel_format)
@@ -296,7 +297,13 @@ def encode_args(
         str(frames),
         "-fps_mode",
         "passthrough",
-        *options(encoder, quality, pixel_format, scale_filter(video, target or video)),
+        *options(
+            encoder,
+            quality,
+            pixel_format,
+            scale_filter(video, target or video),
+            effort=effort,
+        ),
         "-g",
         str(max(1, round(float(Fraction(video["fps"])) * 8))),
         *color_args(video),
@@ -344,19 +351,31 @@ def score(
     timeout: float,
     ffprobe: str = "ffprobe",
     threads: int | None = None,
+    *,
+    include_ssim: bool = True,
+    count_frames: bool = True,
 ) -> dict[str, Any]:
     fps = Fraction(video["fps"])
     pts = f"settb=AVTB,setpts=N*{fps.denominator}/({fps.numerator}*TB),format={pixel_format}"
     model = "vmaf_4k_v0.6.1" if video["width"] >= 3840 else "vmaf_v0.6.1"
     metric_path = directory / "vmaf.json"
     # Upscale the candidate, not the reference, so scores include downscaling loss.
-    upscale = scale_filter(primary(probe(encoded, ffprobe)), video)
+    encoded_info = primary(probe(encoded, ffprobe))
+    upscale = scale_filter(encoded_info, video)
     distorted = (upscale + "," if upscale else "") + pts
-    metric_filter = (
-        f"[0:v]{distorted},split=2[d][ds];[1:v]{pts},split=2[r][rs];"
-        f"[d][r]libvmaf=model=version={model}:log_fmt=json:log_path=vmaf.json:"
-        f"n_threads={threads or os.cpu_count() or 1}:n_subsample={subsample}[v];[ds][rs]ssim[s]"
+    vmaf_opts = (
+        f"libvmaf=model=version={model}:log_fmt=json:log_path=vmaf.json:"
+        f"n_threads={threads or os.cpu_count() or 1}:n_subsample={subsample}"
     )
+    if include_ssim:
+        metric_filter = (
+            f"[0:v]{distorted},split=2[d][ds];[1:v]{pts},split=2[r][rs];"
+            f"[d][r]{vmaf_opts}[v];[ds][rs]ssim[s]"
+        )
+        maps = ["-map", "[v]", "-map", "[s]"]
+    else:
+        metric_filter = f"[0:v]{distorted}[d];[1:v]{pts}[r];[d][r]{vmaf_opts}[v]"
+        maps = ["-map", "[v]"]
     process = capture(
         [
             ffmpeg,
@@ -370,10 +389,7 @@ def score(
             str(reference),
             "-filter_complex",
             metric_filter,
-            "-map",
-            "[v]",
-            "-map",
-            "[s]",
+            *maps,
             "-f",
             "null",
             os.devnull,
@@ -386,35 +402,47 @@ def score(
         raise RuntimeError("Quality scoring failed: " + process.stderr[-2000:])
     import re
 
-    ssim = re.search(r"SSIM .*All:([\d.]+)", process.stderr)
+    ssim_match = re.search(r"SSIM .*All:([\d.]+)", process.stderr) if include_ssim else None
     data = json.loads(metric_path.read_text(encoding="utf-8"))
-    if len(data["frames"]) != math.ceil(video["frames"] / subsample) or not ssim:
+    if len(data["frames"]) != math.ceil(video["frames"] / subsample) or (
+        include_ssim and not ssim_match
+    ):
         raise ValueError("Scoring frame count mismatch")
-    # SSIM frame coverage also verifies full decode frame alignment, independent of VMAF subsampling.
-    counted = int(
-        run(
-            [
-                ffprobe,
-                "-v",
-                "error",
-                "-count_frames",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=nb_read_frames",
-                "-of",
-                "default=nw=1:nk=1",
-                str(encoded),
-            ]
-        ).strip()
-    )
+    # SSIM/full decode checks frame alignment, independent of VMAF subsampling.
+    counted: int | None = None
+    if not count_frames:
+        raw_count = encoded_info.get("nb_frames")
+        if raw_count is not None and str(raw_count).isdigit():
+            counted = int(raw_count)
+        else:
+            matches = re.findall(r"frame=\s*(\d+)", process.stderr)
+            if matches:
+                counted = int(matches[-1])
+    if counted is None:
+        counted = int(
+            run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-count_frames",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=nb_read_frames",
+                    "-of",
+                    "default=nw=1:nk=1",
+                    str(encoded),
+                ]
+            ).strip()
+        )
     if counted != video["frames"]:
         raise ValueError("Encoded frame count mismatch")
     scores = sorted(frame["metrics"]["vmaf"] for frame in data["frames"])
     return {
         "vmaf": data["pooled_metrics"]["vmaf"]["mean"],
         "vmaf_p5": scores[max(0, int(len(scores) * 0.05) - 1)],
-        "ssim": float(ssim.group(1)),
+        "ssim": float(ssim_match.group(1)) if ssim_match else None,
         "vmaf_frames": [
             {
                 "frame_index": frame["frameNum"],
@@ -451,6 +479,10 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ValueError("Config requires version 1 and mode quick/thorough")
     if config.get("profile") not in ("compact", "editing"):
         raise ValueError("Choose compact or editing profile")
+    if config.get("strategy") == "progressive":
+        if config.get("depth", "quick") not in ("scout", "quick", "standard", "thorough"):
+            raise ValueError("Progressive depth must be scout, quick, standard or thorough")
+        return
     if config.get("strategy") == "fixed" and config.get("validation_samples"):
         raise ValueError(
             "Fixed comparisons use additional samples for exploration; use strategy tune for fresh target validation"
@@ -503,6 +535,10 @@ def validate_config(config: dict[str, Any]) -> None:
 
 def benchmark(config_path: Path, output: Path) -> dict[str, Any]:
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    if config.get("strategy") == "progressive":
+        from .progressive import run_progressive
+
+        return run_progressive(config, output)
     if config.get("strategy") == "fixed":
         from .fixed import benchmark_fixed
 

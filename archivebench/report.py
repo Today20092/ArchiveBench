@@ -34,6 +34,13 @@ def comparison_summary(result: dict[str, Any]) -> str:
     evidence = (
         "Fixed settings are measured starting points, not fresh validation or visual acceptance."
         if result.get("config", {}).get("strategy") == "fixed"
+        else f"Progressive {result.get('config', {}).get('depth', 'quick')} run: "
+        + str(
+            result.get(
+                "validation_status", "measured starting points; visual review remains separate."
+            )
+        )
+        if result.get("config", {}).get("strategy") == "progressive"
         else "Only settings passing every required tuning and fresh check qualify; visual review remains separate."
     )
     return (
@@ -73,7 +80,11 @@ def public_result(result: dict[str, Any]) -> dict[str, Any]:
                 value["config"],
             )
             trial["preset_encoder_options"] = encoder_options(
-                {**trial, "pixel_format": variant.get("pixel_format", trial["pixel_format"])}
+                {
+                    **trial,
+                    "pixel_format": variant.get("pixel_format", trial["pixel_format"]),
+                    "effort": trial.get("effort", "balanced"),
+                }
             )
         for field in ("review_media", "review_stills"):
 
@@ -186,12 +197,14 @@ def write_report(result: dict[str, Any], directory: Path) -> Path:
     report.write_text(
         template.replace("__RESULTS__", payload).replace("__APP__", script), encoding="utf-8"
     )
+    has_efforts = any(row.get("effort", "balanced") != "balanced" for row in result["trials"])
     fields = [
         "id",
         "sample",
         "variant",
         "stage",
         "encoder",
+        *(["effort"] if has_efforts else []),
         "quality",
         "pixel_format",
         "width",
@@ -215,6 +228,8 @@ def write_report(result: dict[str, Any], directory: Path) -> Path:
         f"Fresh-footage validation: {result.get('validation_status', 'provisional, no reviewed holdouts')}",
         "Quality: observed fixed settings; no target search"
         if result["config"].get("strategy") == "fixed"
+        else f"Quality: progressive {result['config'].get('depth', 'quick')} comparison"
+        if result["config"].get("strategy") == "progressive"
         else f"Quality targets: {quality_targets(result['config'])}",
         f"Measured encodes per setting: {result['config'].get('encode_repeats', 1)}",
         "Format variants: "
@@ -225,12 +240,18 @@ def write_report(result: dict[str, Any], directory: Path) -> Path:
         "",
         "VMAF is a model score, not a percentage of original quality. Format comparisons include explicit transformations; review chroma and resolution tradeoffs separately.",
         "",
-        "| Variant | Sample | Encoder | Quality control | VMAF | SSIM | MiB | Encode seconds |",
-        "|---|---|---|---:|---:|---:|---:|---:|",
+        "| Variant | Sample | Encoder | Effort | Quality control | VMAF | SSIM | MiB | Encode seconds |"
+        if has_efforts
+        else "| Variant | Sample | Encoder | Quality control | VMAF | SSIM | MiB | Encode seconds |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|"
+        if has_efforts
+        else "|---|---|---|---:|---:|---:|---:|---:|",
     ]
     for row in result["trials"]:
+        ssim_text = f"{row['ssim']:.4f}" if row.get("ssim") is not None else "n/a"
+        effort_cell = f" {row.get('effort', 'balanced')} |" if has_efforts else ""
         summary.append(
-            f"| {row.get('variant', 'legacy')} | {row['sample']} | {row['encoder']} | {row['quality']} | {row['vmaf']:.2f} | {row['ssim']:.4f} | {row['bytes'] / 1024**2:.2f} | {row['encode_seconds']:.2f} |"
+            f"| {row.get('variant', 'legacy')} | {row['sample']} | {row['encoder']} |{effort_cell} {row['quality']} | {row['vmaf']:.2f} | {ssim_text} | {row['bytes'] / 1024**2:.2f} | {row['encode_seconds']:.2f} |"
         )
     summary.extend(
         [

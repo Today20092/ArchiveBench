@@ -22,6 +22,15 @@ An explicit person's decision to accept the preset's quality loss without claimi
 
 ## Language
 
+**Progressive comparison**:
+A reusable benchmark run that starts with fast spaced anchors and scales in place through `scout`, `quick`, `standard`, and `thorough` depths, reusing cached encodes across upgrades and optionally unlocking `fast`/`compact` effort profiles and fresh holdout validation.
+
+**Preset Pack**:
+A set of up to four goal-based portable presets (`max_quality`, `balanced`, `smallest`, `fastest`) assembled from measured trials, marking unmet targets and unreviewed evidence explicitly.
+
+**Effort profile**:
+A curated encoder speed/efficiency setting (`fast`, `balanced`, `compact`) mapped to vendor-specific flags such as x265 presets, SVT-AV1 preset numbers, or NVENC presets and multipass.
+
 **Fixed comparison**:
 A bounded experiment that encodes explicit settings without searching for a quality target. It measures quality, space and encoding time on short selected sections.
 

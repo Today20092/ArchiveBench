@@ -1,0 +1,261 @@
+import json
+import shutil
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from archivebench.ui import create_server
+
+
+def _req(url: str, *, method: str = "GET", body: dict | None = None, token: str | None = None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    if token is not None:
+        headers["X-ArchiveBench-Token"] = token
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read().decode("utf-8"))
+
+
+def _make_clip(path: Path) -> Path:
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x96:rate=12",
+            "-t",
+            "2.0",
+            "-c:v",
+            "ffv1",
+            "-level",
+            "3",
+            str(path),
+        ],
+        check=True,
+    )
+    return path
+
+
+@pytest.fixture
+def live_server(tmp_path):
+    preset_dir = tmp_path / "presets"
+    runs_root = tmp_path / "runs"
+    server, state = create_server(
+        host="127.0.0.1",
+        port=0,
+        preset_directory=preset_dir,
+        runs_root=runs_root,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        yield base, state, tmp_path
+    finally:
+        state.bench_stop.set()
+        state.archive_stop.set()
+        state.close_subscribers()
+        server.shutdown()
+        server.server_close()
+
+
+def test_csrf_and_path_traversal_protection(live_server):
+    base, state, tmp_path = live_server
+    # Missing or wrong CSRF token must be rejected.
+    status, _ = _req(f"{base}/api/presets/import", method="POST", body={"preset": {}})
+    assert status == 403
+    status, _ = _req(
+        f"{base}/api/presets/import", method="POST", body={"preset": {}}, token="wrong"
+    )
+    assert status == 403
+
+    # /api/run-asset blocks traversal and unknown run IDs.
+    status, _ = _req(f"{base}/api/run-asset?run=missing&path=../../secret.txt")
+    assert status == 404
+    run_id = state.register_run(tmp_path)
+    status, _ = _req(f"{base}/api/run-asset?run={run_id}&path=../../secret.txt")
+    assert status == 400
+
+    # /api/presets/delete rejects files outside preset_dir.
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}")
+    status, _ = _req(
+        f"{base}/api/presets/delete",
+        method="POST",
+        body={"path": str(outside)},
+        token=state.csrf_token,
+    )
+    assert status == 400
+    assert outside.exists()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_end_to_end_bench_save_archive_and_cleanup_gates(live_server):
+    base, state, tmp_path = live_server
+    src_dir = tmp_path / "footage"
+    src_dir.mkdir()
+    clip = _make_clip(src_dir / "clip.mkv")
+    tok = state.csrf_token
+
+    status, app_state = _req(f"{base}/api/state")
+    assert status == 200 and app_state["preset_directory"] == str(state.preset_dir)
+
+    status, fs_data = _req(f"{base}/api/fs?path={urllib.parse.quote(str(src_dir))}")
+    assert status == 200 and any(e["name"] == "clip.mkv" for e in fs_data["entries"])
+
+    status, matrix = _req(
+        f"{base}/api/matrix", method="POST", body={"paths": [str(clip)]}, token=tok
+    )
+    assert status == 200 and matrix["clips"][0]["name"] == "clip.mkv"
+
+    status, scenes_resp = _req(
+        f"{base}/api/scenes",
+        method="POST",
+        body={"paths": [str(clip)], "count": 2, "sample_seconds": 0.8},
+        token=tok,
+    )
+    assert status == 200 and scenes_resp["scenes"]
+    sample = scenes_resp["scenes"][0]
+
+    # Run a tiny Scout benchmark via HTTP API.
+    status, started = _req(
+        f"{base}/api/bench/start",
+        method="POST",
+        body={
+            "depth": "scout",
+            "budget_minutes": 2.0,
+            "variants": [
+                {
+                    "id": "match-source",
+                    "label": "Match source",
+                    "pixel_format": "source",
+                    "resolution": "original",
+                }
+            ],
+            "encoders": ["libx264"],
+            "samples": [
+                {
+                    "path": sample["path"],
+                    "label": sample["label"],
+                    "start": sample["start"],
+                    "seconds": sample["seconds"],
+                }
+            ],
+        },
+        token=tok,
+    )
+    assert status == 202
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        _, cur = _req(f"{base}/api/state")
+        if not cur["bench_running"] and cur["last_result"] is not None:
+            break
+        time.sleep(0.25)
+    assert cur["last_result"]["status"] == "completed"
+
+    # Save preset pack to library.
+    status, save_resp = _req(
+        f"{base}/api/presets/save-pack", method="POST", body={"slots": ["balanced"]}, token=tok
+    )
+    assert status == 200 and len(save_resp["saved"]) == 1
+    preset_path = save_resp["saved"][0]["path"]
+
+    # Scan & preflight archive job.
+    status, scan = _req(
+        f"{base}/api/archive/scan",
+        method="POST",
+        body={"paths": [str(src_dir)], "preset_path": preset_path},
+        token=tok,
+    )
+    assert status == 200 and len(scan["files"]) == 1
+    out_dir = tmp_path / "archived"
+    status, preflight = _req(
+        f"{base}/api/archive/preflight",
+        method="POST",
+        body={
+            "source_root": scan["source_root"],
+            "output_root": str(out_dir),
+            "preset_path": preset_path,
+            "selected_files": [scan["files"][0]["relative"]],
+            "policies": {
+                "container": "mkv",
+                "timecode_mode": "drop",
+                "data_mode": "drop",
+                "audio_mode": "copy",
+            },
+        },
+        token=tok,
+    )
+    assert status == 200 and preflight["job_path"]
+
+    # Run archive job.
+    status, _ = _req(
+        f"{base}/api/archive/run",
+        method="POST",
+        body={"job_path": preflight["job_path"], "accept_uncertain_suitability": True},
+        token=tok,
+    )
+    assert status == 202
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        _, cur = _req(f"{base}/api/state")
+        if (
+            not cur["archive_running"]
+            and cur["last_archive_status"]
+            and cur["last_archive_status"]["status"] != "running"
+        ):
+            break
+        time.sleep(0.25)
+    assert cur["last_archive_status"]["status"] == "completed"
+
+    # Cleanup before acceptance must have zero eligible originals.
+    status, preview_before = _req(
+        f"{base}/api/cleanup/preview", method="POST", body={"output_root": str(out_dir)}, token=tok
+    )
+    assert status == 200 and preview_before["eligible"] == []
+    assert clip.exists()
+
+    # Record quality-tradeoff acceptance, then test wrong confirmation rejected.
+    status, accepted = _req(
+        f"{base}/api/cleanup/accept",
+        method="POST",
+        body={
+            "output_root": str(out_dir),
+            "kind": "quality-tradeoff",
+            "decision": "accept",
+            "reviewer": "Tester",
+            "note": "Test tradeoff accepted",
+        },
+        token=tok,
+    )
+    assert status == 200 and len(accepted["inspection"]["eligible"]) == 1
+    binding = accepted["inspection"]["binding"]
+    status, _ = _req(
+        f"{base}/api/cleanup/execute",
+        method="POST",
+        body={
+            "output_root": str(out_dir),
+            "binding": binding,
+            "selected_sources": [str(clip)],
+            "reviewed": True,
+            "confirmation": "WRONG",
+        },
+        token=tok,
+    )
+    assert status == 400 and clip.exists()
