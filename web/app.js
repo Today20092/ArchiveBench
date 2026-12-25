@@ -1,4 +1,17 @@
-import { createMark, defineChart, dot, lineY, mountChart } from '@tanstack/charts';
+import { createMark, defineChart, dot, lineY, mountChart, ruleY, text } from '@tanstack/charts';
+import {
+  columnFilteringFeature,
+  constructTable,
+  createFilteredRowModel,
+  createSortedRowModel,
+  filterFn_includesString,
+  globalFilteringFeature,
+  rowSortingFeature,
+  sortFn_alphanumeric,
+  sortFn_text,
+  tableFeatures,
+} from '@tanstack/table-core';
+import { storeReactivityBindings } from '@tanstack/table-core/store-reactivity-bindings';
 import { tooltip } from '@tanstack/charts/tooltip';
 import { portal } from '@tanstack/charts/tooltip/portal';
 import { scaleLinear } from '@tanstack/charts/scales/linear';
@@ -117,8 +130,9 @@ const state = {
   fsCurrent: '',
   charts: {},
   toastTimer: null,
-  trialSort: { key: null, dir: 1 },
   packSaved: false,
+  floorPreview: null,
+  hoverPack: null,
 };
 
 // Apply stored theme immediately.
@@ -735,6 +749,20 @@ function renderLiveCharts() {
     grid: cssVar('--line'),
   };
 
+  const floor = shownFloor();
+  const groups = packGroups();
+  const pickOf = new Map(groups.map((g) => [g.key, g]));
+  const xMid = (Math.min(...rows.map((r) => r.mib)) + Math.max(...rows.map((r) => r.mib))) / 2;
+  // One label per pack preset, on its weakest scene, so it matches the card's figure.
+  // shortcut: labels of presets that sit close together can overlap, add collision handling if packs grow past four slots.
+  const labelRows = groups
+    .map((g) => {
+      const mine = rows.filter((r) => configKey(r) === g.key && r.vmaf != null);
+      const at = mine.sort((a, b) => a.vmaf - b.vmaf)[0];
+      return at && { ...at, label: g.slots.map((slot) => slot.label.split(' ')[0]).join(' + ') };
+    })
+    .filter(Boolean);
+
   // One legend for both plots: a swatch per codec, naming the encoders drawn in it.
   const byCodec = new Map();
   for (const enc of new Set(rows.map((r) => r.encoder))) {
@@ -747,45 +775,87 @@ function renderLiveCharts() {
           `<span><i style="--swatch:var(${seriesVar(encs[0])})"></i>${esc(codec)} <code>${esc(encs.join(', '))}</code></span>`,
       )
       .join('') +
-    '<span><i class="line"></i>Best tradeoff line</span><span><i class="zone"></i>Better region</span>';
+    '<span><i class="ring"></i>In your pack</span><span><i class="line"></i>Best tradeoff line</span><span><i class="line dashed"></i>Your quality floor</span><span><i class="faded"></i>Below your floor</span>';
 
   for (const [id, xKey, yKey, xLabel, yLabel] of [
-    ['live-time-chart', 'mib', 'encode_seconds', 'Size (MiB)', 'Encode time (s)'],
     ['live-quality-chart', 'mib', 'vmaf', 'Size (MiB)', 'VMAF'],
+    ['live-time-chart', 'mib', 'encode_seconds', 'Size (MiB)', 'Encode time (s)'],
   ]) {
     const frontier = pareto(
       rows,
       yKey === 'vmaf' ? [[xKey, 1], [yKey, -1]] : [[xKey, 1], [yKey, 1]],
     ).sort((a, b) => a[xKey] - b[xKey]);
-    const marks = [
-      createMark(() => ({
-        id: 'hint-corner',
-        channels: {},
-        render: ({ chart }) => ({
-          nodes: [
-            {
-              kind: 'rect',
-              key: 'hint-corner',
-              x: chart.x,
-              y: chart.y + (yKey === 'vmaf' ? 0 : chart.height / 2),
-              width: chart.width / 2,
-              height: chart.height / 2,
-              style: { fill: 'var(--accent)', fillOpacity: 0.1 },
-            },
-          ],
-        }),
-      })),
-    ];
+    const marks = [];
+    if (yKey === 'vmaf') {
+      marks.push(
+        // Everything under the floor line sits in a darker band.
+        createMark(() => ({
+          id: 'below-floor',
+          channels: {},
+          render: ({ chart, scales }) => {
+            const top = Math.max(chart.y, Math.min(chart.y + chart.height, scales.y.map(floor)));
+            return {
+              nodes: [
+                {
+                  kind: 'rect',
+                  key: 'below-floor',
+                  x: chart.x,
+                  y: top,
+                  width: chart.width,
+                  height: chart.y + chart.height - top,
+                  style: { fill: 'var(--fg)', fillOpacity: 0.06 },
+                },
+              ],
+            };
+          },
+        })),
+        ruleY([floor], { stroke: theme.foreground, strokeWidth: 1.5, strokeDasharray: '5 4' }),
+      );
+    }
     if (frontier.length > 1) {
       marks.push(lineY(frontier, { x: xKey, y: yKey, stroke: theme.muted, strokeWidth: 1.5 }));
     }
     const encs = [...new Set(rows.map((r) => r.encoder))];
     for (const enc of encs) {
+      for (const below of [false, true]) {
+        const part = rows.filter((r) => r.encoder === enc && (r.vmaf != null && r.vmaf < floor) === below);
+        if (!part.length) continue;
+        marks.push(
+          dot(part, {
+            x: xKey,
+            y: yKey,
+            r: 6,
+            fill: seriesColor(enc),
+            fillOpacity: below ? 0.35 : 1,
+            stroke: theme.background,
+            strokeWidth: 2,
+          }),
+        );
+      }
+    }
+    // Rings mark every scene of a pack preset; the hovered card's ring is heavier.
+    for (const hot of [false, true]) {
+      const ringed = rows.filter((r) => pickOf.has(configKey(r)) && (configKey(r) === state.hoverPack) === hot);
+      if (ringed.length) {
+        marks.push(
+          dot(ringed, { x: xKey, y: yKey, r: hot ? 12 : 10, fill: 'none', stroke: theme.foreground, strokeWidth: hot ? 3 : 1.5 }),
+        );
+      }
+    }
+    for (const anchor of ['start', 'end']) {
+      const part = labelRows.filter((r) => (r.mib > xMid ? 'end' : 'start') === anchor && r[yKey] != null);
+      if (part.length) {
+        marks.push(
+          // On the quality chart the tradeoff line climbs to the right, so labels sit off it: below-right or above-left.
+          text(part, { x: xKey, y: yKey, text: 'label', anchor, dx: anchor === 'start' ? 15 : -15, dy: yKey !== 'vmaf' ? 0 : anchor === 'start' ? 13 : -13, fill: theme.foreground, fontSize: 12, fontWeight: 600 }),
+        );
+      }
+    }
+    if (yKey === 'vmaf') {
       marks.push(
-        dot(
-          rows.filter((r) => r.encoder === enc),
-          { x: xKey, y: yKey, r: 6, fill: seriesColor(enc), stroke: theme.background, strokeWidth: 2 },
-        ),
+        text([{ x: Math.max(...rows.map((r) => r.mib)), y: floor, label: `Your floor ${fmtNum(floor, 1)}` }], {
+          x: 'x', y: 'y', text: 'label', anchor: 'end', dy: 11, fill: theme.foreground, fontSize: 12, fontWeight: 600,
+        }),
       );
     }
     const def = defineChart({
@@ -800,10 +870,11 @@ function renderLiveCharts() {
         placement: ['top', 'bottom'],
         offset: 18,
         content: (pts) => {
-          const d = pts[0]?.datum;
-          if (!d?.encoder) return { title: '', rows: [] };
+          const d = pts.find((pt) => pt.datum?.encoder)?.datum;
+          if (!d) return { title: '', rows: [] };
+          const pick = pickOf.get(configKey(d));
           return {
-            title: `${encoderName(d.encoder)} · ${d.effort || 'balanced'} · Q${d.quality}`,
+            title: `${pick ? `${pick.slots.map((slot) => slot.label).join(' + ')} · ` : ''}${encoderName(d.encoder)} · ${d.effort || 'balanced'} · Q${d.quality}`,
             color: seriesColor(d.encoder),
             rows: [
               { label: 'Lane', value: d.variant_label || d.variant },
@@ -823,6 +894,13 @@ function renderLiveCharts() {
       definition: def,
       height: 288,
       ariaLabel: `${yLabel} against ${xLabel} for ${plural(rows.length, 'measured trial')}. Select a point to refine it.`,
+      // Pointing at a pack preset on the chart lights up its card.
+      onFocusChange: (pt) => {
+        const key = pt?.datum?.encoder ? configKey(pt.datum) : null;
+        for (const card of $('pack-grid').querySelectorAll('.pack-card')) {
+          card.classList.toggle('is-focus', card.dataset.packKey === key);
+        }
+      },
       onSelect: (pt) => {
         const d = pt?.datum;
         if (!d?.encoder) return;
@@ -841,36 +919,65 @@ function renderLiveCharts() {
 }
 
 const DEPTH_ORDER = ['scout', 'quick', 'standard', 'thorough'];
+// TanStack Table owns sorting and the text filter; this file only draws the rows it returns.
 const TRIAL_COLS = [
-  ['encoder', 'Encoder'],
-  ['variant_label', 'Lane'],
-  ['sample', 'Scene'],
-  ['effort', 'Effort'],
-  ['quality', 'Quality', true],
-  ['vmaf', 'VMAF', true],
-  ['ssim', 'SSIM', true],
-  ['bytes', 'Size (MiB)', true],
-  ['encode_seconds', 'Encode (s)', true],
+  ['encoder', 'Encoder', (t) => `${encoderName(t.encoder)} ${t.encoder}`],
+  ['variant_label', 'Lane', (t) => t.variant_label || t.variant],
+  ['sample', 'Scene', (t) => t.sample],
+  ['effort', 'Effort', (t) => t.effort || 'balanced'],
+  ['quality', 'Quality', (t) => t.quality, true],
+  ['vmaf', 'VMAF', (t) => t.vmaf ?? undefined, true],
+  ['ssim', 'SSIM', (t) => t.ssim ?? undefined, true],
+  ['bytes', 'Size (MiB)', (t) => t.bytes / 1024 ** 2, true],
+  ['encode_seconds', 'Encode (s)', (t) => t.encode_seconds, true],
 ];
+const trialTable = constructTable({
+  features: tableFeatures({
+    coreReactivityFeature: storeReactivityBindings(),
+    rowSortingFeature,
+    columnFilteringFeature,
+    globalFilteringFeature,
+    sortedRowModel: createSortedRowModel(),
+    filteredRowModel: createFilteredRowModel(),
+    sortFns: { alphanumeric: sortFn_alphanumeric, text: sortFn_text },
+    filterFns: { includesString: filterFn_includesString },
+  }),
+  columns: TRIAL_COLS.map(([id, header, accessorFn, numeric]) => ({
+    id,
+    header,
+    accessorFn,
+    sortUndefined: 'last',
+    meta: { numeric: Boolean(numeric) },
+  })),
+  data: [],
+  getRowId: (trial) => trial.id,
+  globalFilterFn: 'includesString',
+  // The filter box searches the words, not the numbers.
+  getColumnCanGlobalFilter: (column) => !column.columnDef.meta.numeric,
+});
+let trialData = null;
 
 function renderTrials() {
-  const { key, dir } = state.trialSort;
-  const trials = [...(state.result?.trials || [])];
-  if (key) {
-    trials.sort((a, b) => {
-      const [x, y] = [a[key], b[key]];
-      if (x == null || y == null) return Number(x == null) - Number(y == null);
-      return (typeof x === 'number' ? x - y : String(x).localeCompare(String(y))) * dir;
-    });
+  const data = state.result?.trials || [];
+  // Hand over a new array only when the trials changed, so the table reuses its sorted rows.
+  if (data !== trialData) {
+    trialData = data;
+    trialTable.setOptions((old) => ({ ...old, data: [...data] }));
   }
+  const rows = trialTable.getRowModel().rows;
+  $('bench-trials-count').textContent =
+    rows.length === data.length ? plural(data.length, 'trial') : `${rows.length} of ${plural(data.length, 'trial')}`;
   $('bench-trials-head').innerHTML =
-    TRIAL_COLS.map(
-      ([k, label, numeric]) =>
-        `<th scope="col" class="${numeric ? 'num' : ''}" ${key === k ? `aria-sort="${dir > 0 ? 'ascending' : 'descending'}"` : ''}><button type="button" class="sort-btn" data-sort="${k}">${label}${key === k ? (dir > 0 ? ' ▲' : ' ▼') : ''}</button></th>`,
-    ).join('') + '<th scope="col" aria-label="Stills"></th>';
-  $('bench-trials-body').innerHTML = trials
-    .map(
-      (t) => `<tr>
+    trialTable
+      .getAllLeafColumns()
+      .map((column) => {
+        const sorted = column.getIsSorted();
+        return `<th scope="col" class="${column.columnDef.meta.numeric ? 'num' : ''}" ${sorted ? `aria-sort="${sorted === 'asc' ? 'ascending' : 'descending'}"` : ''}><button type="button" class="sort-btn" data-sort="${column.id}">${column.columnDef.header}${sorted ? (sorted === 'asc' ? ' ▲' : ' ▼') : ''}</button></th>`;
+      })
+      .join('') + '<th scope="col" aria-label="Stills"></th>';
+  $('bench-trials-body').innerHTML = rows.length
+    ? rows
+        .map(({ original: t }) => `<tr>
         <td><strong>${esc(encoderName(t.encoder))}</strong><code class="cell-id">${esc(t.encoder)}</code></td>
         <td>${esc(t.variant_label || t.variant)}</td>
         <td class="wrap">${esc(t.sample)}</td>
@@ -883,21 +990,168 @@ function renderTrials() {
         <td><div class="row" style="flex-wrap:nowrap;justify-content:flex-end">${
           t.cache_hit && t.cache_hit !== 'miss' ? '<span class="chip">Reused</span>' : ''
         }${t.vmaf != null ? `<button type="button" class="small" data-review-trial="${esc(t.id)}">Compare stills</button>` : '<span class="chip">XPSNR</span>'}</div></td>
-      </tr>`,
-    )
-    .join('');
+      </tr>`)
+        .join('')
+    : `<tr><td colspan="${TRIAL_COLS.length + 1}"><div class="empty">No trial matches this filter.</div></td></tr>`;
   $('bench-trials-body').querySelectorAll('[data-review-trial]').forEach((btn) => {
     btn.addEventListener('click', () => openReviewDialog(btn.dataset.reviewTrial));
   });
 }
 
+// Click sorts by one column; Shift+click adds a second sort.
 $('bench-trials-head').addEventListener('click', (event) => {
   const key = event.target.closest('[data-sort]')?.dataset.sort;
   if (!key) return;
-  state.trialSort = { key, dir: state.trialSort.key === key ? -state.trialSort.dir : 1 };
+  trialTable.getColumn(key).toggleSorting(undefined, event.shiftKey);
   renderTrials();
   $('bench-trials-head').querySelector(`[data-sort="${key}"]`)?.focus();
 });
+$('bench-trials-filter').addEventListener('input', (event) => {
+  trialTable.setGlobalFilter(event.target.value.trim());
+  renderTrials();
+});
+
+// A pack preset is one measured setting; two goals can land on the same one.
+const configKey = (o) => `${o.variant}|${o.encoder}|${o.effort || 'balanced'}|${o.quality}`;
+const shownFloor = () => state.floorPreview ?? Number(state.result?.preset_pack?.quality_floor ?? 93);
+
+function packGroups() {
+  const groups = new Map();
+  for (const slot of state.result?.preset_pack?.slots || []) {
+    const key = configKey(slot);
+    if (!groups.has(key)) groups.set(key, { key, slots: [] });
+    groups.get(key).slots.push(slot);
+  }
+  return [...groups.values()];
+}
+
+const icon = (paths) =>
+  `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+const ICONS = {
+  quality: icon('<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>'),
+  size: icon('<path d="M6 2h8l5 5v15H6z"/><path d="M14 2v5h5"/>'),
+  speed: icon('<circle cx="12" cy="13" r="8"/><path d="M12 9v4l3 2M9 2h6"/>'),
+  chip: icon('<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>'),
+  compare: icon('<path d="M12 3v18M3 6h6M3 18h6M15 6h6v12h-6"/>'),
+};
+
+// Size as a picture: the filled square is the encode, the dashed one the original, by area.
+const shrinkPicture = (kept) =>
+  `<span class="shrink" aria-hidden="true"><i style="--side:${Math.sqrt(Math.max(0, Math.min(1, kept))) * 100}%"></i></span>`;
+const shrinkText = (kept) => {
+  if (!(kept < 1)) return 'No saving';
+  const ratio = 1 / Math.max(kept, 1e-9);
+  return ratio >= 2 ? `${Number(ratio.toFixed(ratio >= 10 ? 0 : 1))}× smaller` : `${Math.round((1 - kept) * 100)}% smaller`;
+};
+const realtimeText = (rate) => `${fmtNum(1 / rate, 1 / rate >= 10 ? 0 : 1)}× real time`;
+// One spec line for a recipe, shared by pack and library cards.
+const specLine = (o) => `<div class="pack-spec">
+    <strong>${esc(encoderName(o.encoder))}</strong>
+    <span class="pack-hw">${ICONS.chip}${encoderKind(o.encoder)}</span>
+    <code>${esc(o.encoder)}</code> · ${esc(o.effort)} effort · Q${esc(o.quality)} · ${esc(chromaLabel(o.pixel_format))}
+  </div>`;
+
+// Preset Pack cards: a frame, then quality, size and speed as figure plus picture.
+function renderPack() {
+  const groups = packGroups();
+  const grid = $('pack-grid');
+  if (!groups.length) {
+    grid.innerHTML = '<div class="empty">The preset pack appears here as soon as the first trials finish.</div>';
+    return;
+  }
+  const floor = shownFloor();
+  const trials = state.result?.trials || [];
+  const low = Math.min(80, Math.floor(Math.min(floor, ...groups.map((g) => g.slots[0].vmaf))));
+  const onTrack = (vmaf) => Math.max(0, Math.min(100, ((vmaf - low) / (100 - low)) * 100));
+  const pace = (slot) =>
+    slot.encode_seconds_per_second > 0 ? 1 / slot.encode_seconds_per_second : 1 / Math.max(0.001, slot.encode_seconds);
+  const topPace = Math.max(...groups.map((g) => pace(g.slots[0])));
+
+  grid.innerHTML = groups
+    .map((g) => {
+      const slot = g.slots[0];
+      const ids = g.slots.map((each) => each.id);
+      const name = g.slots.map((each) => each.label).join(' + ');
+      const shot = trials
+        .filter((t) => configKey(t) === g.key && t.vmaf != null && String(t.preview || '').startsWith('data:image/'))
+        .sort((a, b) => a.vmaf - b.vmaf)[0];
+      const kept = slot.estimated_saving_percent != null ? 1 - slot.estimated_saving_percent / 100 : null;
+      const sizeText = kept == null ? '<span class="absent">unknown</span>' : shrinkText(kept);
+      return `<article class="pack-card ${g.slots.every((each) => each.met_tier) ? '' : 'fallback'}" data-pack-key="${esc(g.key)}">
+          ${
+            shot
+              ? `<button type="button" class="pack-thumb" data-review-trial="${esc(shot.id)}" aria-label="Compare ${esc(name)} with the original frame">
+                  <img src="${esc(shot.preview)}" alt="">
+                  <span>${ICONS.compare}Compare with original</span>
+                </button>`
+              : ''
+          }
+          <div class="stack-tight">
+            <h3><label class="check pack-pick">
+              <input type="checkbox" data-slot-ids="${esc(ids.join(','))}" ${ids.some((id) => state.selectedPackSlots.has(id)) ? 'checked' : ''}>
+              <span>${esc(name)}</span>
+            </label></h3>
+            <p class="pack-goal">${g.slots.map((each) => esc(each.description || '')).join('<br>')}</p>
+          </div>
+          <dl class="pack-metrics">
+            <div>
+              <dt>${ICONS.quality}Weakest VMAF</dt>
+              <dd><b class="pack-big">${esc(fmtNum(slot.vmaf))}</b>
+                <span class="track" aria-hidden="true"><i class="tick" style="left:${onTrack(floor)}%"></i><i class="dot" style="left:${onTrack(slot.vmaf)}%"></i></span>
+                <small>${slot.vmaf < floor ? 'Below' : 'At or above'} your floor of ${fmtNum(floor, 1)}</small>
+              </dd>
+            </div>
+            <div>
+              <dt>${ICONS.size}Size against the original</dt>
+              <dd class="with-picture">
+                ${kept == null ? '' : shrinkPicture(kept)}
+                <span><b>${sizeText}</b>${kept == null ? '' : `<small>${esc(slot.estimated_saving_percent)}% saved</small>`}</span>
+              </dd>
+            </div>
+            <div>
+              <dt>${ICONS.speed}Encode speed</dt>
+              <dd><b>${slot.encode_seconds_per_second > 0 ? realtimeText(slot.encode_seconds_per_second) : `${esc(fmtNum(slot.encode_seconds))} s`}</b>
+                <span class="track" aria-hidden="true"><i class="fill" style="width:${(pace(slot) / topPace) * 100}%"></i></span>
+                <small>${esc(fmtNum(slot.encode_seconds))} s for the sample scenes</small>
+              </dd>
+            </div>
+          </dl>
+          ${specLine(slot)}
+          <div class="pack-foot chips">
+            ${g.slots.map((each) => `<span class="chip ${each.met_tier ? 'ok' : 'warn'}">${each.met_tier ? '✓' : '!'} ${esc(each.note)}</span>`).join('')}
+            <span class="chip">${esc(slot.evidence_status)}</span>
+          </div>
+        </article>`;
+    })
+    .join('');
+
+  grid.querySelectorAll('[data-slot-ids]').forEach((input) => {
+    input.addEventListener('change', () => {
+      for (const id of input.dataset.slotIds.split(',')) {
+        if (input.checked) state.selectedPackSlots.add(id);
+        else state.selectedPackSlots.delete(id);
+      }
+      state.packSaved = false;
+      syncPackNote();
+      syncBench();
+    });
+  });
+  grid.querySelectorAll('[data-review-trial]').forEach((btn) => {
+    btn.addEventListener('click', () => openReviewDialog(btn.dataset.reviewTrial));
+  });
+  // Pointing at or tabbing into a card finds its point on both charts.
+  grid.querySelectorAll('.pack-card').forEach((card) => {
+    const point = (key) => {
+      if (state.hoverPack === key) return;
+      state.hoverPack = key;
+      renderLiveCharts();
+    };
+    card.addEventListener('pointerenter', () => point(card.dataset.packKey));
+    card.addEventListener('pointerleave', () => point(null));
+    card.addEventListener('focusin', () => point(card.dataset.packKey));
+    card.addEventListener('focusout', () => point(null));
+  });
+}
 
 function syncPackNote() {
   if (state.packSaved) return;
@@ -993,49 +1247,8 @@ function renderResults() {
     floorBar.hidden = true;
   }
 
-  const slots = pack.slots || [];
-  if (!slots.length) {
-    $('pack-grid').innerHTML = '<div class="empty">The preset pack appears here as soon as the first trials finish.</div>';
-  } else {
-    $('pack-grid').innerHTML = slots
-      .map(
-        (slot) => `<article class="pack-card ${slot.met_tier ? '' : 'fallback'}">
-          <div class="stack-tight">
-            <h3><label class="check pack-pick">
-              <input type="checkbox" data-slot-id="${esc(slot.id)}" ${state.selectedPackSlots.has(slot.id) ? 'checked' : ''}>
-              <span>${esc(slot.label)}</span>
-            </label></h3>
-            <p class="pack-goal">${esc(slot.description || '')}</p>
-          </div>
-          <dl class="pack-figure">
-            <dt>Weakest VMAF</dt>
-            <dd>${esc(fmtNum(slot.vmaf))}</dd>
-          </dl>
-          <dl class="pack-rows">
-            <div><dt>Space saved</dt><dd>${slot.estimated_saving_percent != null ? `${esc(slot.estimated_saving_percent)}%` : '<span class="absent">unknown</span>'}</dd></div>
-            <div><dt>Encode time</dt><dd>${esc(fmtNum(slot.encode_seconds))} s</dd></div>
-          </dl>
-          <div class="pack-spec">
-            <strong>${esc(encoderName(slot.encoder))}</strong>
-            <code>${esc(slot.encoder)}</code> · ${esc(slot.effort)} effort · Q${esc(slot.quality)} · ${esc(chromaLabel(slot.pixel_format))}
-          </div>
-          <div class="pack-foot chips">
-            <span class="chip ${slot.met_tier ? 'ok' : 'warn'}">${slot.met_tier ? '✓' : '!'} ${esc(slot.note)}</span>
-            <span class="chip">${esc(slot.evidence_status)}</span>
-          </div>
-        </article>`,
-      )
-      .join('');
-    $('pack-grid').querySelectorAll('[data-slot-id]').forEach((input) => {
-      input.addEventListener('change', () => {
-        if (input.checked) state.selectedPackSlots.add(input.dataset.slotId);
-        else state.selectedPackSlots.delete(input.dataset.slotId);
-        state.packSaved = false;
-        syncPackNote();
-        syncBench();
-      });
-    });
-  }
+  state.floorPreview = null;
+  renderPack();
 
   renderTrials();
   syncPackNote();
@@ -1155,6 +1368,10 @@ const calState = {
 
 $('quality-floor-range').addEventListener('input', (e) => {
   $('quality-floor-value').textContent = Number(e.target.value).toFixed(1);
+  // Preview only: the line and the cards follow the slider, Apply re-picks the pack.
+  state.floorPreview = Number(e.target.value);
+  renderPack();
+  renderLiveCharts();
 });
 
 async function applyFloorValue(floor, saveProfile = false) {
@@ -1354,17 +1571,26 @@ async function refreshLibrary() {
 function renderPresetCard(preset, allowDelete) {
   const status = String(preset.measurement_status ?? 'unknown');
   const [statusClass, glyph] = status === 'validated' ? ['ok', '✓'] : status.startsWith('unmeasured') || status === 'unknown' ? ['warn', '?'] : ['info', '○'];
+  // Measured presets show their figures; unmeasured starters keep their description.
+  const vmaf = preset.preset?.settings?.vmaf;
+  const bytesPerSecond = preset.preset?.evidence?.estimates?.video_bytes_per_second;
+  const stats = [
+    Number.isFinite(vmaf) && [ICONS.quality, 'weakest VMAF', fmtNum(vmaf)],
+    bytesPerSecond > 0 && [ICONS.size, 'Mbit/s', fmtNum((bytesPerSecond * 8) / 1e6, 1)],
+    preset.measured_rate > 0 && [ICONS.speed, 'real time', realtimeText(preset.measured_rate).split(' ')[0]],
+  ].filter(Boolean);
   return `<article class="preset-card">
     <div>
       <h3>${esc(preset.name)}</h3>
-      <p title="${esc(preset.description)}">${esc(preset.description)}</p>
+      ${stats.length ? '' : `<p>${esc(preset.description)}</p>`}
     </div>
+    ${
+      stats.length
+        ? `<dl class="preset-stats">${stats.map(([glyphSvg, label, value]) => `<div><dt>${glyphSvg}${label}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl>`
+        : ''
+    }
+    ${specLine(preset)}
     <div class="chips">
-      <span class="chip">${esc(codecOf(preset.encoder))}</span>
-      <span class="chip">${esc(encoderKind(preset.encoder))} · ${esc(encoderEngine(preset.encoder))} <code>${esc(preset.encoder)}</code></span>
-      <span class="chip">${esc(preset.effort)} effort</span>
-      <span class="chip">Q${esc(preset.quality)}</span>
-      <span class="chip">${esc(chromaLabel(preset.pixel_format))}</span>
       <span class="chip ${statusClass}">${glyph} ${esc(status.replaceAll('-', ' '))}</span>
     </div>
     <div class="row">
@@ -1406,6 +1632,22 @@ function renderLibrary() {
     });
   });
   syncArchivePresetDropdown();
+}
+
+// What the finished job bought: total size before and after, as a picture and a figure.
+function renderArchiveResult(records) {
+  const done = records.filter((r) => r.source_bytes > 0 && r.output_bytes > 0);
+  const box = $('archive-result');
+  box.hidden = !done.length;
+  if (!done.length) return;
+  const before = done.reduce((sum, r) => sum + r.source_bytes, 0);
+  const after = done.reduce((sum, r) => sum + r.output_bytes, 0);
+  const kept = after / before;
+  box.innerHTML = `${shrinkPicture(kept)}
+    <div>
+      <strong>${shrinkText(kept)}</strong>
+      <span class="note">${plural(done.length, 'clip')}: ${esc(fmtBytes(before))} → ${esc(fmtBytes(after))}.${kept < 1 ? ` ${esc(fmtBytes(before - after))} is freed only when you delete the originals.` : ''}</span>
+    </div>`;
 }
 
 function syncArchivePresetDropdown(selectedPath = null) {
@@ -1604,6 +1846,7 @@ $('archive-run-btn').addEventListener('click', async () => {
     $('archive-to-cleanup-btn').hidden = true;
     $('archive-progress-title').textContent = 'Archiving verified copies…';
     $('archive-log-box').textContent = '';
+    $('archive-result').hidden = true;
   } catch (err) {
     showToast(err.message);
   }
@@ -1832,6 +2075,7 @@ function connectEvents() {
         $('archive-stop-btn').hidden = true;
         $('archive-run-btn').disabled = false;
         $('archive-progress-title').textContent = `Archive ${event.status}`;
+        renderArchiveResult(event.records || []);
         if (event.output_root) {
           $('cleanup-output-input').value = event.output_root;
           $('archive-to-cleanup-btn').hidden = false;

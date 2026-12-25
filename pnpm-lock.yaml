@@ -11,6 +11,9 @@ importers:
       '@tanstack/charts':
         specifier: 1.5.0
         version: 1.5.0
+      '@tanstack/table-core':
+        specifier: 9.3.1
+        version: 9.3.1
     devDependencies:
       '@playwright/test':
         specifier: 1.65.1
@@ -225,6 +228,13 @@ packages:
         optional: true
       vue:
         optional: true
+
+  '@tanstack/store@0.11.3':
+    resolution: {integrity: sha512-/Mt3h2Qe67HmRMc5SJ+8jM2Fp7O4fBbwOlS0ujUvx34KgAvkvdLSHrJatv0PJG5fbvlDsACTawMMY4ptCpVI8w==}
+
+  '@tanstack/table-core@9.3.1':
+    resolution: {integrity: sha512-zQvlxSNi2qGM3L4jh85Z6hqMfdIR5qOfD9KHOU32nuKFJGN0RlJ7UvV1lsPb1fPVhpFYI0VP3jJGxLdLDpTKjQ==}
+    engines: {node: '>=20'}
 
   '@types/d3-force@3.0.10':
     resolution: {integrity: sha512-ZYeSaCF3p73RdOKcjj+swRlZfnYpK1EbaDiYICEEp5Q6sUiqFaFQ9qgoshp5CzIyyb/yD09kD9o2zEltCexlgw==}
@@ -498,6 +508,12 @@ snapshots:
       d3-shape: 3.2.0
       d3-zoom: 3.0.0
       tslib: 2.8.1
+
+  '@tanstack/store@0.11.3': {}
+
+  '@tanstack/table-core@9.3.1':
+    dependencies:
+      '@tanstack/store': 0.11.3
 
   '@types/d3-force@3.0.10': {}
 

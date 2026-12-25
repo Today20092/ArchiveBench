@@ -131,6 +131,20 @@ try {
     await page.locator('#bench-results-section').scrollIntoViewIfNeeded();
   }
 
+  // TanStack Table: the filter narrows the trials and a heading click sorts them.
+  const trialRows = page.locator('#bench-trials-body tr');
+  const allTrials = await trialRows.count();
+  await page.fill('#bench-trials-filter', 'no-such-encoder');
+  assert.match(await page.locator('#bench-trials-count').textContent(), /^0 of /);
+  await page.fill('#bench-trials-filter', 'x264');
+  assert.equal(await trialRows.count(), allTrials);
+  await page.fill('#bench-trials-filter', '');
+  // Numbers sort highest first on the first click.
+  await page.click('#bench-trials-head [data-sort="vmaf"]');
+  const sortedVmaf = (await page.locator('#bench-trials-body td:nth-child(6)').allTextContents()).map(Number);
+  assert.deepEqual(sortedVmaf, [...sortedVmaf].sort((x, y) => x - y).reverse());
+  assert.equal(await page.locator('#bench-trials-head th[aria-sort]').getAttribute('aria-sort'), 'descending');
+
   // Save Preset Pack to Library.
   await page.click('#save-pack-btn');
   await page.waitForFunction(() => document.getElementById('toast')?.textContent.includes('Saved '));
@@ -219,7 +233,11 @@ try {
     { timeout: 60000 },
   );
   await page.evaluate(() => window.scrollTo(0, 0));
+  // A finished job shows what it saved, not only a log.
+  assert.match(await page.locator('#archive-result').innerText(), /→/);
   await shot('desktop-dark-archive.png');
+  await page.locator('#archive-progress').scrollIntoViewIfNeeded();
+  await shot('desktop-dark-archive-result.png');
 
   // Separate Cleanup flow -> acceptance -> preview -> dialog Cancel focus safety.
   await page.click('#mode-cleanup-btn');
