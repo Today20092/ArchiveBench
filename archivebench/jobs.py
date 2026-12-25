@@ -777,9 +777,10 @@ def run_job(
     ffprobe: str = "ffprobe",
     stop_requested: Callable[[], bool] | None = None,
     accept_uncertain_suitability: bool = False,
+    log: Callable[..., None] = print,
 ) -> dict[str, Any]:
     job = json.loads(job_path.read_text(encoding="utf-8"))
-    print(
+    log(
         "Job preflight performs up to one frame per eligible file and, on incompatibility, up to four bundled alternative probes per file in temporary scratch (30-second limit per probe). This is compatibility checking; full archive encoding requires --execute.",
         flush=True,
     )
@@ -789,7 +790,7 @@ def run_job(
     plan["suitability"] = suitability_decision(job, plan, accept_uncertain_suitability)
     plan["summary"] = summarize(plan)
     encodes = plan["summary"]["encode"]["files"]
-    print(
+    log(
         summary_text(plan["summary"]) + "\n"
         f"Saved job: {job_path}\nSource: {job['source_root']}\nOutput: {job['output_root']}\n"
         f"Space planning allowance: {plan['estimates']['scratch_bytes']} bytes "
@@ -820,5 +821,6 @@ def run_job(
             job=job,
             plan=plan,
             stop_requested=stop_requested,
+            log=log,
         )
     return plan

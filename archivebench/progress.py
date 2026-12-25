@@ -16,6 +16,7 @@ def encode_progress(
     *,
     check_storage: Callable[[], None] | None = None,
     visible: bool = True,
+    log: Callable[..., None] = print,
     timeout: float = 86400,
 ) -> None:
     started = time.monotonic()
@@ -62,7 +63,7 @@ def encode_progress(
                     done = 0 if position == "N/A" else max(0, float(position) / 1e6)
                     ratio = min(1, done / duration) if duration > 0 else 0
                     eta = elapsed * (1 - ratio) / ratio if ratio > 0 else None
-                    print(
+                    log(
                         f"{ratio:.0%} | speed {state.get('speed', '?')} | elapsed {elapsed:.0f}s | remaining {eta:.0f}s"
                         if eta is not None
                         else "Starting encode...",
