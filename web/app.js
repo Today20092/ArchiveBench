@@ -41,10 +41,54 @@ const codecOf = (encoder) => {
   return 'AV1';
 };
 
-const seriesColor = (encoder) => {
-  const key = codecOf(encoder).toLowerCase().replace('.', '');
-  return getComputedStyle(document.documentElement).getPropertyValue(`--series-${key}`).trim() || '#73e0bd';
+const seriesVar = (encoder) => `--series-${codecOf(encoder).toLowerCase().replace('.', '')}`;
+const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const seriesColor = (encoder) => cssVar(seriesVar(encoder)) || cssVar('--fg');
+
+// Human names beside encoder IDs: "H.265 · NVIDIA NVENC" for hevc_nvenc.
+const HW_NAMES = {
+  nvenc: 'NVIDIA NVENC',
+  qsv: 'Intel Quick Sync',
+  amf: 'AMD AMF',
+  videotoolbox: 'Apple VideoToolbox',
+  vaapi: 'VA-API',
 };
+const SW_NAMES = {
+  libx264: 'x264',
+  libx265: 'x265',
+  libsvtav1: 'SVT-AV1',
+  'libaom-av1': 'libaom',
+  librav1e: 'rav1e',
+  'libvpx-vp9': 'libvpx',
+};
+const encoderEngine = (encoder) => HW_NAMES[encoder.split('_').pop()] || SW_NAMES[encoder] || encoder;
+const encoderKind = (encoder) => (HW_NAMES[encoder.split('_').pop()] ? 'GPU' : 'CPU');
+const encoderName = (encoder) => `${codecOf(encoder)} · ${encoderEngine(encoder)}`;
+
+// "yuv420p10le" -> "4:2:0 10-bit"; unknown formats are shown as they are.
+const chromaLabel = (pixFmt) => {
+  const fmt = String(pixFmt ?? '');
+  if (fmt === 'source') return 'source chroma and depth';
+  if (fmt.startsWith('p010')) return '4:2:0 10-bit';
+  if (fmt === 'nv12') return '4:2:0 8-bit';
+  const sub = /4(20|22|44)/.exec(fmt);
+  if (!sub) return fmt;
+  const bits = /p(\d\d)/.exec(fmt)?.[1] || '8';
+  return `4:${sub[1][0]}:${sub[1][1]} ${bits}-bit`;
+};
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+// One loud button per state: the step the person is on carries the accent.
+function setPrimary(id, on) {
+  $(id).classList.toggle('primary', on);
+}
+
+function setStepState(id, text) {
+  const el = $(id);
+  el.textContent = text;
+  el.hidden = !text;
+}
 
 const state = {
   depths: boot.depths || {},
@@ -73,6 +117,8 @@ const state = {
   fsCurrent: '',
   charts: {},
   toastTimer: null,
+  trialSort: { key: null, dir: 1 },
+  packSaved: false,
 };
 
 // Apply stored theme immediately.
@@ -86,6 +132,12 @@ const storedTheme = (() => {
 if (storedTheme === 'light') {
   document.documentElement.classList.add('light');
 }
+function syncThemeToggle() {
+  const next = document.documentElement.classList.contains('light') ? 'Dark' : 'Light';
+  $('theme-toggle').textContent = next;
+  $('theme-toggle').setAttribute('aria-label', `Switch to ${next.toLowerCase()} theme`);
+}
+syncThemeToggle();
 
 function showToast(message) {
   const el = $('toast');
@@ -100,7 +152,7 @@ function showToast(message) {
 function setStatus(message, isError = false) {
   const el = $('global-status');
   el.textContent = message;
-  el.className = isError ? 'note danger-text' : 'note';
+  el.className = isError ? 'status-line danger-text' : 'status-line';
 }
 
 async function apiGet(url) {
@@ -127,6 +179,11 @@ async function apiPost(url, body = {}) {
 // Accessible WAI-ARIA tabs with roving tabindex & Arrow/Home/End keys.
 const tabs = ['bench', 'library', 'archive'];
 function activateTab(name, focusTab = false) {
+  if ($(`tab-${name}`).getAttribute('aria-selected') !== 'true') {
+    // A new workspace starts at its top, without the previous one's status line.
+    window.scrollTo(0, 0);
+    setStatus('');
+  }
   for (const id of tabs) {
     const selected = id === name;
     const tab = $(`tab-${id}`);
@@ -178,6 +235,7 @@ $('theme-toggle').addEventListener('click', () => {
   } catch {
     // Ignore storage quota errors in private browsing.
   }
+  syncThemeToggle();
   if (state.result) renderLiveCharts();
 });
 
@@ -198,7 +256,7 @@ async function loadFs(path = '') {
     $('fs-select-current-btn').disabled = !data.path;
     const list = $('fs-list');
     if (!data.entries.length) {
-      list.innerHTML = '<div class="empty-state">No folders or video clips here.</div>';
+      list.innerHTML = '<p class="note" style="padding:16px 0">No folders or video clips here.</p>';
       return;
     }
     list.innerHTML = data.entries
@@ -208,7 +266,7 @@ async function loadFs(path = '') {
           <button type="button" class="linkish" data-fs-idx="${idx}">${entry.type === 'dir' ? '▸ ' : ''}${esc(entry.name)}</button>
           <div class="row">${meta}${
           entry.type === 'file'
-            ? `<button type="button" data-fs-pick="${idx}">Select</button>`
+            ? `<button type="button" class="small" data-fs-pick="${idx}">Select</button>`
             : ''
         }</div>
         </div>`;
@@ -245,21 +303,23 @@ $('fs-select-current-btn').addEventListener('click', () => {
   }
 });
 
-// Depth selector.
+// Depth selector: four steps of rising cost, drawn as a filling meter.
 function renderDepthGrid() {
   const descriptions = {
-    scout: 'Fast anchor scan · balanced effort · 1 scene',
-    quick: 'Anchors + 1-shot curve fit · 1 scene',
-    standard: 'Adds fast/compact effort + up to 3 scenes',
-    thorough: 'Full VMAF + SSIM + fresh holdout validation',
+    scout: 'A fast first look. Two anchor encodes per encoder on one scene.',
+    quick: 'Adds a fitted quality curve, so each goal gets a closer setting.',
+    standard: 'Adds fast and compact effort levels, on up to three scenes.',
+    thorough: 'Full VMAF and SSIM, checked on fresh footage it has not seen.',
   };
   const order = ['scout', 'quick', 'standard', 'thorough'];
   $('depth-grid').innerHTML = order
-    .map((key) => {
+    .map((key, idx) => {
       const cfg = state.depths[key] || { label: key, budget_minutes: 5 };
+      const meter = order.map((_, i) => `<i class="${i <= idx ? 'on' : ''}"></i>`).join('');
       return `<button type="button" class="depth-card" data-depth="${esc(key)}" aria-pressed="${state.selectedDepth === key}">
-        <strong>${esc(cfg.label)} · ~${esc(cfg.budget_minutes)} min</strong>
-        <span>${esc(descriptions[key] || '')}</span>
+        <span class="depth-meter" aria-hidden="true">${meter}</span>
+        <span class="depth-title">${esc(cfg.label)} <span>~${esc(cfg.budget_minutes)} min</span></span>
+        <span class="depth-desc">${esc(descriptions[key] || '')}</span>
       </button>`;
     })
     .join('');
@@ -269,8 +329,42 @@ function renderDepthGrid() {
       const cfg = state.depths[state.selectedDepth];
       if (cfg) $('bench-budget').value = String(cfg.budget_minutes);
       renderDepthGrid();
+      syncBench();
     });
   });
+}
+
+// Which button is loud, and the quiet one-line summary each finished step settles into.
+function syncBench() {
+  const ready = Boolean(state.matrix);
+  const hasPack = Boolean(state.result?.preset_pack?.slots?.length);
+  setPrimary('bench-load-btn', !ready && !hasPack);
+  setPrimary('bench-start-btn', ready && !hasPack);
+  setPrimary('save-pack-btn', hasPack && !state.packSaved);
+  $('pack-open-library-btn').hidden = !state.packSaved;
+
+  const scenes = state.scenes.filter((sc) => sc.enabled).length;
+  const lanes = state.matrix ? state.matrix.lanes.filter((l) => state.selectedLanes.has(l.id)).length : 0;
+  const encoders = state.selectedEncoders.size;
+  setStepState(
+    'bench-state-footage',
+    ready ? `✓ ${plural(state.matrix.clips.length, 'clip')} · ${scenes} of ${plural(state.scenes.length, 'scene')} ticked` : '',
+  );
+  setStepState('bench-state-matrix', ready ? `✓ ${plural(lanes, 'lane')} × ${plural(encoders, 'encoder')}` : '');
+  const depth = state.depths[state.selectedDepth]?.label || state.selectedDepth;
+  $('bench-plan-note').textContent = ready
+    ? `Will run ${plural(scenes, 'scene')} × ${plural(lanes, 'lane')} × ${plural(encoders, 'encoder')} at ${depth} depth, and stop when the budget runs out.`
+    : 'Inspect footage first; the benchmark needs at least one scene, lane and encoder.';
+  $('matrix-container').querySelectorAll('td[data-cell-lane]').forEach((td) => {
+    td.classList.toggle(
+      'will-run',
+      td.dataset.cellStatus !== 'unsupported' &&
+        state.selectedLanes.has(td.dataset.cellLane) &&
+        state.selectedEncoders.has(td.dataset.cellEnc),
+    );
+  });
+  const optIn = $('matrix-422-optin');
+  optIn.checked = state.selectedLanes.has('420-10-original');
 }
 
 // Workspace 1: Find Presets.
@@ -297,7 +391,7 @@ async function inspectFootage(probe = false) {
     }
     renderMatrix();
     renderClipsSummary();
-    setStatus(`Inspected ${matrix.clips.length} clip(s).`);
+    setStatus(`Inspected ${plural(matrix.clips.length, 'clip')}.`);
     if (!state.scenes.length) {
       await loadSuggestedScenes();
     }
@@ -319,7 +413,7 @@ async function loadSuggestedScenes() {
       enabled: idx === 0,
     }));
     renderScenes();
-    setStatus(`Suggested ${state.scenes.length} scene(s). Toggle scenes to include.`);
+    setStatus(`Suggested ${plural(state.scenes.length, 'scene')}. Tick the ones to include.`);
   } catch (err) {
     setStatus(err.message, true);
   }
@@ -327,41 +421,47 @@ async function loadSuggestedScenes() {
 
 function renderClipsSummary() {
   const box = $('bench-clips-summary');
-  if (!state.matrix?.clips?.length) {
-    box.innerHTML = '';
-    return;
-  }
-  const pills = state.matrix.clips.map(
-    (c) => `<span class="badge">${esc(c.name)} · ${esc(c.width)}×${esc(c.height)} · ${esc(c.pix_fmt)} · ${esc(fmtDur(c.duration))}</span>`,
-  );
-  box.innerHTML = `<div class="row">${pills.join('')}</div>`;
+  const clips = state.matrix?.clips || [];
+  box.hidden = !clips.length;
+  if (!clips.length) return;
+  const shown = clips.slice(0, 6);
+  box.innerHTML = `<div class="clip-list">${shown
+    .map(
+      (c) => `<div class="clip-row">
+        <strong class="grow">${esc(c.name)}</strong>
+        <span class="tabular">${esc(c.width)}×${esc(c.height)}</span>
+        <span class="tabular">${esc(fmtDur(c.duration))}</span>
+        <span class="chip">${esc(String(c.codec).toUpperCase())}</span>
+        <span class="chip ${c.is_422 ? 'warn' : ''}">${esc(chromaLabel(c.pix_fmt))}</span>
+      </div>`,
+    )
+    .join('')}</div>${
+    clips.length > shown.length ? `<p class="note" style="margin-top:8px">and ${clips.length - shown.length} more clips</p>` : ''
+  }`;
 }
 
 function renderScenes() {
   const grid = $('bench-scenes');
-  if (!state.scenes.length) {
-    grid.innerHTML = '';
-    return;
-  }
+  $('bench-scenes-block').hidden = !state.scenes.length;
   grid.innerHTML = state.scenes
     .map(
       (scene, idx) => `<article class="scene-card ${scene.enabled ? 'selected' : ''}">
         ${
           scene.thumbnail
-            ? `<img class="scene-thumb" src="${esc(scene.thumbnail)}" alt="Thumbnail for ${esc(scene.label)}">`
-            : '<div class="scene-thumb empty">No preview</div>'
+            ? `<img class="scene-thumb" src="${esc(scene.thumbnail)}" alt="Frame from ${esc(scene.label)}">`
+            : '<div class="scene-thumb none">No preview</div>'
         }
         <div class="scene-body">
-          <label class="check">
-            <input type="checkbox" data-scene-enable="${idx}" ${scene.enabled ? 'checked' : ''}>
-            <strong>${esc(scene.role)}</strong>
+          <label class="check scene-pick">
+            <span><input type="checkbox" data-scene-enable="${idx}" ${scene.enabled ? 'checked' : ''}>Include</span>
+            <span class="chip">${esc(scene.role)}</span>
           </label>
-          <span class="note">${esc(scene.label)}</span>
+          <p class="note scene-file">${esc(String(scene.path).split(/[\\/]/).pop())}</p>
           <div class="scene-inputs">
             <label class="field">Start (s)
               <input type="number" min="0" step="0.1" data-scene-start="${idx}" value="${esc(scene.start)}">
             </label>
-            <label class="field">Len (s)
+            <label class="field">Length (s)
               <input type="number" min="0.2" max="60" step="0.1" data-scene-len="${idx}" value="${esc(scene.seconds)}">
             </label>
           </div>
@@ -373,7 +473,8 @@ function renderScenes() {
   grid.querySelectorAll('[data-scene-enable]').forEach((input) => {
     input.addEventListener('change', () => {
       state.scenes[Number(input.dataset.sceneEnable)].enabled = input.checked;
-      renderScenes();
+      input.closest('.scene-card').classList.toggle('selected', input.checked);
+      syncBench();
     });
   });
   grid.querySelectorAll('[data-scene-start]').forEach((input) => {
@@ -386,21 +487,24 @@ function renderScenes() {
       state.scenes[Number(input.dataset.sceneLen)].seconds = Math.max(0.2, Math.min(60, Number(input.value) || 5));
     });
   });
+  syncBench();
 }
+
+const CELL_STATUS = {
+  verified: ['✓', 'Verified'],
+  candidate: ['○', 'Candidate'],
+  unsupported: ['–', 'Unsupported'],
+  unknown: ['?', 'Needs probe'],
+};
 
 function renderMatrix() {
   const m = state.matrix;
   if (!m) return;
-  const banner = $('matrix-422-banner');
-  if (m.has_422) {
-    banner.hidden = false;
-    banner.textContent =
-      '4:2:2 footage detected: GPU encoders and SVT-AV1 may be excluded in Match source. Opt into "10-bit 4:2:0 original" below to unlock hardware encoding explicitly.';
-  } else {
-    banner.hidden = true;
-  }
+  $('matrix-422-banner').hidden = !m.has_422;
+  $('matrix-toolbar').hidden = false;
 
-  const allEncoders = m.encoders;
+  // GPU columns first, then CPU, each under its own group heading.
+  const allEncoders = [...m.encoders].sort((a, b) => Number(b.hardware) - Number(a.hardware));
   const cellMap = new Map(m.cells.map((c) => [`${c.lane}::${c.encoder}`, c]));
   const encoders = state.matrixHideUnsupported
     ? allEncoders.filter((enc) => {
@@ -413,30 +517,30 @@ function renderMatrix() {
     : allEncoders;
   const hiddenCount = allEncoders.length - encoders.length;
   const filterBtn = $('matrix-filter-btn');
-  if (filterBtn) {
-    filterBtn.setAttribute('aria-pressed', String(state.matrixHideUnsupported));
-    filterBtn.textContent = state.matrixHideUnsupported && hiddenCount > 0
-      ? `Show all encoders (${allEncoders.length})`
-      : 'Hide unsupported / unprobed';
-  }
-  const statusBadge = (status) => {
-    if (status === 'verified') return '<span class="badge ok">Verified</span>';
-    if (status === 'candidate') return '<span class="badge info">Candidate</span>';
-    if (status === 'unsupported') return '<span class="badge danger">Unsupported</span>';
-    return '<span class="badge warn">Needs probe</span>';
-  };
+  filterBtn.setAttribute('aria-pressed', String(state.matrixHideUnsupported));
+  filterBtn.textContent = state.matrixHideUnsupported
+    ? `Show all ${allEncoders.length} encoders${hiddenCount > 0 ? ` (${hiddenCount} hidden)` : ''}`
+    : 'Show compatible encoders only';
+
+  const gpuCount = encoders.filter((enc) => enc.hardware).length;
+  const cpuCount = encoders.length - gpuCount;
+  const groupStart = (idx) => (gpuCount && idx === gpuCount ? 'group-start' : '');
 
   $('matrix-container').innerHTML = `<div class="table-wrap">
     <table class="matrix-table">
       <thead>
         <tr>
-          <th>Format lane</th>
+          <th class="lane-col" scope="col" rowspan="2">Format lane</th>
+          ${gpuCount ? `<th class="group-head" scope="colgroup" colspan="${gpuCount}"><span class="group-label">GPU · hardware encoders</span></th>` : ''}
+          ${cpuCount ? `<th class="group-head ${groupStart(gpuCount)}" scope="colgroup" colspan="${cpuCount}"><span class="group-label">CPU · software encoders</span></th>` : ''}
+        </tr>
+        <tr>
           ${encoders
             .map(
-              (enc) => `<th>
-                <label class="check">
+              (enc, idx) => `<th scope="col" class="${groupStart(idx)}">
+                <label class="enc-head">
                   <input type="checkbox" data-enc-toggle="${esc(enc.encoder)}" ${state.selectedEncoders.has(enc.encoder) ? 'checked' : ''}>
-                  <span>${esc(enc.encoder)}<br><span class="note">${enc.hardware ? 'GPU' : 'CPU'} · ${esc(enc.codec.toUpperCase())}</span></span>
+                  <span>${esc(encoderName(enc.encoder))}<code class="enc-id">${esc(enc.encoder)}</code></span>
                 </label>
               </th>`,
             )
@@ -447,16 +551,21 @@ function renderMatrix() {
         ${m.lanes
           .map(
             (lane) => `<tr>
-              <td>
+              <th class="lane-col" scope="row">
                 <label class="check">
                   <input type="checkbox" data-lane-toggle="${esc(lane.id)}" ${state.selectedLanes.has(lane.id) ? 'checked' : ''}>
-                  <span><strong>${esc(lane.label)}</strong>${lane.recommended_opt_in ? ' <span class="badge warn">Opt-in GPU</span>' : ''}<br><span class="note">${esc(lane.note)}</span></span>
+                  <span>
+                    <span class="lane-name">${esc(lane.label)}${lane.recommended_opt_in ? ' <span class="chip warn">Opt-in</span>' : ''}</span>
+                    <span class="lane-note">${esc(lane.note)}</span>
+                  </span>
                 </label>
-              </td>
+              </th>
               ${encoders
-                .map((enc) => {
+                .map((enc, idx) => {
                   const cell = cellMap.get(`${lane.id}::${enc.encoder}`);
-                  return `<td title="${esc(cell?.reason || '')}">${statusBadge(cell?.status || 'unknown')}</td>`;
+                  const status = CELL_STATUS[cell?.status] ? cell.status : 'unknown';
+                  const [glyph, label] = CELL_STATUS[status];
+                  return `<td class="${groupStart(idx)}" data-cell-lane="${esc(lane.id)}" data-cell-enc="${esc(enc.encoder)}" data-cell-status="${status}" title="${esc(cell?.reason || '')}"><span class="st ${status}"><b aria-hidden="true">${glyph}</b>${label}</span></td>`;
                 })
                 .join('')}
             </tr>`,
@@ -464,21 +573,35 @@ function renderMatrix() {
           .join('')}
       </tbody>
     </table>
-  </div>`;
+  </div>
+  <p class="note" style="margin-top:16px">Tinted cells are what the benchmark will run; unsupported pairs are skipped. Candidate means the driver tables say it should work; a quick probe turns it into Verified or Unsupported.</p>`;
 
   $('matrix-container').querySelectorAll('[data-lane-toggle]').forEach((input) => {
     input.addEventListener('change', () => {
       if (input.checked) state.selectedLanes.add(input.dataset.laneToggle);
       else state.selectedLanes.delete(input.dataset.laneToggle);
+      syncBench();
     });
   });
   $('matrix-container').querySelectorAll('[data-enc-toggle]').forEach((input) => {
     input.addEventListener('change', () => {
       if (input.checked) state.selectedEncoders.add(input.dataset.encToggle);
       else state.selectedEncoders.delete(input.dataset.encToggle);
+      syncBench();
     });
   });
+  syncBench();
 }
+
+// The 4:2:2 callout carries its own opt-in, mirrored onto the lane row.
+$('matrix-422-optin').addEventListener('change', (event) => {
+  const lane = '420-10-original';
+  if (event.target.checked) state.selectedLanes.add(lane);
+  else state.selectedLanes.delete(lane);
+  const rowBox = $('matrix-container').querySelector(`[data-lane-toggle="${lane}"]`);
+  if (rowBox) rowBox.checked = event.target.checked;
+  syncBench();
+});
 
 $('bench-browse-btn').addEventListener('click', () =>
   openFsDialog((picked) => {
@@ -544,6 +667,7 @@ async function startBenchmark(depthOverride = null, upgrade = false) {
     state.activeRunId = data.run_id;
     state.activeRunDir = data.run_dir;
     state.benchRunning = true;
+    state.packSaved = false;
     $('bench-start-btn').disabled = true;
     $('bench-stop-btn').hidden = false;
     $('bench-progress').hidden = false;
@@ -573,13 +697,26 @@ function renderLiveCharts() {
     mib: t.bytes / 1024 ** 2,
   }));
   if (!rows.length) return;
-  const style = getComputedStyle(document.documentElement);
   const theme = {
-    foreground: style.getPropertyValue('--fg').trim(),
-    background: style.getPropertyValue('--bg').trim(),
-    muted: style.getPropertyValue('--muted').trim(),
-    grid: style.getPropertyValue('--line').trim(),
+    foreground: cssVar('--fg'),
+    background: cssVar('--bg'),
+    muted: cssVar('--muted'),
+    grid: cssVar('--line'),
   };
+
+  // One legend for both plots: a swatch per codec, naming the encoders drawn in it.
+  const byCodec = new Map();
+  for (const enc of new Set(rows.map((r) => r.encoder))) {
+    byCodec.set(codecOf(enc), [...(byCodec.get(codecOf(enc)) || []), enc]);
+  }
+  $('live-legend').innerHTML =
+    [...byCodec]
+      .map(
+        ([codec, encs]) =>
+          `<span><i style="--swatch:var(${seriesVar(encs[0])})"></i>${esc(codec)} <code>${esc(encs.join(', '))}</code></span>`,
+      )
+      .join('') +
+    '<span><i class="line"></i>Best tradeoff line</span><span><i class="zone"></i>Better region</span>';
 
   for (const [id, xKey, yKey, xLabel, yLabel] of [
     ['live-time-chart', 'mib', 'encode_seconds', 'Size (MiB)', 'Encode time (s)'],
@@ -602,21 +739,21 @@ function renderLiveCharts() {
               y: chart.y + (yKey === 'vmaf' ? 0 : chart.height / 2),
               width: chart.width / 2,
               height: chart.height / 2,
-              style: { fill: 'var(--accent)', fillOpacity: 0.08 },
+              style: { fill: 'var(--accent)', fillOpacity: 0.1 },
             },
           ],
         }),
       })),
     ];
     if (frontier.length > 1) {
-      marks.push(lineY(frontier, { x: xKey, y: yKey, stroke: theme.foreground, strokeWidth: 1.2 }));
+      marks.push(lineY(frontier, { x: xKey, y: yKey, stroke: theme.muted, strokeWidth: 1.5 }));
     }
     const encs = [...new Set(rows.map((r) => r.encoder))];
     for (const enc of encs) {
       marks.push(
         dot(
           rows.filter((r) => r.encoder === enc),
-          { x: xKey, y: yKey, r: 6, fill: seriesColor(enc), stroke: theme.foreground, strokeWidth: 1 },
+          { x: xKey, y: yKey, r: 6, fill: seriesColor(enc), stroke: theme.background, strokeWidth: 2 },
         ),
       );
     }
@@ -635,7 +772,7 @@ function renderLiveCharts() {
           const d = pts[0]?.datum;
           if (!d?.encoder) return { title: '', rows: [] };
           return {
-            title: `${d.encoder} (${d.effort || 'balanced'}) Q${d.quality}`,
+            title: `${encoderName(d.encoder)} · ${d.effort || 'balanced'} · Q${d.quality}`,
             color: seriesColor(d.encoder),
             rows: [
               { label: 'Lane', value: d.variant_label || d.variant },
@@ -653,8 +790,8 @@ function renderLiveCharts() {
     });
     const chartOptions = {
       definition: def,
-      height: 280,
-      ariaLabel: `${yLabel} vs ${xLabel}`,
+      height: 288,
+      ariaLabel: `${yLabel} against ${xLabel} for ${plural(rows.length, 'measured trial')}. Select a point to refine it.`,
       onSelect: (pt) => {
         const d = pt?.datum;
         if (!d?.encoder) return;
@@ -672,6 +809,72 @@ function renderLiveCharts() {
   }
 }
 
+const DEPTH_ORDER = ['scout', 'quick', 'standard', 'thorough'];
+const TRIAL_COLS = [
+  ['encoder', 'Encoder'],
+  ['variant_label', 'Lane'],
+  ['sample', 'Scene'],
+  ['effort', 'Effort'],
+  ['quality', 'Quality', true],
+  ['vmaf', 'VMAF', true],
+  ['ssim', 'SSIM', true],
+  ['bytes', 'Size (MiB)', true],
+  ['encode_seconds', 'Encode (s)', true],
+];
+
+function renderTrials() {
+  const { key, dir } = state.trialSort;
+  const trials = [...(state.result?.trials || [])];
+  if (key) {
+    trials.sort((a, b) => {
+      const [x, y] = [a[key], b[key]];
+      if (x == null || y == null) return Number(x == null) - Number(y == null);
+      return (typeof x === 'number' ? x - y : String(x).localeCompare(String(y))) * dir;
+    });
+  }
+  $('bench-trials-head').innerHTML =
+    TRIAL_COLS.map(
+      ([k, label, numeric]) =>
+        `<th scope="col" class="${numeric ? 'num' : ''}" ${key === k ? `aria-sort="${dir > 0 ? 'ascending' : 'descending'}"` : ''}><button type="button" class="sort-btn" data-sort="${k}">${label}${key === k ? (dir > 0 ? ' ▲' : ' ▼') : ''}</button></th>`,
+    ).join('') + '<th scope="col" aria-label="Stills"></th>';
+  $('bench-trials-body').innerHTML = trials
+    .map(
+      (t) => `<tr>
+        <td><strong>${esc(encoderName(t.encoder))}</strong><code class="cell-id">${esc(t.encoder)}</code></td>
+        <td>${esc(t.variant_label || t.variant)}</td>
+        <td class="wrap">${esc(t.sample)}</td>
+        <td>${esc(t.effort || 'balanced')}</td>
+        <td class="num">${esc(t.quality)}</td>
+        <td class="num">${esc(fmtNum(t.vmaf))}</td>
+        <td class="num">${t.ssim != null ? esc(fmtNum(t.ssim, 4)) : '<span class="absent">—</span>'}</td>
+        <td class="num">${esc(fmtNum(t.bytes / 1024 ** 2))}</td>
+        <td class="num">${esc(fmtNum(t.encode_seconds))}</td>
+        <td><div class="row" style="flex-wrap:nowrap;justify-content:flex-end">${
+          t.cache_hit && t.cache_hit !== 'miss' ? '<span class="chip">Reused</span>' : ''
+        }<button type="button" class="small" data-review-trial="${esc(t.id)}">Compare stills</button></div></td>
+      </tr>`,
+    )
+    .join('');
+  $('bench-trials-body').querySelectorAll('[data-review-trial]').forEach((btn) => {
+    btn.addEventListener('click', () => openReviewDialog(btn.dataset.reviewTrial));
+  });
+}
+
+$('bench-trials-head').addEventListener('click', (event) => {
+  const key = event.target.closest('[data-sort]')?.dataset.sort;
+  if (!key) return;
+  state.trialSort = { key, dir: state.trialSort.key === key ? -state.trialSort.dir : 1 };
+  renderTrials();
+  $('bench-trials-head').querySelector(`[data-sort="${key}"]`)?.focus();
+});
+
+function syncPackNote() {
+  if (state.packSaved) return;
+  const slots = state.result?.preset_pack?.slots || [];
+  const ticked = slots.filter((slot) => state.selectedPackSlots.has(slot.id)).length;
+  $('save-pack-note').textContent = slots.length ? `${ticked} of ${slots.length} ticked` : '';
+}
+
 function renderResults() {
   const result = state.result;
   if (!result) return;
@@ -683,34 +886,63 @@ function renderResults() {
     link.hidden = false;
   }
   const trials = result.trials || [];
-  $('bench-results-meta').textContent = `Status: ${String(result.status).replaceAll('_', ' ')} · Depth: ${result.config?.depth || 'quick'} · ${trials.length} trial(s) · ${result.validation_status || 'measured starting points'}`;
+  const depth = result.config?.depth || 'quick';
+  $('bench-results-meta').textContent = `${plural(trials.length, 'trial')} at ${depth} depth · ${String(result.status).replaceAll('_', ' ')}. Validation: ${result.validation_status || 'measured starting points'}.`;
 
-  // Populate refine selectors.
-  const variants = [...new Set(trials.map((t) => t.variant))];
+  // Deeper levels only: the current depth and anything shallower are already done.
+  const current = DEPTH_ORDER.indexOf(depth);
+  for (const key of DEPTH_ORDER.slice(1)) {
+    const btn = $(`upgrade-${key}-btn`);
+    const cfg = state.depths[key];
+    btn.hidden = DEPTH_ORDER.indexOf(key) <= current;
+    btn.disabled = state.benchRunning;
+    if (cfg) btn.textContent = `${cfg.label} · ~${cfg.budget_minutes} min`;
+  }
+  $('upgrade-note').textContent =
+    current >= DEPTH_ORDER.length - 1
+      ? 'This run is already at the deepest level.'
+      : 'Adds measurements on top of this run. Finished encodes are reused.';
+
+  // Refine selectors keep whatever the person already chose.
+  const labels = new Map(trials.map((t) => [t.variant, t.variant_label || t.variant]));
   const encoders = [...new Set(trials.map((t) => t.encoder))];
-  $('refine-variant').innerHTML = variants.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
-  $('refine-encoder').innerHTML = encoders.map((e) => `<option value="${esc(e)}">${esc(e)}</option>`).join('');
+  const keep = [$('refine-variant').value, $('refine-encoder').value];
+  $('refine-variant').innerHTML = [...labels].map(([v, label]) => `<option value="${esc(v)}">${esc(label)}</option>`).join('');
+  $('refine-encoder').innerHTML = encoders.map((e) => `<option value="${esc(e)}">${esc(encoderName(e))} (${esc(e)})</option>`).join('');
+  if (labels.has(keep[0])) $('refine-variant').value = keep[0];
+  if (encoders.includes(keep[1])) $('refine-encoder').value = keep[1];
 
-  // Preset Pack cards.
+  // Preset Pack cards: one large figure, two supporting rows, then the recipe.
   const slots = result.preset_pack?.slots || [];
   if (!slots.length) {
-    $('pack-grid').innerHTML = '<div class="empty-state">Preset Pack appears once trials complete.</div>';
+    $('pack-grid').innerHTML = '<div class="empty">The preset pack appears here as soon as the first trials finish.</div>';
   } else {
     $('pack-grid').innerHTML = slots
       .map(
         (slot) => `<article class="pack-card ${slot.met_tier ? '' : 'fallback'}">
-          <div class="row" style="justify-content:space-between">
-            <label class="check">
+          <div class="stack-tight">
+            <h3><label class="check pack-pick">
               <input type="checkbox" data-slot-id="${esc(slot.id)}" ${state.selectedPackSlots.has(slot.id) ? 'checked' : ''}>
-              <strong>${esc(slot.label)}</strong>
-            </label>
-            <span class="badge ${slot.met_tier ? 'ok' : 'warn'}">${slot.met_tier ? `VMAF ≥ ${slot.target_vmaf}` : 'Fallback'}</span>
+              <span>${esc(slot.label)}</span>
+            </label></h3>
+            <p class="pack-goal">${esc(slot.description || '')}</p>
           </div>
-          <div class="note">${esc(slot.encoder)} · ${esc(slot.effort)} · Q${esc(slot.quality)} · ${esc(slot.pixel_format)}</div>
-          <div class="pack-metric-row"><span>Weakest VMAF</span><strong>${esc(fmtNum(slot.vmaf))}</strong></div>
-          <div class="pack-metric-row"><span>Est. saving</span><strong>${slot.estimated_saving_percent != null ? `${esc(slot.estimated_saving_percent)}%` : 'n/a'}</strong></div>
-          <div class="pack-metric-row"><span>Encode time</span><strong>${esc(fmtNum(slot.encode_seconds))} s</strong></div>
-          <div class="note">${esc(slot.evidence_status)} · ${esc(slot.note)}</div>
+          <dl class="pack-figure">
+            <dt>Weakest VMAF</dt>
+            <dd>${esc(fmtNum(slot.vmaf))}</dd>
+          </dl>
+          <dl class="pack-rows">
+            <div><dt>Space saved</dt><dd>${slot.estimated_saving_percent != null ? `${esc(slot.estimated_saving_percent)}%` : '<span class="absent">unknown</span>'}</dd></div>
+            <div><dt>Encode time</dt><dd>${esc(fmtNum(slot.encode_seconds))} s</dd></div>
+          </dl>
+          <div class="pack-spec">
+            <strong>${esc(encoderName(slot.encoder))}</strong>
+            <code>${esc(slot.encoder)}</code> · ${esc(slot.effort)} effort · Q${esc(slot.quality)} · ${esc(chromaLabel(slot.pixel_format))}
+          </div>
+          <div class="pack-foot chips">
+            <span class="chip ${slot.met_tier ? 'ok' : 'warn'}">${slot.met_tier ? '✓' : '!'} ${esc(slot.note)}</span>
+            <span class="chip">${esc(slot.evidence_status)}</span>
+          </div>
         </article>`,
       )
       .join('');
@@ -718,34 +950,20 @@ function renderResults() {
       input.addEventListener('change', () => {
         if (input.checked) state.selectedPackSlots.add(input.dataset.slotId);
         else state.selectedPackSlots.delete(input.dataset.slotId);
+        state.packSaved = false;
+        syncPackNote();
+        syncBench();
       });
     });
   }
 
-  // Trials table.
-  $('bench-trials-body').innerHTML = trials
-    .map(
-      (t) => `<tr>
-        <td>${esc(t.variant_label || t.variant)}</td>
-        <td>${esc(t.sample)}</td>
-        <td>${esc(t.encoder)}</td>
-        <td>${esc(t.effort || 'balanced')}</td>
-        <td class="num">${esc(t.quality)}</td>
-        <td class="num">${esc(fmtNum(t.vmaf))}</td>
-        <td class="num">${t.ssim != null ? esc(fmtNum(t.ssim, 4)) : '—'}</td>
-        <td class="num">${esc(fmtNum(t.bytes / 1024 ** 2))}</td>
-        <td class="num">${esc(fmtNum(t.encode_seconds))}</td>
-        <td><span class="badge">${esc(t.cache_hit || 'miss')}</span></td>
-        <td><button type="button" data-review-trial="${esc(t.id)}">Inspect stills</button></td>
-      </tr>`,
-    )
-    .join('');
-  $('bench-trials-body').querySelectorAll('[data-review-trial]').forEach((btn) => {
-    btn.addEventListener('click', () => openReviewDialog(btn.dataset.reviewTrial));
-  });
-
+  renderTrials();
+  syncPackNote();
+  syncBench();
   renderLiveCharts();
 }
+
+$('pack-open-library-btn').addEventListener('click', () => activateTab('library', true));
 
 $('save-pack-btn').addEventListener('click', async () => {
   const slots = [...state.selectedPackSlots];
@@ -760,7 +978,10 @@ $('save-pack-btn').addEventListener('click', async () => {
     });
     state.library = res.library;
     renderLibrary();
-    showToast(`Saved ${res.saved.length} preset(s) to library.`);
+    state.packSaved = true;
+    $('save-pack-note').textContent = `Saved ${plural(res.saved.length, 'preset')} to your library.`;
+    syncBench();
+    showToast(`Saved ${plural(res.saved.length, 'preset')} to library.`);
   } catch (err) {
     showToast(err.message);
   }
@@ -785,6 +1006,7 @@ $('refine-btn').addEventListener('click', async () => {
     });
     state.activeRunId = res.run_id;
     state.result = res.result;
+    state.packSaved = false;
     renderResults();
     showToast(res.note || `Added Q${res.quality} measurement.`);
   } catch (err) {
@@ -810,12 +1032,12 @@ async function openReviewDialog(trialId) {
         <img src="${esc(moment.encoded_url)}" alt="Encoded frame">
         <img class="wipe-orig" id="modal-wipe-orig" src="${esc(moment.original_url)}" alt="Original frame">
       </div>
-      <label class="field" style="margin-top:10px">Original / Encoded divider
+      <label class="field">Drag to wipe between original (left) and encoded (right)
         <input id="modal-wipe-range" type="range" min="0" max="100" value="50">
       </label>
-      <div class="row" style="margin-top:12px">
+      <div class="dialog-actions">
+        <button type="button" id="review-reject-btn">Record visual reject</button>
         <button type="button" id="review-accept-btn" class="primary">Record visual accept</button>
-        <button type="button" id="review-reject-btn" class="danger">Record visual reject</button>
       </div>`;
     $('modal-wipe-range').addEventListener('input', (e) => {
       $('modal-wipe-orig').style.clipPath = `inset(0 ${100 - Number(e.target.value)}% 0 0)`;
@@ -847,24 +1069,26 @@ async function refreshLibrary() {
 }
 
 function renderPresetCard(preset, allowDelete) {
+  const status = String(preset.measurement_status ?? 'unknown');
+  const [statusClass, glyph] = status === 'validated' ? ['ok', '✓'] : status.startsWith('unmeasured') || status === 'unknown' ? ['warn', '?'] : ['info', '○'];
   return `<article class="preset-card">
     <div>
-      <strong>${esc(preset.name)}</strong>
-      <p class="note">${esc(preset.description)}</p>
+      <h3>${esc(preset.name)}</h3>
+      <p title="${esc(preset.description)}">${esc(preset.description)}</p>
     </div>
-    <div class="preset-meta">
-      <span class="badge">${esc(preset.encoder)}</span>
-      <span class="badge">${esc(preset.hardware)}</span>
-      <span class="badge">${esc(preset.effort)}</span>
-      <span class="badge">Q${esc(preset.quality)}</span>
-      <span class="badge">${esc(preset.pixel_format)}</span>
-      <span class="badge ${preset.measurement_status === 'validated' ? 'ok' : 'warn'}">${esc(preset.measurement_status)}</span>
+    <div class="chips">
+      <span class="chip">${esc(codecOf(preset.encoder))}</span>
+      <span class="chip">${esc(encoderKind(preset.encoder))} · ${esc(encoderEngine(preset.encoder))} <code>${esc(preset.encoder)}</code></span>
+      <span class="chip">${esc(preset.effort)} effort</span>
+      <span class="chip">Q${esc(preset.quality)}</span>
+      <span class="chip">${esc(chromaLabel(preset.pixel_format))}</span>
+      <span class="chip ${statusClass}">${glyph} ${esc(status.replaceAll('-', ' '))}</span>
     </div>
     <div class="row">
-      <button type="button" class="primary" data-use-preset="${esc(preset.path)}">Use for Archive →</button>
+      <button type="button" class="tonal" data-use-preset="${esc(preset.path)}">Use for Archive →</button>
       ${
         allowDelete
-          ? `<button type="button" class="ghost" data-del-preset="${esc(preset.path)}" data-del-name="${esc(preset.name)}">Delete</button>`
+          ? `<button type="button" class="quiet" data-del-preset="${esc(preset.path)}" data-del-name="${esc(preset.name)}">Delete…</button>`
           : ''
       }
     </div>
@@ -872,14 +1096,18 @@ function renderPresetCard(preset, allowDelete) {
 }
 
 function renderLibrary() {
-  $('library-dir-note').textContent = `Library folder: ${state.library.preset_directory}`;
+  $('library-dir-note').textContent = `Folder: ${state.library.preset_directory}`;
   $('user-presets-grid').innerHTML = state.library.user.length
     ? state.library.user.map((p) => renderPresetCard(p, true)).join('')
-    : '<div class="empty-state">No saved user presets yet. Run a benchmark in Find Presets or import a JSON file.</div>';
+    : `<div class="empty stack" style="grid-column:1 / -1">
+        <p>No saved presets yet. Measure your own footage to get a pack of four, or import a preset JSON file.</p>
+        <div><button type="button" class="primary" data-go-bench>Find presets</button></div>
+      </div>`;
   $('starter-presets-grid').innerHTML = state.library.starters
     .map((p) => renderPresetCard(p, false))
     .join('');
 
+  $('user-presets-grid').querySelector('[data-go-bench]')?.addEventListener('click', () => activateTab('bench', true));
   document.querySelectorAll('[data-use-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
       syncArchivePresetDropdown(btn.dataset.usePreset);
@@ -890,7 +1118,7 @@ function renderLibrary() {
   document.querySelectorAll('[data-del-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.pendingDeletePreset = btn.dataset.delPreset;
-      $('confirm-preset-summary').textContent = `Delete "${btn.dataset.delName}" from your preset library?`;
+      $('confirm-preset-summary').textContent = `"${btn.dataset.delName}" will be removed from your preset library. Archives already made with it are not affected.`;
       $('confirm-preset-dialog').showModal();
     });
   });
@@ -900,13 +1128,17 @@ function renderLibrary() {
 function syncArchivePresetDropdown(selectedPath = null) {
   const select = $('archive-preset-select');
   const current = selectedPath || select.value;
-  const all = [...state.library.user, ...state.library.starters];
-  select.innerHTML = all
-    .map(
-      (p) =>
-        `<option value="${esc(p.path)}" ${p.path === current ? 'selected' : ''}>${esc(p.source === 'user' ? '[Saved]' : '[Starter]')} ${esc(p.name)} (${esc(p.encoder)} Q${esc(p.quality)})</option>`,
-    )
-    .join('');
+  const group = (label, presets) =>
+    presets.length
+      ? `<optgroup label="${label}">${presets
+          .map(
+            (p) =>
+              `<option value="${esc(p.path)}" ${p.path === current ? 'selected' : ''}>${esc(p.name)} (${esc(p.encoder)} Q${esc(p.quality)})</option>`,
+          )
+          .join('')}</optgroup>`
+      : '';
+  select.innerHTML =
+    group('Your saved presets', state.library.user) + group('Built-in starters (unmeasured)', state.library.starters);
 }
 
 $('library-refresh-btn').addEventListener('click', () => refreshLibrary().catch((e) => showToast(e.message)));
@@ -971,23 +1203,36 @@ async function scanArchive() {
   }
 }
 
+// The accent follows the archive pipeline: scan, then preflight, then run.
+function syncArchive() {
+  const scanned = Boolean(state.archiveScan?.files?.length);
+  const preflighted = Boolean(state.archivePreflight);
+  setPrimary('archive-scan-btn', !scanned);
+  setPrimary('archive-preflight-btn', scanned && !preflighted);
+  const gated = !$('archive-suitability-box').hidden && !$('archive-accept-suitability').checked;
+  $('archive-run-hint').hidden = !gated;
+}
+
 function renderArchiveFiles() {
   const scan = state.archiveScan;
   const wrap = $('archive-files-wrap');
   if (!scan?.files?.length) {
-    wrap.innerHTML = '<div class="empty-state">No eligible clips found.</div>';
+    wrap.innerHTML = '<div class="empty">No video clips found there. Check the path, or browse to the folder.</div>';
+    setStepState('archive-state-scan', '');
+    syncArchive();
     return;
   }
-  wrap.innerHTML = `<p class="note">${scan.files.length} clip(s) · ${esc(fmtBytes(scan.total_bytes))} · ${esc(fmtDur(scan.total_duration))}${scan.estimated_label ? ` · est. encode ${esc(scan.estimated_label)}` : ''}</p>
+  setStepState('archive-state-scan', `✓ ${plural(scan.files.length, 'clip')} · ${fmtBytes(scan.total_bytes)}`);
+  wrap.innerHTML = `<p class="note tabular">${plural(scan.files.length, 'clip')} · ${esc(fmtBytes(scan.total_bytes))} · ${esc(fmtDur(scan.total_duration))}${scan.estimated_label ? ` · estimated encode ${esc(scan.estimated_label)}` : ''}</p>
     <div class="table-wrap" style="margin-top:8px">
       <table>
-        <thead><tr><th>Include</th><th>Clip</th><th class="num">Size</th><th class="num">Duration</th></tr></thead>
+        <thead><tr><th scope="col" class="col-pick">Include</th><th scope="col">Clip</th><th scope="col" class="num">Size</th><th scope="col" class="num">Duration</th></tr></thead>
         <tbody>
           ${scan.files
             .map(
               (f, idx) => `<tr>
                 <td><input type="checkbox" data-arch-idx="${idx}" ${state.archiveSelected.has(f.relative) ? 'checked' : ''} aria-label="Include ${esc(f.relative)}"></td>
-                <td>${esc(f.relative)}</td>
+                <td class="wrap">${esc(f.relative)}</td>
                 <td class="num">${esc(fmtBytes(f.size_bytes))}</td>
                 <td class="num">${esc(fmtDur(f.duration))}</td>
               </tr>`,
@@ -1003,6 +1248,7 @@ function renderArchiveFiles() {
       else state.archiveSelected.delete(rel);
     });
   });
+  syncArchive();
 }
 
 $('archive-preflight-btn').addEventListener('click', async () => {
@@ -1030,17 +1276,19 @@ $('archive-preflight-btn').addEventListener('click', async () => {
     const needSuitability = res.suitability?.status === 'acceptance-required';
     $('archive-suitability-box').hidden = !needSuitability;
     $('archive-run-btn').disabled = needSuitability;
-    $('archive-preflight-summary').textContent = `Job saved at ${res.job_path}. Ready to encode: ${res.summary?.encode?.files ?? 0}; keep original: ${res.summary?.keep?.files ?? 0}.`;
+    $('archive-preflight-summary').textContent = `${res.summary?.encode?.files ?? 0} to encode, ${res.summary?.keep?.files ?? 0} kept as original. Nothing has been encoded yet.`;
+    $('archive-preflight-job').textContent = `Job saved at ${res.job_path}`;
     $('archive-preflight-body').innerHTML = (res.files || [])
       .map(
         (f) => `<tr>
-          <td>${esc(f.relative)}</td>
-          <td><span class="badge ${f.action === 'encode' ? 'ok' : 'warn'}">${esc(f.action)}</span></td>
-          <td>${esc(f.compatibility || (f.gaps || []).join('; '))}</td>
+          <td class="wrap">${esc(f.relative)}</td>
+          <td><span class="chip ${f.action === 'encode' ? '' : 'warn'}">${f.action === 'encode' ? '' : '! '}${esc(f.action)}</span></td>
+          <td class="wrap">${esc(f.compatibility || (f.gaps || []).join('; '))}</td>
           <td class="num">${f.estimates?.encode_seconds != null ? esc(fmtDur(f.estimates.encode_seconds)) : '—'}</td>
         </tr>`,
       )
       .join('');
+    syncArchive();
     setStatus('Preflight complete.');
   } catch (err) {
     setStatus(err.message, true);
@@ -1050,6 +1298,12 @@ $('archive-preflight-btn').addEventListener('click', async () => {
 
 $('archive-accept-suitability').addEventListener('change', (e) => {
   $('archive-run-btn').disabled = !e.target.checked;
+  syncArchive();
+});
+
+$('archive-to-cleanup-btn').addEventListener('click', () => {
+  setArchiveSubmode('cleanup');
+  inspectCleanup();
 });
 
 $('archive-run-btn').addEventListener('click', async () => {
@@ -1063,6 +1317,7 @@ $('archive-run-btn').addEventListener('click', async () => {
     $('archive-run-btn').disabled = true;
     $('archive-stop-btn').hidden = false;
     $('archive-progress').hidden = false;
+    $('archive-to-cleanup-btn').hidden = true;
     $('archive-progress-title').textContent = 'Archiving verified copies…';
     $('archive-log-box').textContent = '';
   } catch (err) {
@@ -1090,7 +1345,6 @@ async function inspectCleanup() {
   if (!outputRoot) return;
   try {
     const data = await apiPost('/api/cleanup/inspect', { output_root: outputRoot });
-    state.cleanupInspection = data;
     renderCleanupState(data);
     $('cleanup-accept-card').hidden = !data.mapping.length;
   } catch (err) {
@@ -1098,23 +1352,37 @@ async function inspectCleanup() {
   }
 }
 
+function syncCleanup() {
+  const inspection = state.cleanupInspection;
+  const eligible = inspection?.eligible?.length || 0;
+  setPrimary('cleanup-inspect-btn', !inspection);
+  setPrimary('accept-submit-btn', Boolean(inspection) && !eligible);
+  setPrimary('cleanup-preview-btn', eligible > 0 && !state.cleanupPreview?.eligible?.length);
+}
+
 function renderCleanupState(data) {
+  state.cleanupInspection = data;
   const att = data.attestations || {};
-  const statusPill = (kind) => {
+  const tile = (kind) => {
     const rec = att[kind];
-    if (!rec || rec.binding !== data.binding) return `<span class="badge">${esc(kind)}: none</span>`;
-    return `<span class="badge ${rec.decision === 'accept' ? 'ok' : 'danger'}">${esc(kind)}: ${esc(rec.decision)}</span>`;
+    const current = rec && rec.binding === data.binding;
+    const [cls, text] = !current ? ['', '○ Not recorded'] : rec.decision === 'accept' ? ['ok', '✓ Accepted'] : ['danger', '✕ Rejected'];
+    return `<div class="accept-tile">
+      <dt>${esc(kind)}</dt>
+      <dd><span class="chip ${cls}">${text}</span>${current && rec.reviewer ? `<span class="note" style="display:block;margin-top:8px">by ${esc(rec.reviewer)}</span>` : ''}</dd>
+    </div>`;
   };
-  $('cleanup-state-box').innerHTML = `
-    <div class="row" style="margin-bottom:8px">
-      ${statusPill('visual')}
-      ${statusPill('editor')}
-      ${statusPill('quality-tradeoff')}
-      <span class="badge info">${data.eligible.length} eligible for deletion</span>
-    </div>
-    <p class="note">Verified mappings: ${data.mapping.length}. ${esc(data.caveat || '')}</p>
-    ${data.gaps.length ? `<div class="banner" style="margin-top:8px">${data.gaps.map(esc).join('<br>')}</div>` : ''}
-  `;
+  $('cleanup-state-box').innerHTML = `<div class="stack">
+    <dl class="accept-grid">
+      ${tile('visual')}
+      ${tile('editor')}
+      ${tile('quality-tradeoff')}
+      <div class="accept-tile count"><dt>Eligible for deletion</dt><dd>${data.eligible.length}</dd></div>
+    </dl>
+    <p class="note">${plural(data.mapping.length, 'verified archive copy').replace('copys', 'copies')}. ${esc(data.caveat || '')}</p>
+    ${data.gaps.length ? `<div class="callout"><strong>Preservation gaps: keep the originals</strong>${data.gaps.map((gap) => `<p>${esc(gap)}</p>`).join('')}</div>` : ''}
+  </div>`;
+  syncCleanup();
 }
 
 $('accept-submit-btn').addEventListener('click', async () => {
@@ -1129,7 +1397,6 @@ $('accept-submit-btn').addEventListener('click', async () => {
       project_copy: $('accept-project-copy').value.trim(),
       note: $('accept-note').value.trim(),
     });
-    state.cleanupInspection = data.inspection;
     renderCleanupState(data.inspection);
     showToast('Acceptance decision recorded.');
   } catch (err) {
@@ -1145,21 +1412,23 @@ async function previewCleanup() {
     state.cleanupPreview = data;
     state.cleanupSelected = new Set();
     $('cleanup-preview-card').hidden = false;
-    $('cleanup-preview-meta').textContent = `${data.eligible.length} eligible original(s) (${fmtBytes(data.total_source_bytes)}). Select items explicitly before confirming deletion.`;
+    $('cleanup-preview-meta').textContent = `${plural(data.eligible.length, 'original')} eligible, ${fmtBytes(data.total_source_bytes)} in total. Tick the ones to delete; nothing is ticked for you.`;
     $('cleanup-open-dialog-btn').disabled = true;
+    $('cleanup-selected-note').textContent = 'Nothing selected.';
+    syncCleanup();
     if (!data.eligible.length) {
-      $('cleanup-eligible-list').innerHTML = '<div class="empty-state">No originals are currently eligible for deletion. Record required acceptance first.</div>';
+      $('cleanup-eligible-list').innerHTML = '<div class="empty">Nothing is eligible yet. Record the required acceptance above, then preview again.</div>';
       return;
     }
     $('cleanup-eligible-list').innerHTML = `<table>
-      <thead><tr><th>Delete</th><th>Original</th><th>Verified archive</th><th class="num">Reclaim</th></tr></thead>
+      <thead><tr><th scope="col" class="col-pick">Delete</th><th scope="col">Original</th><th scope="col">Verified archive copy</th><th scope="col" class="num">Reclaim</th></tr></thead>
       <tbody>
         ${data.eligible
           .map(
             (item, idx) => `<tr>
               <td><input type="checkbox" data-clean-idx="${idx}" aria-label="Select ${esc(item.source)} for deletion"></td>
-              <td>${esc(item.source)}</td>
-              <td>${esc(item.output)}</td>
+              <td class="wrap">${esc(item.source)}</td>
+              <td class="wrap">${esc(item.output)}</td>
               <td class="num">${esc(fmtBytes(item.source_bytes))}</td>
             </tr>`,
           )
@@ -1172,6 +1441,12 @@ async function previewCleanup() {
         if (input.checked) state.cleanupSelected.add(src);
         else state.cleanupSelected.delete(src);
         $('cleanup-open-dialog-btn').disabled = state.cleanupSelected.size === 0;
+        const bytes = data.eligible
+          .filter((item) => state.cleanupSelected.has(item.source))
+          .reduce((sum, item) => sum + item.source_bytes, 0);
+        $('cleanup-selected-note').textContent = state.cleanupSelected.size
+          ? `${state.cleanupSelected.size} selected · ${fmtBytes(bytes)} to reclaim`
+          : 'Nothing selected.';
       });
     });
   } catch (err) {
@@ -1184,7 +1459,7 @@ $('cleanup-open-dialog-btn').addEventListener('click', () => {
   const totalBytes = state.cleanupPreview.eligible
     .filter((item) => state.cleanupSelected.has(item.source))
     .reduce((sum, item) => sum + item.source_bytes, 0);
-  $('confirm-delete-summary').textContent = `This will permanently delete ${state.cleanupSelected.size} original file(s), reclaiming ${fmtBytes(totalBytes)}. Verified archive copies remain intact.`;
+  $('confirm-delete-summary').textContent = `This will permanently delete ${plural(state.cleanupSelected.size, 'original file')}, reclaiming ${fmtBytes(totalBytes)}. The verified archive copies stay.`;
   $('confirm-delete-binding').textContent = state.cleanupPreview.binding.slice(0, 16);
   $('confirm-delete-input').value = '';
   $('confirm-delete-execute').disabled = true;
@@ -1218,12 +1493,12 @@ $('confirm-delete-execute').addEventListener('click', async () => {
 function connectEvents() {
   const source = new EventSource('/api/events');
   source.onopen = () => {
-    $('conn-badge').textContent = 'Connected';
-    $('conn-badge').className = 'badge ok';
+    $('conn-text').textContent = 'Connected';
+    $('conn-badge').dataset.state = 'ok';
   };
   source.onerror = () => {
-    $('conn-badge').textContent = 'Reconnecting…';
-    $('conn-badge').className = 'badge warn';
+    $('conn-text').textContent = 'Reconnecting…';
+    $('conn-badge').dataset.state = 'warn';
   };
   source.onmessage = (msg) => {
     try {
@@ -1232,8 +1507,8 @@ function connectEvents() {
         const inner = event.event || {};
         if (inner.type === 'progress') {
           $('bench-progress').hidden = false;
-          $('bench-progress-stage').textContent = `Stage: ${inner.stage || 'working'}`;
-          $('bench-progress-meta').textContent = `${inner.completed_trials ?? 0} trial(s) · ${fmtNum(inner.elapsed_seconds || 0, 1)}s elapsed`;
+          $('bench-progress-stage').textContent = `Now: ${String(inner.stage || 'working').replaceAll('_', ' ')}`;
+          $('bench-progress-meta').textContent = `${plural(inner.completed_trials ?? 0, 'trial')} done · ${fmtDur(inner.elapsed_seconds || 0)} elapsed`;
         } else if (inner.type === 'trial' && inner.trial) {
           if (!state.result) {
             state.result = { status: 'running', config: { depth: state.selectedDepth }, trials: [], preset_pack: null };
@@ -1249,6 +1524,7 @@ function connectEvents() {
         }
       } else if (event.type === 'bench_finished') {
         state.benchRunning = false;
+        state.packSaved = false;
         state.activeRunId = event.run_id;
         state.result = event.result;
         $('bench-start-btn').disabled = false;
@@ -1274,6 +1550,7 @@ function connectEvents() {
         $('archive-progress-title').textContent = `Archive ${event.status}`;
         if (event.output_root) {
           $('cleanup-output-input').value = event.output_root;
+          $('archive-to-cleanup-btn').hidden = false;
         }
         showToast(`Archive job ${event.status}.`);
       }
@@ -1285,13 +1562,20 @@ function connectEvents() {
 
 async function init() {
   renderDepthGrid();
+  syncBench();
+  syncArchive();
+  syncCleanup();
   try {
     const [appState, lib] = await Promise.all([apiGet('/api/state'), apiGet('/api/presets')]);
     state.library = lib;
     renderLibrary();
     const hw = appState.hardware || {};
     const gpuLabel = hw.gpu_names?.length ? hw.gpu_names[0] : 'CPU only';
-    $('hw-pill').textContent = hw.error ? 'Hardware check unavailable' : `${gpuLabel} · ${hw.cpu || ''} (${hw.configured?.length || 0} encoders)`;
+    const hwText = hw.error
+      ? 'Hardware check unavailable'
+      : [gpuLabel, hw.cpu, plural(hw.configured?.length || 0, 'encoder')].filter(Boolean).join(' · ');
+    $('hw-pill').textContent = hwText;
+    $('hw-pill').title = hwText;
     if (appState.last_result) {
       state.activeRunId = appState.active_run_id;
       state.activeRunDir = appState.active_run_dir;

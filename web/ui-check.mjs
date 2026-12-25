@@ -93,6 +93,13 @@ try {
   await page.click('#bench-load-btn');
   await page.waitForSelector('#matrix-container table');
   await page.waitForSelector('#bench-scenes .scene-card');
+  const shot = async (name) => {
+    if (!shotDir) return;
+    await page.waitForTimeout(300); // let colour transitions settle
+    await page.screenshot({ path: join(shotDir, name), fullPage: false });
+  };
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await shot('desktop-dark-matrix.png');
 
   // Verify matrix filter toggles cleanly (show all -> hide unsupported/unprobed), then keep only libx264 checked.
   await page.locator('#matrix-filter-btn').click();
@@ -114,7 +121,10 @@ try {
 
   if (shotDir) {
     await page.locator('#bench-results-section').scrollIntoViewIfNeeded();
-    await page.screenshot({ path: join(shotDir, 'desktop-dark-bench.png'), fullPage: false });
+    await shot('desktop-dark-bench.png');
+    await page.locator('#bench-trials-body').scrollIntoViewIfNeeded();
+    await shot('desktop-dark-trials.png');
+    await page.locator('#bench-results-section').scrollIntoViewIfNeeded();
   }
 
   // Save Preset Pack to Library.
@@ -124,14 +134,20 @@ try {
   // Light theme check + screenshot.
   await page.click('#theme-toggle');
   await page.waitForFunction(() => document.documentElement.classList.contains('light'));
+  await shot('desktop-light-bench.png');
   if (shotDir) {
-    await page.screenshot({ path: join(shotDir, 'desktop-light-bench.png'), fullPage: false });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await shot('desktop-light-matrix.png');
+    await page.locator('#depth-grid').scrollIntoViewIfNeeded();
+    await shot('desktop-light-depth.png');
   }
   await page.click('#theme-toggle');
 
   // Workspace 2: Preset Library -> hand off to Archive.
   await page.click('#tab-library');
   await page.waitForSelector('#user-presets-grid .preset-card');
+  await page.waitForFunction(() => document.getElementById('toast').hidden, null, { timeout: 10000 });
+  await shot('desktop-dark-library.png');
   await page.locator('#user-presets-grid .preset-card button[data-use-preset]').first().click();
   assert.equal(await page.locator('#tab-archive').getAttribute('aria-selected'), 'true');
 
@@ -150,6 +166,8 @@ try {
   const acceptBox = page.locator('#archive-accept-suitability');
   if (await acceptBox.isVisible()) {
     assert.equal(await page.locator('#archive-run-btn').isDisabled(), true);
+    await page.locator('#archive-preflight-card').scrollIntoViewIfNeeded();
+    await shot('desktop-dark-archive-gate.png');
     await acceptBox.check();
     assert.equal(await page.locator('#archive-run-btn').isDisabled(), false);
   }
@@ -159,6 +177,8 @@ try {
     null,
     { timeout: 60000 },
   );
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await shot('desktop-dark-archive.png');
 
   // Separate Cleanup flow -> acceptance -> preview -> dialog Cancel focus safety.
   await page.click('#mode-cleanup-btn');
@@ -176,10 +196,13 @@ try {
   // Nothing starts selected.
   assert.equal(await page.locator('#cleanup-open-dialog-btn').isDisabled(), true);
   await page.locator('#cleanup-eligible-list input[type="checkbox"]').first().check();
+  await page.waitForFunction(() => document.getElementById('toast').hidden, null, { timeout: 10000 });
+  await shot('desktop-dark-cleanup.png');
   await page.click('#cleanup-open-dialog-btn');
   await page.waitForSelector('#confirm-delete-dialog[open]');
   assert.equal(await page.evaluate(() => document.activeElement?.id), 'confirm-delete-cancel');
   assert.equal(await page.locator('#confirm-delete-execute').isDisabled(), true);
+  await shot('desktop-dark-delete-dialog.png');
   await page.click('#confirm-delete-cancel');
 
   // Responsive check: desktop (1440px), mobile (390px), and 200% zoom simulation (720px effective width).
@@ -193,7 +216,12 @@ try {
   }
   if (shotDir) {
     await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({ path: join(shotDir, 'mobile-dark-bench.png'), fullPage: false });
+    await page.locator('#matrix-container').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(shotDir, 'mobile-dark-matrix.png'), fullPage: false });
+    await page.locator('#pack-grid').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(shotDir, 'mobile-dark-results.png'), fullPage: false });
   }
 
   assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`);

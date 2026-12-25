@@ -7,681 +7,863 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; font-src 'self'">
 <title>ArchiveBench</title>
 <style>
+/*
+  Grid: 8px unit, 24px line pitch. Text styles are 12/16, 14/24, 16/24, 20/24 and 28/32;
+  controls are 40px high (40 + 8 gap = two lines). Every gap is a multiple of 8.
+  Colour: components read semantic tokens only; a theme is one complete set of token values.
+  Rank is set in lightness (fg > muted > faint) before the accent hue is spent.
+*/
 :root {
   color-scheme: dark;
-  --bg: #101418;
-  --surface: #191f26;
-  --surface-2: #212a33;
-  --fg: #eaf0f5;
-  --muted: #a4b2bf;
-  --line: #34414d;
-  --accent: #73e0bd;
-  --accent-ink: #0a1b16;
-  --blue: #81b9fa;
-  --warn: #f0c27c;
-  --danger: #f28b82;
-  --danger-ink: #2b0b09;
-  --series-h264: #73e0bd;
-  --series-h265: #81b9fa;
+  --bg: #0e1114;
+  --surface: #161b20;
+  --surface-2: #1e242b;
+  --line: #28303a;
+  --line-strong: #62707e;
+  --fg: #e9eef2;
+  --muted: #a8b3be;
+  --faint: #8a97a4;
+  --accent: #74dbb9;
+  --accent-ink: #06211a;
+  --focus: #8fc2ff;
+  --info: #8fc2ff;
+  --warn: #efc079;
+  --danger: #f59087;
+  --danger-ink: #2a0907;
+  --scrim: rgb(4 6 8 / 0.72);
+  --shadow: 0 16px 48px rgb(0 0 0 / 0.5);
+  --shadow-pop: 0 4px 12px rgb(0 0 0 / 0.4);
+  --series-h264: #74dbb9;
+  --series-h265: #8fc2ff;
   --series-av1: #f5bd78;
   --series-vp9: #b8a4f8;
-  --series-cpu: #f28aab;
-  --series-gpu: #8bced4;
+  --accent-soft: color-mix(in srgb, var(--accent) 13%, var(--bg));
+  --info-soft: color-mix(in srgb, var(--info) 13%, var(--bg));
+  --warn-soft: color-mix(in srgb, var(--warn) 13%, var(--bg));
+  --danger-soft: color-mix(in srgb, var(--danger) 13%, var(--bg));
   --radius: 8px;
-  --radius-sm: 5px;
-  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  --radius-chip: 4px;
+  --rail: 224px;
+  --lane-w: 272px;
+  --gutter: 48px;
+  --ts-chart-tooltip-background: var(--surface-2);
+  --ts-chart-tooltip-color: var(--fg);
+  --ts-chart-tooltip-border: 1px solid var(--line-strong);
+  --ts-chart-tooltip-border-radius: var(--radius);
+  --ts-chart-tooltip-shadow: var(--shadow-pop);
+  --ts-chart-tooltip-padding: 8px 16px;
+  --ts-chart-tooltip-font: 500 12px/16px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  scroll-padding-top: 96px;
 }
 html.light {
   color-scheme: light;
-  --bg: #f5f7fa;
+  --bg: #f5f6f7;
   --surface: #ffffff;
-  --surface-2: #edf1f6;
-  --fg: #14202b;
-  --muted: #4b5c6d;
-  --line: #c6d2de;
-  --accent: #126e54;
-  --accent-ink: #f7fffb;
-  --blue: #1e5296;
-  --warn: #865914;
-  --danger: #a52720;
+  --surface-2: #e9edf0;
+  --line: #d3d9df;
+  --line-strong: #6f7b87;
+  --fg: #0f171e;
+  --muted: #414e5a;
+  --faint: #586470;
+  --accent: #0a654b;
+  --accent-ink: #ffffff;
+  --focus: #1456b8;
+  --info: #17498c;
+  --warn: #744806;
+  --danger: #a1221b;
   --danger-ink: #ffffff;
-  --series-h264: #126e54;
-  --series-h265: #245a9f;
-  --series-av1: #95561a;
-  --series-vp9: #6948a0;
-  --series-cpu: #a23e64;
-  --series-gpu: #246977;
+  --scrim: rgb(15 23 30 / 0.5);
+  --shadow: 0 16px 48px rgb(15 23 30 / 0.18);
+  --shadow-pop: 0 4px 12px rgb(15 23 30 / 0.16);
+  --series-h264: #0a654b;
+  --series-h265: #1f559b;
+  --series-av1: #8a4d12;
+  --series-vp9: #62419a;
 }
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { margin: 0; background: var(--bg); color: var(--fg); overflow-x: clip; }
-body { min-height: 100vh; line-height: 1.5; }
+body { min-height: 100vh; font-size: 14px; line-height: 24px; }
+h1, h2, h3, p, dl, dd, figure { margin: 0; }
+h2 { font-size: 20px; line-height: 24px; font-weight: 650; letter-spacing: -0.015em; }
+h3 { font-size: 16px; line-height: 24px; font-weight: 650; letter-spacing: -0.01em; }
+p { color: var(--muted); max-width: 62ch; }
+code, .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; }
+a { color: var(--info); text-underline-offset: 3px; }
+.note { font-size: 12px; line-height: 16px; color: var(--faint); max-width: 62ch; }
+.danger-text { color: var(--danger); }
+.tabular, .num, input[type="number"] { font-variant-numeric: tabular-nums; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap;
+}
 .skip-link {
-  position: absolute; left: -9999px; top: 8px;
+  position: absolute; left: -9999px; top: 8px; z-index: 100;
   background: var(--accent); color: var(--accent-ink);
-  padding: 8px 14px; border-radius: var(--radius-sm); z-index: 100; font-weight: 600;
+  padding: 8px 16px; border-radius: var(--radius); font-weight: 600;
 }
 .skip-link:focus { left: 16px; }
-.app-shell { max-width: 1440px; margin: 0 auto; padding: 16px 24px 64px; }
-.topbar {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 16px; flex-wrap: wrap;
-  padding-bottom: 14px; border-bottom: 1px solid var(--line);
+
+/* Controls */
+button, input, select {
+  font: inherit; color: var(--fg); max-width: 100%;
+  border: 1px solid var(--line-strong); border-radius: var(--radius);
 }
-.brand-group { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
-.brand { font-size: 20px; font-weight: 700; letter-spacing: -0.03em; margin: 0; }
-.brand span { color: var(--accent); }
-.hw-pill {
-  font-size: 12px; color: var(--muted); background: var(--surface);
-  border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px;
-  max-width: min(52ch, 100%); min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+input, select { background: var(--surface); min-height: 40px; padding: 7px 12px; line-height: 24px; }
+input::placeholder { color: var(--faint); opacity: 1; }
+input[type="checkbox"] {
+  width: 18px; height: 18px; min-height: 0; padding: 0; margin: 0;
+  flex: none; accent-color: var(--accent); cursor: pointer;
 }
-.topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.tabs {
-  display: flex; gap: 6px; padding: 14px 0 0;
-  border-bottom: 1px solid var(--line); overflow-x: auto;
-}
-.tab {
-  appearance: none; background: transparent; border: 0;
-  border-bottom: 3px solid transparent; color: var(--muted);
-  font: inherit; font-weight: 600; font-size: 14px;
-  padding: 10px 16px 12px; cursor: pointer; white-space: nowrap;
-  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
-}
-.tab:hover { color: var(--fg); background: var(--surface); }
-.tab[aria-selected="true"] {
-  color: var(--fg); border-bottom-color: var(--accent);
-}
-.workspace { padding-top: 24px; display: flex; flex-direction: column; gap: 24px; }
-.section-card {
-  background: var(--surface); border: 1px solid var(--line);
-  border-radius: var(--radius); padding: 20px 22px;
-}
-.section-head {
-  display: flex; align-items: flex-start; justify-content: space-between;
-  gap: 16px; flex-wrap: wrap; margin-bottom: 14px;
-}
-.eyebrow {
-  font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
-  color: var(--muted); font-weight: 600; margin-bottom: 4px;
-}
-h1, h2, h3 { letter-spacing: -0.02em; margin: 0; }
-h2 { font-size: 18px; }
-h3 { font-size: 15px; }
-p { margin: 6px 0; color: var(--muted); font-size: 14px; }
-.note { font-size: 12px; color: var(--muted); }
-.warn-text { color: var(--warn); }
-.danger-text { color: var(--danger); }
-.ok-text { color: var(--accent); }
-.tabular { font-variant-numeric: tabular-nums; }
-a { color: var(--blue); }
-button, input, select, textarea {
-  font: inherit; color: var(--fg); background: var(--bg);
-  border: 1px solid var(--line); border-radius: var(--radius-sm);
-  padding: 8px 12px; max-width: 100%;
-}
+input[type="range"] { padding: 0; border: 0; background: transparent; accent-color: var(--accent); }
 button {
-  cursor: pointer; min-height: 36px; display: inline-flex;
-  align-items: center; justify-content: center; gap: 6px; font-size: 13px; font-weight: 500;
+  min-height: 40px; padding: 7px 16px; line-height: 24px; font-weight: 600;
+  background: transparent; cursor: pointer; white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
 }
-button:hover:not(:disabled) { border-color: var(--accent); }
-button:disabled { opacity: 0.52; cursor: not-allowed; }
-button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible,
-summary:focus-visible, a:focus-visible {
-  outline: 3px solid var(--blue); outline-offset: 2px;
+button:hover:not(:disabled) { background: var(--surface-2); }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 86%, var(--fg)); }
+button.danger { background: var(--danger); color: var(--danger-ink); border-color: var(--danger); }
+button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 86%, var(--fg)); }
+button.tonal { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+button.tonal:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 22%, var(--bg)); }
+button.quiet { border-color: transparent; color: var(--muted); font-weight: 500; padding-inline: 8px; }
+button.quiet:hover:not(:disabled) { color: var(--fg); }
+button.small { min-height: 32px; padding: 3px 12px; font-size: 12px; }
+:is(button, input, select, summary, a, .file-btn):focus-visible,
+.file-btn:has(input:focus-visible) {
+  outline: 2px solid var(--focus); outline-offset: 2px;
 }
-button.primary {
-  background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600;
+.field { display: flex; flex-direction: column; gap: 8px; font-size: 12px; line-height: 16px; font-weight: 600; color: var(--muted); min-width: 0; }
+.field input, .field select { font-size: 14px; font-weight: 400; width: 100%; }
+.check { display: inline-flex; align-items: flex-start; gap: 12px; cursor: pointer; color: var(--fg); min-width: 0; }
+.check input { margin-top: 3px; }
+.row { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; }
+.row-end { display: flex; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
+.grow { flex: 1 1 280px; min-width: 0; }
+.stack { display: flex; flex-direction: column; gap: 24px; min-width: 0; }
+.stack-tight { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.w-budget { width: 136px; }
+.file-btn {
+  position: relative; display: inline-flex; align-items: center; min-height: 40px; padding: 7px 16px;
+  border: 1px solid var(--line-strong); border-radius: var(--radius); font-weight: 600; cursor: pointer;
 }
-button.primary:hover:not(:disabled) { filter: brightness(1.06); }
-button.danger {
-  background: var(--danger); color: var(--danger-ink); border-color: var(--danger); font-weight: 600;
+.file-btn:hover { background: var(--surface-2); }
+.file-btn input { position: absolute; inset: 0; opacity: 0; cursor: pointer; min-height: 0; }
+
+/* Status chips: calm by default, a glyph carries the state besides colour. */
+.chip {
+  display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+  font-size: 12px; line-height: 16px; font-weight: 600; padding: 4px 8px;
+  border-radius: var(--radius-chip); background: var(--surface-2); color: var(--muted);
 }
-button.ghost { background: transparent; }
-label.field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; font-weight: 600; color: var(--fg); }
-label.check {
-  display: inline-flex; flex-direction: row; align-items: center; gap: 8px;
-  font-size: 13px; font-weight: 400; color: var(--fg); cursor: pointer;
+.chip.ok { background: var(--accent-soft); color: var(--accent); }
+.chip.info { background: var(--info-soft); color: var(--info); }
+.chip.warn { background: var(--warn-soft); color: var(--warn); }
+.chip.danger { background: var(--danger-soft); color: var(--danger); }
+.chip code { color: inherit; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.callout {
+  display: flex; flex-direction: column; gap: 8px; padding: 16px 24px;
+  border-radius: var(--radius); background: var(--warn-soft); color: var(--fg);
 }
-label.check input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); padding: 0; flex-shrink: 0; }
-.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.row-end { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
-.grow { flex: 1 1 260px; min-width: 0; }
-.path-input { width: 100%; }
-.badge {
-  display: inline-flex; align-items: center; gap: 5px;
-  font-size: 11px; font-weight: 600; padding: 3px 8px;
-  border-radius: 999px; border: 1px solid var(--line);
-  background: var(--surface-2); color: var(--fg); white-space: nowrap;
+.callout strong { color: var(--warn); }
+.callout p { color: var(--fg); }
+.callout .check { font-weight: 600; margin-top: 8px; }
+.callout.error { background: var(--danger-soft); }
+.callout.error strong { color: var(--danger); }
+.empty {
+  padding: 24px; border-radius: var(--radius); background: var(--surface);
+  color: var(--muted);
 }
-.badge.ok { border-color: var(--accent); color: var(--accent); }
-.badge.warn { border-color: var(--warn); color: var(--warn); }
-.badge.danger { border-color: var(--danger); color: var(--danger); }
-.badge.info { border-color: var(--blue); color: var(--blue); }
-.banner {
-  border: 1px solid color-mix(in srgb, var(--warn) 50%, var(--line));
-  background: color-mix(in srgb, var(--warn) 10%, var(--surface-2));
-  padding: 12px 14px; border-radius: var(--radius-sm); font-size: 13px; color: var(--fg);
+
+/* Shell: sticky header band, then a label rail beside a wide content column. */
+.topbar {
+  position: sticky; top: 0; z-index: 40; background: var(--bg);
+  border-bottom: 1px solid var(--line);
 }
-.banner.error {
-  border-color: color-mix(in srgb, var(--danger) 50%, var(--line));
-  background: color-mix(in srgb, var(--danger) 10%, var(--surface-2));
+.topbar-inner, .shell { max-width: 1440px; margin: 0 auto; padding-inline: var(--gutter); }
+.topbar-inner { display: flex; align-items: center; gap: 0 32px; min-height: 64px; }
+.brand { font-size: 16px; line-height: 24px; font-weight: 700; letter-spacing: -0.02em; white-space: nowrap; }
+.tabs { display: flex; align-self: stretch; gap: 8px; }
+.tab {
+  border: 0; border-radius: 0; min-height: 0; padding: 0 12px;
+  color: var(--muted); font-weight: 600;
 }
-.banner.ok {
-  border-color: color-mix(in srgb, var(--accent) 50%, var(--line));
-  background: color-mix(in srgb, var(--accent) 10%, var(--surface-2));
+.tab:hover:not(:disabled) { background: transparent; color: var(--fg); }
+.tab[aria-selected="true"] { color: var(--fg); box-shadow: inset 0 -2px 0 var(--fg); }
+.topbar-meta { flex: 1 1 0; display: flex; align-items: center; justify-content: flex-end; gap: 16px; min-width: 0; }
+.hw-pill {
+  font-size: 12px; line-height: 16px; color: var(--faint);
+  min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.scene-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 12px; margin-top: 12px;
+.conn { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; line-height: 16px; color: var(--faint); white-space: nowrap; }
+.conn::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.conn[data-state="ok"]::before { background: var(--accent); }
+.conn[data-state="warn"] { color: var(--warn); }
+.conn[data-state="warn"]::before { background: var(--warn); border-radius: 0; }
+.shell { padding-bottom: 96px; }
+.status-line { min-height: 24px; margin-top: 24px; font-size: 12px; line-height: 24px; color: var(--faint); }
+.status-line.danger-text { color: var(--danger); }
+.workspace { display: flex; flex-direction: column; }
+.step {
+  display: grid; grid-template-columns: var(--rail) minmax(0, 1fr);
+  column-gap: 48px; row-gap: 24px; padding: 48px 0;
+  border-top: 1px solid var(--line);
 }
+.workspace > .step:first-child { border-top: 0; padding-top: 24px; }
+.rail { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; min-width: 0; }
+.rail p { font-size: 14px; }
+.step-num { font-size: 12px; line-height: 16px; font-weight: 600; color: var(--faint); font-variant-numeric: tabular-nums; }
+.step-state { font-size: 12px; line-height: 16px; color: var(--accent); margin-top: 8px; }
+.subhead { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; }
+.rule-top { border-top: 1px solid var(--line); padding-top: 24px; }
+
+/* Find presets */
+.clip-list { display: flex; flex-direction: column; }
+.clip-row {
+  display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap;
+  padding-block: 8px; border-bottom: 1px solid var(--line);
+}
+.clip-row strong { overflow-wrap: anywhere; }
+.clip-row .tabular { color: var(--muted); }
+.scene-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); gap: 24px; }
 .scene-card {
-  border: 1px solid var(--line); border-radius: var(--radius-sm);
-  background: var(--bg); overflow: hidden; display: flex; flex-direction: column;
+  display: flex; flex-direction: column; border-radius: var(--radius); overflow: hidden;
+  background: var(--surface); outline: 1px solid var(--line); outline-offset: -1px;
 }
-.scene-card.selected { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.scene-card.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
+.scene-card:not(.selected) .scene-thumb { opacity: 0.6; }
 .scene-thumb { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; background: var(--surface-2); display: block; }
-.scene-thumb.empty { display: grid; place-items: center; color: var(--muted); font-size: 12px; }
-.scene-body { padding: 10px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
-.scene-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-.scene-inputs input { width: 100%; padding: 5px 7px; font-size: 12px; }
-.depth-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px;
+.scene-thumb.none { display: grid; place-items: center; color: var(--faint); font-size: 12px; }
+.scene-body { display: flex; flex-direction: column; gap: 16px; padding: 16px; }
+.scene-pick { align-items: center; justify-content: space-between; width: 100%; }
+.scene-pick span { display: inline-flex; align-items: center; gap: 12px; font-weight: 600; }
+.scene-file { overflow-wrap: anywhere; color: var(--muted); max-width: none; }
+.scene-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+
+.table-wrap { overflow-x: auto; }
+table { border-collapse: separate; border-spacing: 0; width: 100%; }
+th, td { padding: 12px 16px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
+thead th { font-size: 12px; line-height: 16px; font-weight: 600; color: var(--faint); vertical-align: bottom; white-space: nowrap; }
+tbody tr:last-child > * { border-bottom: 0; }
+th.num, td.num { text-align: right; white-space: nowrap; }
+td.wrap { overflow-wrap: anywhere; min-width: 160px; }
+th.col-pick { width: 88px; }
+.sort-btn {
+  min-height: 0; padding: 0; border: 0; border-radius: var(--radius-chip);
+  font-size: 12px; line-height: 16px; font-weight: 600; color: var(--faint);
 }
+.sort-btn:hover:not(:disabled) { background: transparent; color: var(--fg); }
+th[aria-sort] .sort-btn { color: var(--fg); }
+.cell-id { display: block; color: var(--faint); }
+
+/* Matrix: the lane column stays put, opaque, above scrolling cells. */
+.matrix-table th, .matrix-table td { white-space: nowrap; }
+.matrix-table .lane-col {
+  position: sticky; left: 0; z-index: 2; background: var(--bg);
+  width: var(--lane-w); min-width: var(--lane-w); max-width: var(--lane-w); white-space: normal;
+  box-shadow: inset -1px 0 0 var(--line);
+}
+.matrix-table thead .lane-col { z-index: 3; }
+.matrix-table .group-head { color: var(--fg); font-size: 12px; padding-bottom: 8px; border-bottom: 0; }
+.matrix-table .group-start { box-shadow: inset 1px 0 0 var(--line); }
+.group-label { position: sticky; left: calc(var(--lane-w) + 16px); display: inline-block; }
+.enc-head { display: inline-flex; align-items: flex-start; gap: 12px; cursor: pointer; font-weight: 600; color: var(--fg); font-size: 14px; line-height: 24px; }
+.enc-head input { margin-top: 3px; }
+.enc-id { display: block; color: var(--faint); font-weight: 400; line-height: 16px; }
+.lane-note { display: block; font-size: 12px; line-height: 16px; color: var(--faint); font-weight: 400; margin-top: 4px; }
+.lane-name { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 600; }
+.st { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; line-height: 16px; color: var(--faint); }
+.st b { width: 16px; text-align: center; font-size: 14px; }
+.st.verified { color: var(--fg); }
+.st.verified b { color: var(--accent); }
+.st.candidate { color: var(--muted); }
+.st.unknown b { color: var(--warn); }
+td.will-run { background: var(--accent-soft); }
+td.will-run .st { color: var(--fg); }
+
+.depth-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }
 .depth-card {
-  text-align: left; flex-direction: column; align-items: flex-start;
-  padding: 12px 14px; background: var(--bg); border: 1px solid var(--line);
-  border-radius: var(--radius-sm); min-height: 76px;
+  flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 8px;
+  padding: 16px; text-align: left; white-space: normal; font-weight: 400;
+  border-color: var(--line); background: transparent;
 }
-.depth-card[aria-pressed="true"] {
-  border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--bg));
-}
-.depth-card strong { font-size: 14px; color: var(--fg); }
-.depth-card span { font-size: 12px; color: var(--muted); font-weight: 400; }
-.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 8px; background: var(--bg); }
-table { border-collapse: collapse; width: 100%; font-size: 13px; }
-th, td {
-  padding: 10px 12px; border-bottom: 1px solid var(--line);
-  text-align: left; vertical-align: middle;
-}
-th { color: var(--muted); font-weight: 600; font-size: 12px; background: var(--surface-2); }
-tr:last-child td { border-bottom: 0; }
-.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.plots-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-.plot-box {
-  background: var(--bg); border: 1px solid var(--line);
-  border-radius: var(--radius-sm); padding: 14px; min-width: 0;
-}
-.chart { position: relative; height: 290px; min-width: 0; }
-.chart svg text { fill: var(--muted); }
-.pack-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px;
-}
+.depth-card[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.depth-meter { display: flex; gap: 4px; }
+.depth-meter i { width: 16px; height: 4px; border-radius: 2px; background: var(--line-strong); opacity: 0.5; }
+.depth-meter i.on { opacity: 1; background: var(--fg); }
+.depth-card[aria-pressed="true"] .depth-meter i.on { background: var(--accent); }
+.depth-title { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; width: 100%; font-weight: 650; font-size: 16px; }
+.depth-title span { font-size: 14px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
+.depth-desc { font-size: 12px; line-height: 16px; color: var(--muted); }
+.progress-strip { display: flex; flex-direction: column; gap: 8px; padding: 16px 24px; border-radius: var(--radius); background: var(--surface); }
+progress { width: 100%; height: 8px; accent-color: var(--accent); }
+
+/* Results: the pack is the hero; its figures are the largest type on the page. */
+.pack-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(224px, 1fr)); gap: 24px; }
 .pack-card {
-  border: 1px solid var(--line); border-top: 3px solid var(--accent);
-  border-radius: var(--radius-sm); padding: 14px; background: var(--bg);
-  display: flex; flex-direction: column; gap: 8px;
+  display: flex; flex-direction: column; gap: 16px; padding: 24px;
+  border-radius: var(--radius); background: var(--surface);
+  outline: 1px solid var(--line); outline-offset: -1px;
 }
-.pack-card.fallback { border-top-color: var(--warn); }
-.pack-card h3 { font-size: 15px; }
-.pack-metric-row {
-  display: flex; justify-content: space-between; font-size: 12px;
-  color: var(--muted); font-variant-numeric: tabular-nums;
-}
-.pack-metric-row strong { color: var(--fg); }
-.preset-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px;
-}
+.pack-card:not(:has(input:checked)) { background: transparent; }
+.pack-card:not(:has(input:checked)) .pack-figure dd { color: var(--muted); }
+.pack-pick { align-items: center; }
+.pack-goal { font-size: 12px; line-height: 16px; min-height: 32px; }
+.pack-figure dt, .pack-rows dt { font-size: 12px; line-height: 16px; color: var(--faint); }
+.pack-figure dd { font-size: 28px; line-height: 32px; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.pack-rows { display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+.pack-rows > div { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; padding-block: 8px; border-bottom: 1px solid var(--line); }
+.pack-rows dd { font-weight: 600; font-variant-numeric: tabular-nums; }
+.absent { color: var(--faint); font-weight: 400; }
+.pack-spec { font-size: 12px; line-height: 16px; color: var(--muted); }
+.pack-spec strong { display: block; font-size: 14px; line-height: 24px; color: var(--fg); }
+.pack-foot { margin-top: auto; }
+.plots-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px 48px; }
+.plot { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.chart { position: relative; height: 288px; min-width: 0; }
+.chart svg text { fill: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 12px; line-height: 16px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.legend i { width: 10px; height: 10px; border-radius: 50%; background: var(--swatch, var(--fg)); }
+.legend i.line { width: 16px; height: 2px; border-radius: 0; }
+.legend i.zone { width: 16px; border-radius: 2px; background: var(--accent-soft); outline: 1px solid var(--accent); }
+.refine-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(136px, 1fr)); gap: 16px; align-items: end; }
+
+/* Library */
+.preset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(296px, 1fr)); gap: 24px; }
 .preset-card {
-  border: 1px solid var(--line); border-radius: var(--radius-sm);
-  background: var(--bg); padding: 14px; display: flex; flex-direction: column; gap: 10px;
+  display: flex; flex-direction: column; gap: 16px; padding: 24px;
+  border-radius: var(--radius); background: var(--surface);
+  outline: 1px solid var(--line); outline-offset: -1px;
 }
-.preset-meta { display: flex; flex-wrap: wrap; gap: 6px; }
-.progress-strip {
-  display: flex; flex-direction: column; gap: 8px; padding: 12px 14px;
-  background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius-sm);
+.preset-card h3 { overflow-wrap: anywhere; }
+.preset-card p { font-size: 12px; line-height: 16px; margin-top: 8px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; line-clamp: 4; overflow: hidden; }
+.preset-card .row { margin-top: auto; justify-content: space-between; }
+.starter-zone { padding: 24px; border-radius: var(--radius); background: var(--surface); }
+.starter-zone .preset-card { background: transparent; outline-style: dashed; outline-color: var(--line-strong); }
+
+/* Archive and cleanup */
+.mode-bar { padding-block: 24px 0; }
+.segmented { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 4px; border-radius: var(--radius); background: var(--surface-2); }
+.segmented button { border: 0; min-height: 32px; padding: 4px 16px; border-radius: var(--radius-chip); color: var(--muted); }
+.segmented button[aria-pressed="true"] { background: var(--bg); color: var(--fg); }
+.policy-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 24px 16px; }
+.gate {
+  display: flex; flex-direction: column; gap: 16px; padding: 24px;
+  border-radius: var(--radius); background: var(--warn-soft);
+  outline: 2px solid var(--warn); outline-offset: -2px;
 }
-progress { width: 100%; height: 10px; accent-color: var(--accent); }
+.gate h3 { color: var(--warn); }
+.gate p { color: var(--fg); }
 .log-box {
-  background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-sm);
-  padding: 10px 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-size: 12px; max-height: 220px; overflow: auto; white-space: pre-wrap; color: var(--muted);
+  background: var(--bg); border-radius: var(--radius-chip); padding: 8px 16px;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; line-height: 16px;
+  max-height: 224px; overflow: auto; white-space: pre-wrap; color: var(--muted);
 }
-.empty-state {
-  padding: 20px; border: 1px dashed var(--line); border-radius: var(--radius-sm);
-  color: var(--muted); font-size: 13px; text-align: center;
+.accept-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 16px; }
+.accept-tile { display: flex; flex-direction: column; gap: 8px; padding: 16px; border-radius: var(--radius); background: var(--surface); align-items: flex-start; }
+.accept-tile dt { font-size: 12px; line-height: 16px; color: var(--faint); }
+.accept-tile dd { font-weight: 600; }
+.accept-tile.count dd { font-size: 28px; line-height: 32px; font-variant-numeric: tabular-nums; }
+
+/* Dialogs and toast */
+dialog {
+  background: var(--surface); color: var(--fg); border: 0;
+  border-radius: var(--radius); box-shadow: var(--shadow); padding: 32px;
+  width: 100%; max-width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto;
 }
-.wipe-wrap {
-  position: relative; width: 100%; aspect-ratio: 16 / 9;
-  background: var(--bg); overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius-sm);
-}
+dialog.narrow { max-width: min(520px, calc(100vw - 32px)); }
+dialog::backdrop { background: var(--scrim); }
+.dialog-body { display: flex; flex-direction: column; gap: 24px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 16px; flex-wrap: wrap; }
+.fs-list { display: flex; flex-direction: column; max-height: 368px; overflow: auto; border-block: 1px solid var(--line); }
+.fs-item { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.fs-item:last-child { border-bottom: 0; }
+.fs-item .linkish { border: 0; padding: 4px 8px; justify-content: flex-start; text-align: left; white-space: normal; overflow-wrap: anywhere; font-weight: 500; }
+.wipe-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; background: var(--bg); overflow: hidden; border-radius: var(--radius-chip); }
 .wipe-wrap img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .wipe-wrap .wipe-orig { clip-path: inset(0 50% 0 0); }
-dialog {
-  background: var(--surface); color: var(--fg); border: 1px solid var(--line);
-  border-radius: var(--radius); padding: 20px 22px; max-width: min(760px, calc(100vw - 24px));
-  width: 100%; max-height: calc(100vh - 32px); overflow: auto;
-}
-dialog::backdrop { background: rgb(0 0 0 / 0.65); }
-.fs-list {
-  display: flex; flex-direction: column; max-height: 360px; overflow: auto;
-  border: 1px solid var(--line); border-radius: var(--radius-sm); margin: 12px 0;
-}
-.fs-item {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 13px;
-}
-.fs-item:last-child { border-bottom: 0; }
-.fs-item button.linkish {
-  border: 0; background: transparent; padding: 2px 4px; color: var(--fg);
-  justify-content: flex-start; text-align: left; min-height: 28px;
-}
-.fs-item button.linkish:hover { color: var(--accent); text-decoration: underline; }
+/* The toast has its own slot in the header row, so it never covers a control:
+   while it shows, the hardware summary beside it shortens. */
 .toast {
-  position: fixed; right: 20px; bottom: 20px; z-index: 90;
-  background: var(--surface-2); color: var(--fg); border: 1px solid var(--accent);
-  border-radius: var(--radius-sm); padding: 10px 14px; font-size: 13px;
-  box-shadow: 0 8px 24px rgb(0 0 0 / 0.35); max-width: min(420px, calc(100vw - 32px));
+  flex: 0 1 auto; min-width: 0; max-width: 480px; max-height: 48px; overflow: hidden;
+  padding: 8px 16px; border-radius: var(--radius);
+  background: var(--fg); color: var(--bg); font-size: 12px; line-height: 16px; font-weight: 600;
 }
-.sub-nav { display: flex; gap: 8px; flex-wrap: wrap; }
-.sub-nav button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
-.policy-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px;
-}
-.matrix-table th:first-child,
-.matrix-table td:first-child {
-  position: sticky; left: 0; background: var(--bg); z-index: 2;
-  min-width: 220px; border-right: 1px solid var(--line);
-}
-.matrix-table th:first-child { background: var(--surface-2); z-index: 3; }
-@media (max-width: 960px) {
-  .plots-grid { grid-template-columns: 1fr; }
+
+@media (max-width: 1040px) {
+  .topbar-inner { flex-wrap: wrap; }
+  .tabs { order: 3; flex: 1 0 100%; min-height: 48px; overflow-x: auto; }
+  /* Wrapped header: the toast lies over the brand row, which holds no workspace control. */
+  .toast { position: fixed; top: 4px; left: var(--gutter); right: var(--gutter); z-index: 90; max-width: none; pointer-events: none; box-shadow: var(--shadow-pop); }
+  .topbar-inner { min-height: 0; padding-top: 12px; }
+  .step { grid-template-columns: minmax(0, 1fr); }
+  .rail p { max-width: 62ch; }
+  .plots-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 640px) {
-  .app-shell { padding: 12px 12px 56px; }
-  .section-card { padding: 14px; }
-  .hw-pill { max-width: 100%; }
-  .tab { padding: 10px 12px; font-size: 13px; }
+  :root { --gutter: 16px; --lane-w: 168px; scroll-padding-top: 120px; }
+  .shell { padding-bottom: 64px; }
+  .step { padding: 32px 0; }
+  .tabs { gap: 0; }
+  .tab { flex: 1 0 auto; padding: 0 8px; font-size: 13px; }
+  .topbar-meta { gap: 8px; }
+  .conn-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  button, input, select, .file-btn { min-height: 44px; }
+  button.small { min-height: 40px; }
+  .segmented button { min-height: 40px; flex: 1 1 auto; }
+  .segmented { display: flex; }
+
+  .lane-note { display: none; }
+  dialog { padding: 24px 16px; }
+  .depth-grid { grid-template-columns: 1fr 1fr; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  button, .tab, .scene-card, .pack-card { transition: background-color 120ms ease-out, color 120ms ease-out; }
 }
 </style>
 </head>
 <body>
 <a class="skip-link" href="#main-content">Skip to workspace</a>
-<div class="app-shell">
-  <header class="topbar">
-    <div class="brand-group">
-      <h1 class="brand">Archive<span>Bench</span></h1>
-      <span id="hw-pill" class="hw-pill">Inspecting hardware…</span>
-    </div>
-    <div class="topbar-actions">
-      <span id="conn-badge" class="badge info">Connecting…</span>
-      <button id="theme-toggle" type="button" aria-label="Switch light or dark theme">Light / dark</button>
-    </div>
-  </header>
-
-  <nav aria-label="Workspaces">
-    <div class="tabs" role="tablist" aria-label="ArchiveBench workspaces">
+<header class="topbar">
+  <div class="topbar-inner">
+    <h1 class="brand">ArchiveBench</h1>
+    <nav class="tabs" role="tablist" aria-label="ArchiveBench workspaces">
       <button id="tab-bench" class="tab" type="button" role="tab" aria-selected="true" aria-controls="panel-bench" tabindex="0">Find Presets</button>
       <button id="tab-library" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-library" tabindex="-1">Preset Library</button>
       <button id="tab-archive" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-archive" tabindex="-1">Archive &amp; Cleanup</button>
+    </nav>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    <div class="topbar-meta">
+      <span id="hw-pill" class="hw-pill">Inspecting hardware…</span>
+      <span id="conn-badge" class="conn" data-state="pending"><span id="conn-text" class="conn-text">Connecting…</span></span>
+      <button id="theme-toggle" type="button" class="quiet small" aria-label="Switch to light theme">Light</button>
     </div>
-  </nav>
+  </div>
+</header>
 
+<div class="shell">
   <main id="main-content">
-    <div id="global-status" class="note" role="status" aria-live="polite" style="margin-top:10px"></div>
+    <div id="global-status" class="status-line" role="status" aria-live="polite"></div>
 
     <!-- Workspace 1: Find Presets -->
     <section id="panel-bench" class="workspace" role="tabpanel" aria-labelledby="tab-bench">
-      <div class="section-card">
-        <div class="section-head">
-          <div>
-            <div class="eyebrow">Step 1 · Footage &amp; scenes</div>
-            <h2>Select clips and sample scenes</h2>
-            <p>Add camera clips or a folder. ArchiveBench inspects format details and suggests distinct scenes without modifying your originals.</p>
+      <section class="step" aria-labelledby="bench-h-footage">
+        <div class="rail">
+          <span class="step-num">Step 1 of 4</span>
+          <h2 id="bench-h-footage">Footage &amp; scenes</h2>
+          <p>Point at camera clips or a folder. ArchiveBench reads the format and suggests distinct scenes. Originals are never modified.</p>
+          <span id="bench-state-footage" class="step-state" hidden></span>
+        </div>
+        <div class="stack">
+          <div class="stack-tight">
+            <div class="row-end">
+              <label class="field grow">Clip or folder path
+                <input id="bench-path-input" type="text" placeholder="D:\Footage\clip.mov or /path/to/shoot">
+              </label>
+              <button id="bench-load-btn" type="button" class="primary">Inspect footage</button>
+            </div>
+            <div class="row">
+              <button id="bench-browse-btn" type="button" class="quiet small">Browse files and folders…</button>
+              <button id="bench-native-btn" type="button" class="quiet small">Use system picker…</button>
+            </div>
           </div>
-          <div class="row">
-            <button id="bench-browse-btn" type="button">Browse files / folders</button>
-            <button id="bench-native-btn" type="button" class="ghost">System picker</button>
+          <div id="bench-clips-summary" hidden></div>
+          <div id="bench-scenes-block" class="stack" hidden>
+            <div class="subhead">
+              <div>
+                <h3>Sample scenes</h3>
+                <p class="note">Tick the scenes to encode. More scenes give steadier results and take longer.</p>
+              </div>
+              <button id="bench-suggest-btn" type="button" class="small">Suggest scenes again</button>
+            </div>
+            <div id="bench-scenes" class="scene-grid" aria-label="Suggested scenes"></div>
           </div>
         </div>
-        <div class="row-end">
-          <label class="field grow">Clip or folder path
-            <input id="bench-path-input" class="path-input" type="text" placeholder="e.g. D:\Footage\clip.mov or /path/to/shoot">
-          </label>
-          <button id="bench-load-btn" type="button" class="primary">Inspect footage</button>
-          <button id="bench-suggest-btn" type="button">Suggest scenes</button>
-        </div>
-        <div id="bench-clips-summary" style="margin-top:14px"></div>
-        <div id="bench-scenes" class="scene-grid" aria-label="Suggested scenes"></div>
-      </div>
+      </section>
 
-      <div class="section-card">
-        <div class="section-head">
-          <div>
-            <div class="eyebrow">Step 2 · Hardware × Format Matrix</div>
-            <h2>Choose lanes and encoders</h2>
-            <p>Match source preserves native chroma and bit depth. Converting 4:2:2 footage to 10-bit 4:2:0 is always an explicit opt-in.</p>
+      <section class="step" aria-labelledby="bench-h-matrix">
+        <div class="rail">
+          <span class="step-num">Step 2 of 4</span>
+          <h2 id="bench-h-matrix">Hardware × format</h2>
+          <p>Tick the format lanes (rows) and encoders (columns) to compare. Match source keeps native chroma and bit depth.</p>
+          <span id="bench-state-matrix" class="step-state" hidden></span>
+        </div>
+        <div class="stack">
+          <div id="matrix-422-banner" class="callout" hidden>
+            <strong>4:2:2 footage detected</strong>
+            <p>Most GPU encoders and SVT-AV1 cannot keep 4:2:2, so Match source leaves them out. Converting to 10-bit 4:2:0 unlocks them. ArchiveBench never converts without your say-so.</p>
+            <label class="check">
+              <input id="matrix-422-optin" type="checkbox">
+              <span>Also test a 10-bit 4:2:0 lane, so GPU encoders can run</span>
+            </label>
           </div>
-          <div class="row">
-            <button id="matrix-filter-btn" type="button" aria-pressed="true">Hide unsupported encoders</button>
-            <button id="matrix-probe-btn" type="button">Run quick encode probes</button>
+          <div id="matrix-toolbar" class="subhead" hidden>
+            <button id="matrix-filter-btn" type="button" class="small" aria-pressed="true">Show all encoders</button>
+            <button id="matrix-probe-btn" type="button" class="small">Run quick encode probes</button>
+          </div>
+          <div id="matrix-container">
+            <div class="empty">Inspect footage in step 1 to see which GPU and CPU encoders can handle each format lane.</div>
           </div>
         </div>
-        <div id="matrix-422-banner" class="banner" hidden style="margin-bottom:12px"></div>
-        <div id="matrix-container">
-          <div class="empty-state">Inspect a clip or folder above to see compatible GPU and CPU encoders per format lane.</div>
-        </div>
-      </div>
+      </section>
 
-      <div class="section-card">
-        <div class="section-head">
-          <div>
-            <div class="eyebrow">Step 3 · Depth &amp; time allowance</div>
-            <h2>Run progressive benchmark</h2>
-            <p>Every completed encode is cached and reused when you upgrade depth or refine a point.</p>
+      <section class="step" aria-labelledby="bench-h-depth">
+        <div class="rail">
+          <span class="step-num">Step 3 of 4</span>
+          <h2 id="bench-h-depth">Depth &amp; budget</h2>
+          <p>Start shallow. Every finished encode is cached and reused when you go deeper or refine a point.</p>
+        </div>
+        <div class="stack">
+          <div id="depth-grid" class="depth-grid" role="group" aria-label="Benchmark depth"></div>
+          <div class="row-end">
+            <label class="field">Time budget (minutes)
+              <input id="bench-budget" class="w-budget" type="number" min="0.5" max="240" step="0.5" value="3">
+            </label>
+            <button id="bench-start-btn" type="button">Start benchmark</button>
+            <button id="bench-stop-btn" type="button" hidden>Stop after current encode</button>
+          </div>
+          <p id="bench-plan-note" class="note"></p>
+          <div id="bench-progress" class="progress-strip" hidden>
+            <div class="row" style="justify-content:space-between">
+              <strong id="bench-progress-stage">Starting…</strong>
+              <span id="bench-progress-meta" class="note tabular"></span>
+            </div>
+            <progress id="bench-progress-bar" aria-labelledby="bench-progress-stage"></progress>
           </div>
         </div>
-        <div id="depth-grid" class="depth-grid" role="group" aria-label="Benchmark depth"></div>
-        <div class="row-end" style="margin-top:14px">
-          <label class="field">Wall-clock budget (minutes)
-            <input id="bench-budget" type="number" min="0.5" max="240" step="0.5" value="3" style="width:140px">
-          </label>
-          <button id="bench-start-btn" type="button" class="primary">Start benchmark</button>
-          <button id="bench-stop-btn" type="button" hidden>Stop after current encode</button>
-        </div>
-        <div id="bench-progress" class="progress-strip" hidden style="margin-top:14px">
-          <div class="row" style="justify-content:space-between">
-            <strong id="bench-progress-stage">Starting…</strong>
-            <span id="bench-progress-meta" class="note tabular"></span>
-          </div>
-          <progress id="bench-progress-bar"></progress>
-        </div>
-      </div>
+      </section>
 
-      <div id="bench-results-section" class="section-card" hidden>
-        <div class="section-head">
-          <div>
-            <div class="eyebrow">Step 4 · Live results &amp; Preset Pack</div>
-            <h2>Measured tradeoffs</h2>
-            <p id="bench-results-meta"></p>
-          </div>
-          <div class="row">
-            <a id="bench-report-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Open standalone report</a>
-            <button id="upgrade-quick-btn" type="button">Upgrade to Quick</button>
-            <button id="upgrade-standard-btn" type="button">Upgrade to Standard</button>
-            <button id="upgrade-thorough-btn" type="button">Upgrade to Thorough</button>
-          </div>
+      <section id="bench-results-section" class="step" aria-labelledby="bench-h-results" hidden>
+        <div class="rail">
+          <span class="step-num">Step 4 of 4</span>
+          <h2 id="bench-h-results">Your preset pack</h2>
+          <p>Four measured recipes, one per goal. Untick any you do not want, then save.</p>
+          <p id="bench-results-meta" class="note"></p>
+          <a id="bench-report-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Open standalone report</a>
         </div>
+        <div class="stack" style="gap:48px">
+          <div class="stack">
+            <div id="pack-grid" class="pack-grid"></div>
+            <div class="row">
+              <button id="save-pack-btn" type="button" class="primary">Save selected presets to library</button>
+              <span id="save-pack-note" class="note" role="status"></span>
+              <button id="pack-open-library-btn" type="button" class="tonal" hidden>Open Preset Library →</button>
+            </div>
+          </div>
 
-        <div class="plots-grid" style="margin-bottom:20px">
-          <div class="plot-box">
-            <h3 style="margin-bottom:8px">Size vs. encode time</h3>
-            <div id="live-time-chart" class="chart"></div>
+          <div class="stack rule-top">
+            <div class="subhead">
+              <h3>Measured tradeoffs</h3>
+              <div id="live-legend" class="legend"></div>
+            </div>
+            <div class="plots-grid">
+              <figure class="plot">
+                <figcaption><strong>Size vs. encode time</strong><span class="note" style="display:block">Lower left is better: smaller files, faster encodes.</span></figcaption>
+                <div id="live-time-chart" class="chart"></div>
+              </figure>
+              <figure class="plot">
+                <figcaption><strong>Quality vs. size</strong><span class="note" style="display:block">Upper left is better: higher VMAF, smaller files.</span></figcaption>
+                <div id="live-quality-chart" class="chart"></div>
+              </figure>
+            </div>
           </div>
-          <div class="plot-box">
-            <h3 style="margin-bottom:8px">Quality (VMAF) vs. size</h3>
-            <div id="live-quality-chart" class="chart"></div>
+
+          <div class="stack rule-top">
+            <div id="upgrade-block" class="stack-tight">
+              <h3>Go deeper</h3>
+              <p id="upgrade-note" class="note">Adds measurements on top of this run. Finished encodes are reused.</p>
+              <div class="row" style="margin-top:8px">
+                <button id="upgrade-quick-btn" type="button">Quick</button>
+                <button id="upgrade-standard-btn" type="button">Standard</button>
+                <button id="upgrade-thorough-btn" type="button">Thorough</button>
+              </div>
+            </div>
+            <div class="stack-tight">
+              <h3>Refine one point</h3>
+              <p class="note">Measure a single extra setting. Click a chart point to fill these in.</p>
+              <div class="refine-grid" style="margin-top:8px">
+                <label class="field">Lane
+                  <select id="refine-variant"></select>
+                </label>
+                <label class="field">Encoder
+                  <select id="refine-encoder"></select>
+                </label>
+                <label class="field">Effort
+                  <select id="refine-effort">
+                    <option value="fast">fast</option>
+                    <option value="balanced" selected>balanced</option>
+                    <option value="compact">compact</option>
+                  </select>
+                </label>
+                <label class="field">Quality (blank = predict)
+                  <input id="refine-quality" type="number" step="1" placeholder="auto">
+                </label>
+                <label class="field">Target VMAF
+                  <input id="refine-target" type="number" min="50" max="100" step="0.5" value="94">
+                </label>
+                <button id="refine-btn" type="button">Measure 1 point</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="stack rule-top">
+            <div>
+              <h3>All measured trials</h3>
+              <p class="note">Select a column heading to sort. Open stills to compare a trial against the original.</p>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr id="bench-trials-head"></tr></thead>
+                <tbody id="bench-trials-body"></tbody>
+              </table>
+            </div>
           </div>
         </div>
-
-        <div class="section-head" style="margin-top:18px">
-          <div>
-            <h3>4-slot Preset Pack</h3>
-            <p class="note">Select the slots to save straight into your Preset Library. Unmet tiers and unreviewed footage are labeled explicitly.</p>
-          </div>
-          <button id="save-pack-btn" type="button" class="primary">Save selected presets to library</button>
-        </div>
-        <div id="pack-grid" class="pack-grid"></div>
-
-        <div class="row-end" style="margin-top:18px; padding-top:16px; border-top:1px solid var(--line)">
-          <label class="field">Refine lane
-            <select id="refine-variant"></select>
-          </label>
-          <label class="field">Encoder
-            <select id="refine-encoder"></select>
-          </label>
-          <label class="field">Effort
-            <select id="refine-effort">
-              <option value="fast">fast</option>
-              <option value="balanced" selected>balanced</option>
-              <option value="compact">compact</option>
-            </select>
-          </label>
-          <label class="field">Quality (blank = predict)
-            <input id="refine-quality" type="number" step="1" placeholder="auto" style="width:120px">
-          </label>
-          <label class="field">Target VMAF
-            <input id="refine-target" type="number" min="50" max="100" step="0.5" value="94" style="width:110px">
-          </label>
-          <button id="refine-btn" type="button">Refine 1 point</button>
-        </div>
-
-        <h3 style="margin:20px 0 10px">All measured trials</h3>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Lane</th>
-                <th>Scene</th>
-                <th>Encoder</th>
-                <th>Effort</th>
-                <th class="num">Quality</th>
-                <th class="num">VMAF</th>
-                <th class="num">SSIM</th>
-                <th class="num">Size (MiB)</th>
-                <th class="num">Encode (s)</th>
-                <th>Cache</th>
-                <th>Review</th>
-              </tr>
-            </thead>
-            <tbody id="bench-trials-body"></tbody>
-          </table>
-        </div>
-      </div>
+      </section>
     </section>
 
     <!-- Workspace 2: Preset Library -->
     <section id="panel-library" class="workspace" role="tabpanel" aria-labelledby="tab-library" hidden>
-      <div class="section-card">
-        <div class="section-head">
-          <div>
-            <div class="eyebrow">Saved recipes</div>
-            <h2>Preset Library</h2>
-            <p id="library-dir-note"></p>
-          </div>
-          <div class="row">
-            <label class="field" style="flex-direction:row; align-items:center">
-              <span class="note">Import JSON</span>
+      <section class="step" aria-labelledby="lib-h-saved">
+        <div class="rail">
+          <h2 id="lib-h-saved">Your saved presets</h2>
+          <p>Recipes measured on your own footage and hardware. Pick one to archive with.</p>
+          <p id="library-dir-note" class="note" style="overflow-wrap:anywhere"></p>
+          <div class="row" style="margin-top:8px">
+            <label class="file-btn">Import JSON…
               <input id="import-preset-file" type="file" accept=".json,application/json">
             </label>
-            <button id="library-refresh-btn" type="button">Refresh</button>
+            <button id="library-refresh-btn" type="button" class="quiet">Refresh</button>
           </div>
         </div>
-        <h3 style="margin-bottom:10px">Your saved presets</h3>
         <div id="user-presets-grid" class="preset-grid"></div>
-        <h3 style="margin:22px 0 10px">Built-in starter presets</h3>
-        <p class="note" style="margin-bottom:10px">Unmeasured starting points — useful for quick compatibility tests before running your own benchmark.</p>
-        <div id="starter-presets-grid" class="preset-grid"></div>
-      </div>
+      </section>
+      <section class="step" aria-labelledby="lib-h-starters">
+        <div class="rail">
+          <h2 id="lib-h-starters">Built-in starters</h2>
+          <span class="chip warn">? Unmeasured</span>
+          <p>Generic starting points that ship with ArchiveBench. Nobody has measured them on your footage, so treat them as a compatibility test, not a recommendation.</p>
+        </div>
+        <div class="starter-zone">
+          <div id="starter-presets-grid" class="preset-grid"></div>
+        </div>
+      </section>
     </section>
 
     <!-- Workspace 3: Archive & Cleanup -->
     <section id="panel-archive" class="workspace" role="tabpanel" aria-labelledby="tab-archive" hidden>
-      <div class="sub-nav" role="group" aria-label="Archive or cleanup mode">
-        <button id="mode-archive-btn" type="button" aria-pressed="true">Archive footage</button>
-        <button id="mode-cleanup-btn" type="button" aria-pressed="false">Review originals for deletion</button>
+      <div class="mode-bar">
+        <div class="segmented" role="group" aria-label="Archive or cleanup mode">
+          <button id="mode-archive-btn" type="button" aria-pressed="true">Archive footage</button>
+          <button id="mode-cleanup-btn" type="button" aria-pressed="false">Review originals for deletion</button>
+        </div>
       </div>
 
-      <div id="archive-subpanel" class="workspace" style="padding-top:0">
-        <div class="section-card">
-          <div class="section-head">
-            <div>
-              <div class="eyebrow">Step 1 · Select footage</div>
-              <h2>Scan folders or clips</h2>
-              <p>Originals stay untouched during preflight and archiving. Cleanup is always a separate step after verification.</p>
+      <div id="archive-subpanel" class="workspace">
+        <section class="step" aria-labelledby="arch-h-scan">
+          <div class="rail">
+            <span class="step-num">Step 1 of 3</span>
+            <h2 id="arch-h-scan">Scan</h2>
+            <p>Choose the folder or clip to archive. Originals stay untouched; deleting them is a separate, later decision.</p>
+            <span id="archive-state-scan" class="step-state" hidden></span>
+          </div>
+          <div class="stack">
+            <div class="stack-tight">
+              <div class="row-end">
+                <label class="field grow">Source folder or clip path
+                  <input id="archive-source-input" type="text" placeholder="D:\Projects\Shoot">
+                </label>
+                <button id="archive-scan-btn" type="button" class="primary">Scan clips</button>
+              </div>
+              <div class="row">
+                <button id="archive-browse-btn" type="button" class="quiet small">Browse files and folders…</button>
+              </div>
             </div>
-            <button id="archive-browse-btn" type="button">Browse files / folders</button>
+            <div id="archive-files-wrap"></div>
           </div>
-          <div class="row-end">
-            <label class="field grow">Source folder or clip path
-              <input id="archive-source-input" class="path-input" type="text" placeholder="e.g. D:\Projects\Shoot">
-            </label>
-            <button id="archive-scan-btn" type="button" class="primary">Scan clips</button>
-          </div>
-          <div id="archive-files-wrap" style="margin-top:14px"></div>
-        </div>
+        </section>
 
-        <div class="section-card">
-          <div class="section-head">
-            <div>
-              <div class="eyebrow">Step 2 · Preset &amp; policies</div>
-              <h2>Configure job and preflight</h2>
+        <section class="step" aria-labelledby="arch-h-policy">
+          <div class="rail">
+            <span class="step-num">Step 2 of 3</span>
+            <h2 id="arch-h-policy">Policy &amp; preset</h2>
+            <p>Pick the recipe and decide what happens to timecode, camera data and audio. Preflight checks every clip without encoding.</p>
+          </div>
+          <div class="stack">
+            <div class="policy-grid">
+              <label class="field" style="grid-column: 1 / -1">Preset
+                <select id="archive-preset-select"></select>
+              </label>
+              <label class="field">Container
+                <select id="archive-container">
+                  <option value="mov">MOV</option>
+                  <option value="mp4">MP4</option>
+                  <option value="mkv">MKV</option>
+                </select>
+              </label>
+              <label class="field">Timecode
+                <select id="archive-timecode">
+                  <option value="preserve">Preserve</option>
+                  <option value="reject">Reject clip</option>
+                  <option value="drop">Drop</option>
+                </select>
+              </label>
+              <label class="field">Camera data
+                <select id="archive-data">
+                  <option value="preserve">Preserve</option>
+                  <option value="reject">Reject clip</option>
+                  <option value="drop">Drop</option>
+                </select>
+              </label>
+              <label class="field">Audio
+                <select id="archive-audio">
+                  <option value="copy">Copy unchanged</option>
+                  <option value="aac">Convert to AAC</option>
+                  <option value="none">Drop audio</option>
+                </select>
+              </label>
+            </div>
+            <div class="row-end">
+              <label class="field grow">Archive output folder
+                <input id="archive-output-input" type="text" placeholder="Destination folder, separate from the source">
+              </label>
+              <button id="archive-preflight-btn" type="button">Preflight job</button>
             </div>
           </div>
-          <div class="policy-grid">
-            <label class="field">Preset
-              <select id="archive-preset-select"></select>
-            </label>
-            <label class="field">Container
-              <select id="archive-container">
-                <option value="mov">MOV</option>
-                <option value="mp4">MP4</option>
-                <option value="mkv">MKV</option>
-              </select>
-            </label>
-            <label class="field">Timecode
-              <select id="archive-timecode">
-                <option value="preserve">Preserve</option>
-                <option value="reject">Reject clip</option>
-                <option value="drop">Drop</option>
-              </select>
-            </label>
-            <label class="field">Camera data
-              <select id="archive-data">
-                <option value="preserve">Preserve</option>
-                <option value="reject">Reject clip</option>
-                <option value="drop">Drop</option>
-              </select>
-            </label>
-            <label class="field">Audio
-              <select id="archive-audio">
-                <option value="copy">Copy unchanged</option>
-                <option value="aac">Convert to AAC</option>
-                <option value="none">Drop audio</option>
-              </select>
-            </label>
-          </div>
-          <div class="row-end" style="margin-top:12px">
-            <label class="field grow">Archive output folder
-              <input id="archive-output-input" class="path-input" type="text" placeholder="Destination folder (distinct from source)">
-            </label>
-            <button id="archive-preflight-btn" type="button" class="primary">Preflight job</button>
-          </div>
-        </div>
+        </section>
 
-        <div id="archive-preflight-card" class="section-card" hidden>
-          <div class="section-head">
-            <div>
-              <div class="eyebrow">Step 3 · Review &amp; run</div>
-              <h2>Preflight plan</h2>
-              <p id="archive-preflight-summary"></p>
+        <section id="archive-preflight-card" class="step" aria-labelledby="arch-h-run" hidden>
+          <div class="rail">
+            <span class="step-num">Step 3 of 3</span>
+            <h2 id="arch-h-run">Preflight &amp; run</h2>
+            <p id="archive-preflight-summary"></p>
+            <p id="archive-preflight-job" class="note" style="overflow-wrap:anywhere"></p>
+          </div>
+          <div class="stack">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Clip</th>
+                    <th>Action</th>
+                    <th>Compatibility or reason</th>
+                    <th class="num">Est. time</th>
+                  </tr>
+                </thead>
+                <tbody id="archive-preflight-body"></tbody>
+              </table>
+            </div>
+            <div id="archive-suitability-box" class="gate" hidden>
+              <h3>This preset is untested on these clips</h3>
+              <p>It has not been measured on footage with these exact specs, so quality and size may differ from its numbers. Encoding needs your explicit acceptance.</p>
+              <label class="check">
+                <input id="archive-accept-suitability" type="checkbox">
+                <span>I accept uncertain preset suitability for this preflighted job. This does not approve deleting originals.</span>
+              </label>
             </div>
             <div class="row">
               <button id="archive-run-btn" type="button" class="primary">Run verified archive</button>
               <button id="archive-stop-btn" type="button" hidden>Stop after current file</button>
+              <span id="archive-run-hint" class="note" hidden>Tick the acceptance box above to enable the run.</span>
+            </div>
+            <div id="archive-progress" class="progress-strip" hidden>
+              <div class="subhead">
+                <strong id="archive-progress-title" role="status">Archiving…</strong>
+                <button id="archive-to-cleanup-btn" type="button" class="tonal" hidden>Review originals for deletion →</button>
+              </div>
+              <div id="archive-log-box" class="log-box"></div>
             </div>
           </div>
-          <div id="archive-suitability-box" class="banner" hidden style="margin-bottom:12px">
-            <p style="color:var(--fg); margin:0 0 8px"><strong>Untested footage scope:</strong> This preset has not been verified on these exact clip specs. Accept suitability explicitly before encoding.</p>
-            <label class="check">
-              <input id="archive-accept-suitability" type="checkbox">
-              I accept uncertain preset suitability for this preflighted job (does not approve deletion).
-            </label>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Clip</th>
-                  <th>Action</th>
-                  <th>Compatibility / reason</th>
-                  <th class="num">Est. time</th>
-                </tr>
-              </thead>
-              <tbody id="archive-preflight-body"></tbody>
-            </table>
-          </div>
-          <div id="archive-progress" class="progress-strip" hidden style="margin-top:14px">
-            <strong id="archive-progress-title">Archiving…</strong>
-            <div id="archive-log-box" class="log-box"></div>
-          </div>
-        </div>
+        </section>
       </div>
 
-      <div id="cleanup-subpanel" class="workspace" style="padding-top:0" hidden>
-        <div class="section-card">
-          <div class="section-head">
-            <div>
-              <div class="eyebrow">Separate cleanup gate</div>
-              <h2>Acceptance &amp; verified originals</h2>
-              <p>Originals are only eligible after current identity-bound visual + editor acceptance (or quality-tradeoff acceptance) and a separate deletion confirmation.</p>
+      <div id="cleanup-subpanel" class="workspace" hidden>
+        <section class="step" aria-labelledby="clean-h-status">
+          <div class="rail">
+            <h2 id="clean-h-status">Acceptance status</h2>
+            <p>An original can be deleted only after its archive copy is verified and accepted: visual and editor acceptance together, or an explicit quality-tradeoff acceptance.</p>
+          </div>
+          <div class="stack">
+            <div class="stack-tight">
+              <div class="row-end">
+                <label class="field grow">Archive output folder
+                  <input id="cleanup-output-input" type="text" placeholder="Folder containing archive-manifest.json">
+                </label>
+                <button id="cleanup-inspect-btn" type="button" class="primary">Inspect acceptance</button>
+              </div>
+              <div class="row">
+                <button id="cleanup-browse-btn" type="button" class="quiet small">Browse output folder…</button>
+              </div>
             </div>
-            <button id="cleanup-browse-btn" type="button">Browse output folder</button>
+            <div id="cleanup-state-box"></div>
           </div>
-          <div class="row-end">
-            <label class="field grow">Archive output folder
-              <input id="cleanup-output-input" class="path-input" type="text" placeholder="Folder containing archive-manifest.json">
-            </label>
-            <button id="cleanup-inspect-btn" type="button" class="primary">Inspect acceptance</button>
-            <button id="cleanup-preview-btn" type="button">Preview deletion</button>
-          </div>
-          <div id="cleanup-state-box" style="margin-top:14px"></div>
-        </div>
+        </section>
 
-        <div id="cleanup-accept-card" class="section-card" hidden>
-          <h3 style="margin-bottom:10px">Record acceptance attestation</h3>
-          <div class="policy-grid">
-            <label class="field">Acceptance kind
-              <select id="accept-kind">
-                <option value="visual">visual</option>
-                <option value="editor">editor</option>
-                <option value="quality-tradeoff">quality-tradeoff</option>
-              </select>
-            </label>
-            <label class="field">Decision
-              <select id="accept-decision">
-                <option value="accept">accept</option>
-                <option value="reject">reject</option>
-              </select>
-            </label>
-            <label class="field">Reviewer
-              <input id="accept-reviewer" type="text" placeholder="Your name">
-            </label>
-            <label class="field">Editor (if editor kind)
-              <input id="accept-editor" type="text" placeholder="e.g. DaVinci Resolve 20">
-            </label>
-            <label class="field">Separate project copy (if editor)
-              <input id="accept-project-copy" type="text" placeholder="Reviewed copy name">
-            </label>
+        <section id="cleanup-accept-card" class="step" aria-labelledby="clean-h-record" hidden>
+          <div class="rail">
+            <h2 id="clean-h-record">Record a decision</h2>
+            <p>Say what you checked and what you concluded. The record is bound to this exact job and these exact files.</p>
           </div>
-          <div class="row-end" style="margin-top:10px">
-            <label class="field grow">Note
-              <input id="accept-note" type="text" placeholder="What you inspected and concluded">
-            </label>
-            <button id="accept-submit-btn" type="button">Record decision</button>
+          <div class="stack">
+            <div class="policy-grid">
+              <label class="field">Acceptance kind
+                <select id="accept-kind">
+                  <option value="visual">visual</option>
+                  <option value="editor">editor</option>
+                  <option value="quality-tradeoff">quality-tradeoff</option>
+                </select>
+              </label>
+              <label class="field">Decision
+                <select id="accept-decision">
+                  <option value="accept">accept</option>
+                  <option value="reject">reject</option>
+                </select>
+              </label>
+              <label class="field">Reviewer
+                <input id="accept-reviewer" type="text" placeholder="Your name" autocomplete="name">
+              </label>
+              <label class="field">Editor (editor kind only)
+                <input id="accept-editor" type="text" placeholder="DaVinci Resolve 20">
+              </label>
+              <label class="field">Project copy (editor kind only)
+                <input id="accept-project-copy" type="text" placeholder="Name of the reviewed copy">
+              </label>
+            </div>
+            <div class="row-end">
+              <label class="field grow">Note
+                <input id="accept-note" type="text" placeholder="What you inspected and concluded">
+              </label>
+              <button id="accept-submit-btn" type="button">Record decision</button>
+            </div>
           </div>
-        </div>
+        </section>
 
-        <div id="cleanup-preview-card" class="section-card" hidden>
-          <div class="section-head">
-            <div>
-              <h3>Deletion preview (nothing pre-selected)</h3>
+        <section class="step" aria-labelledby="clean-h-delete">
+          <div class="rail">
+            <h2 id="clean-h-delete">Delete originals</h2>
+            <p>Preview what is eligible. Nothing is selected for you, and nothing is deleted until you type a confirmation.</p>
+          </div>
+          <div class="stack">
+            <div class="row">
+              <button id="cleanup-preview-btn" type="button">Preview deletion</button>
+            </div>
+            <div id="cleanup-preview-card" class="stack" hidden>
               <p id="cleanup-preview-meta"></p>
+              <div id="cleanup-eligible-list" class="table-wrap"></div>
+              <div class="row">
+                <button id="cleanup-open-dialog-btn" type="button" class="danger" disabled>Delete selected originals…</button>
+                <span id="cleanup-selected-note" class="note tabular">Nothing selected.</span>
+              </div>
             </div>
-            <button id="cleanup-open-dialog-btn" type="button" class="danger" disabled>Delete selected originals…</button>
           </div>
-          <div id="cleanup-eligible-list" class="table-wrap"></div>
-        </div>
+        </section>
       </div>
     </section>
   </main>
@@ -689,57 +871,67 @@ dialog::backdrop { background: rgb(0 0 0 / 0.65); }
 
 <!-- Local folder / clip picker dialog -->
 <dialog id="fs-dialog" aria-labelledby="fs-dialog-title">
-  <div class="section-head">
-    <div>
-      <h2 id="fs-dialog-title">Choose a folder or video clip</h2>
-      <p id="fs-current-path" class="note"></p>
+  <div class="dialog-body">
+    <div class="subhead">
+      <div style="min-width:0">
+        <h2 id="fs-dialog-title">Choose a folder or video clip</h2>
+        <p id="fs-current-path" class="note" style="overflow-wrap:anywhere"></p>
+      </div>
+      <button id="fs-close-btn" type="button" class="quiet">Close</button>
     </div>
-    <button id="fs-close-btn" type="button">Close</button>
+    <div class="row">
+      <button id="fs-up-btn" type="button">Up one level</button>
+      <button id="fs-select-current-btn" type="button" class="primary">Use this folder</button>
+    </div>
+    <div id="fs-list" class="fs-list" aria-label="Folder contents"></div>
   </div>
-  <div class="row">
-    <button id="fs-up-btn" type="button">Up</button>
-    <button id="fs-select-current-btn" type="button" class="primary">Use current folder</button>
-  </div>
-  <div id="fs-list" class="fs-list" role="listbox" aria-label="Directory entries"></div>
 </dialog>
 
 <!-- Visual stills review dialog -->
 <dialog id="review-dialog" aria-labelledby="review-dialog-title">
-  <div class="section-head">
-    <div>
-      <h2 id="review-dialog-title">Visual stills review</h2>
-      <p id="review-dialog-meta" class="note"></p>
+  <div class="dialog-body">
+    <div class="subhead">
+      <div style="min-width:0">
+        <h2 id="review-dialog-title">Compare stills</h2>
+        <p id="review-dialog-meta" class="note"></p>
+      </div>
+      <button id="review-close-btn" type="button" class="quiet">Close</button>
     </div>
-    <button id="review-close-btn" type="button">Close</button>
+    <div id="review-body" class="stack"></div>
   </div>
-  <div id="review-body"></div>
 </dialog>
 
-<!-- Destructive cleanup confirmation dialog (Cancel autofocused) -->
-<dialog id="confirm-delete-dialog" aria-labelledby="confirm-delete-title">
-  <h2 id="confirm-delete-title" class="danger-text">Permanently delete originals?</h2>
-  <p id="confirm-delete-summary"></p>
-  <p class="note">Binding: <code id="confirm-delete-binding"></code></p>
-  <label class="field" style="margin-top:12px">Type DELETE ORIGINALS to confirm
-    <input id="confirm-delete-input" type="text" autocomplete="off" placeholder="DELETE ORIGINALS">
-  </label>
-  <div class="row" style="justify-content:flex-end; margin-top:16px">
-    <button id="confirm-delete-cancel" type="button" autofocus>Cancel</button>
-    <button id="confirm-delete-execute" type="button" class="danger" disabled>Permanently delete</button>
+<!-- Destructive cleanup confirmation dialog (Cancel takes focus) -->
+<dialog id="confirm-delete-dialog" class="narrow" aria-labelledby="confirm-delete-title">
+  <div class="dialog-body">
+    <div class="stack-tight">
+      <h2 id="confirm-delete-title">Permanently delete originals?</h2>
+      <p id="confirm-delete-summary"></p>
+      <p class="note">This cannot be undone. Acceptance binding <code id="confirm-delete-binding"></code></p>
+    </div>
+    <label class="field">Type DELETE ORIGINALS to confirm
+      <input id="confirm-delete-input" type="text" autocomplete="off" spellcheck="false" placeholder="DELETE ORIGINALS">
+    </label>
+    <div class="dialog-actions">
+      <button id="confirm-delete-cancel" type="button" autofocus>Cancel, keep originals</button>
+      <button id="confirm-delete-execute" type="button" class="danger" disabled>Permanently delete</button>
+    </div>
   </div>
 </dialog>
 
 <!-- Preset delete confirmation dialog -->
-<dialog id="confirm-preset-dialog" aria-labelledby="confirm-preset-title">
-  <h2 id="confirm-preset-title">Delete preset?</h2>
-  <p id="confirm-preset-summary"></p>
-  <div class="row" style="justify-content:flex-end; margin-top:16px">
-    <button id="confirm-preset-cancel" type="button" autofocus>Cancel</button>
-    <button id="confirm-preset-ok" type="button" class="danger">Delete preset</button>
+<dialog id="confirm-preset-dialog" class="narrow" aria-labelledby="confirm-preset-title">
+  <div class="dialog-body">
+    <div class="stack-tight">
+      <h2 id="confirm-preset-title">Delete preset?</h2>
+      <p id="confirm-preset-summary"></p>
+    </div>
+    <div class="dialog-actions">
+      <button id="confirm-preset-cancel" type="button" autofocus>Cancel</button>
+      <button id="confirm-preset-ok" type="button" class="danger">Delete preset</button>
+    </div>
   </div>
 </dialog>
-
-<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
 <script id="boot" type="application/json">__BOOT__</script>
 <script src="/assets/app.js"></script>
