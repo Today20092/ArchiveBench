@@ -11,6 +11,22 @@
 
 ArchiveBench has zero Python runtime dependencies (it uses the standard library HTTP/SSE server for its local Web UI). Node is not needed to run ArchiveBench, open the Web UI, or view reports. Git is needed only for the source-checkout route below. FFmpeg is installed separately and is not bundled with ArchiveBench.
 
+## One-line installer (recommended)
+
+Windows PowerShell (installs `uv`, `Gyan.FFmpeg` with `libvmaf` via `winget`/`scoop`, ArchiveBench with Python 3.15, and refreshes Send to shortcuts):
+
+```powershell
+irm https://raw.githubusercontent.com/Today20092/ArchiveBench/main/scripts/install.ps1 | iex
+```
+
+macOS and Linux (experimental hardware encoders):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Today20092/ArchiveBench/main/scripts/install.sh | sh
+```
+
+Check prerequisites without changing anything using `-CheckOnly` (PowerShell) or `--check-only` (POSIX). Pass `-Workspace <folder>` / `--workspace <folder>` to also create an ICM ArchiveBench workspace, and `-WithSkill` / `--with-skill` to install the bundled agent skill.
+
 ## Install the command
 
 Install the v0.2.0 wheel from [GitHub Releases](https://github.com/Today20092/ArchiveBench/releases/tag/v0.2.0). It includes the terminal UI, Send to installer, fixed comparisons, archive jobs and optional agent skill.

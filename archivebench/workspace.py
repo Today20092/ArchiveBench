@@ -1,0 +1,558 @@
+"""ICM (Interpretable Context Methodology) archive workspace generator and status indexer."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .acceptance import inspect_acceptance
+from .calibration import load_eye_profile
+from .progressive import build_preset_pack, save_pack_to_library
+
+_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
+_STAGE_DIRS = (
+    "01_camera-profiles",
+    "02_presets",
+    "03_benchmarks",
+    "04_archive-jobs",
+)
+
+
+def _slug(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", value.casefold()).strip("-") or "item"
+
+
+def _write_if_missing(path: Path, content: str) -> bool:
+    if path.exists():
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return True
+
+
+def _entry_agents_md(name: str) -> str:
+    return f"""# {name}
+
+ArchiveBench ICM workspace: plain Markdown folders hold camera profiles, presets, benchmarks, and shoot jobs. Originals live outside this folder and stay untouched.
+
+## Where everything lives
+
+| Folder | Job | Contract |
+|---|---|---|
+| `_shared/` | Rules and synced personal eye profile (factory reference) | `_shared/rules.md` |
+| `_templates/` | Copyable templates for new cameras and shoots | `_templates/camera-profile.md` |
+| `01_camera-profiles/` | One Markdown profile per camera + personal VMAF floor | `01_camera-profiles/CONTEXT.md` |
+| `02_presets/` | Saved reusable archive preset JSONs | `02_presets/CONTEXT.md` |
+| `03_benchmarks/` | Dated benchmark notes, `check.md` verdicts, and `report.html` links | `03_benchmarks/CONTEXT.md` |
+| `04_archive-jobs/` | One folder per shoot with `status.md` and `check.md` | `04_archive-jobs/CONTEXT.md` |
+
+## Common agent commands
+
+- Inspect workspace status: `archivebench --json workspace status .`
+- Sync indexes & check links: `archivebench --json workspace sync .`
+- Inspect new camera footage: `archivebench --json matrix <clip>`
+- Run Scout benchmark (SSD): `archivebench --json bench <clip> --output 03_benchmarks/<name> --depth scout`
+- Record benchmark + presets: `archivebench --json workspace record-bench . --results 03_benchmarks/<name>/results.json --camera <slug>`
+- Record archive job status: `archivebench --json workspace record-job . --job <job.json> --shoot <slug>`
+- Launch visual UI / blind test: `archivebench ui --preset-directory 02_presets`
+
+## Safety rules
+
+Read `_shared/rules.md` before encoding or deleting anything. Never move or delete original footage until visual/editor acceptance and separate deletion confirmation are recorded.
+"""
+
+
+def _root_context_md() -> str:
+    return """# Workspace Architecture
+
+This workspace uses the Interpretable Context Methodology (ICM):
+
+- **Factory (stable across shoots):** `_shared/` rules and eye profile, plus `_templates/`.
+- **Product (new per camera or shoot):** numbered folders `01_` through `04_`.
+- **Checks:** every benchmark and shoot folder carries a `check.md` whose first line is `pass`, `pending: ...`, or `fail: ...`.
+- **Generated indexes:** `_index.md` files inside `01_`–`04_` are rebuilt by `archivebench workspace sync .` — do not hand-edit them.
+"""
+
+
+def _shared_rules_md() -> str:
+    return """# ArchiveBench Safety & Quality Rules
+
+1. Originals remain untouched during every benchmark and archive job.
+2. Check `advisories` before encoding (Windows Resolve Free 10-bit decode, HDR/Log LUT review, VFR sync, embedded timecode/data, HDD scratch, battery/heat soak).
+3. Never convert 4:2:2 footage to 4:2:0 silently; use `--lane 420-10-original` only with explicit approval.
+4. Keep `timecode_mode=preserve`, `data_mode=preserve`, and `audio_mode=copy` when editing projects must relink.
+5. Original deletion always requires separate acceptance (`visual` + `editor`, or `quality-tradeoff`) plus exact deletion confirmation.
+"""
+
+
+def _stage_context(title: str, inputs: str, process: str, outputs: str, check: str) -> str:
+    return f"""# {title}
+
+## Inputs
+
+{inputs}
+
+## Process
+
+{process}
+
+## Outputs
+
+{outputs}
+
+## Check
+
+{check}
+"""
+
+
+def _eye_profile_md(profile: dict[str, Any] | None) -> str:
+    if not profile:
+        return """---
+calibrated: false
+personal_vmaf_floor: null
+---
+# Personal Eye Profile
+
+Not calibrated yet. Run `archivebench ui` and take the 30-second Blind Eye Test, or run:
+
+`archivebench calibrate apply <results.json> --floor 90 --save-profile`
+"""
+    return f"""---
+calibrated: true
+personal_vmaf_floor: {profile.get("personal_vmaf_floor")}
+updated_at: {profile.get("updated_at", "")}
+---
+# Personal Eye Profile
+
+- **Personal VMAF floor:** `{profile.get("personal_vmaf_floor")}`
+- **Updated:** {profile.get("updated_at", "unknown")}
+- **Note:** {profile.get("note", "")}
+"""
+
+
+def _build_index_md(stage_dir: Path, title: str) -> str:
+    lines = [
+        f"# {title} Index",
+        "",
+        "<!-- Generated by archivebench workspace sync. Do not edit by hand. -->",
+        "",
+    ]
+    entries = sorted(
+        p
+        for p in stage_dir.iterdir()
+        if p.name not in ("CONTEXT.md", "_index.md") and not p.name.startswith(".")
+    )
+    if not entries:
+        lines.append("_Empty — nothing recorded yet._")
+        return "\n".join(lines) + "\n"
+    for entry in entries:
+        if entry.is_dir():
+            check_file = entry / "check.md"
+            status = ""
+            if check_file.is_file():
+                first = check_file.read_text(encoding="utf-8").splitlines()[0].strip()
+                status = f" — `{first}`"
+            target = (
+                f"{entry.name}/status.md" if (entry / "status.md").is_file() else f"{entry.name}/"
+            )
+            lines.append(f"- [{entry.name}]({target}){status}")
+        else:
+            lines.append(f"- [{entry.name}]({entry.name})")
+    return "\n".join(lines) + "\n"
+
+
+def _check_links(root: Path) -> list[dict[str, str]]:
+    broken: list[dict[str, str]] = []
+    for md in sorted(root.rglob("*.md")):
+        if any(part.startswith(".") for part in md.relative_to(root).parts):
+            continue
+        text = md.read_text(encoding="utf-8")
+        for match in _LINK_RE.finditer(text):
+            raw = match.group(1).strip()
+            if (
+                not raw
+                or raw.startswith(("http://", "https://", "mailto:", "file://"))
+                or "<" in raw
+                or ">" in raw
+            ):
+                continue
+            target = (md.parent / raw).resolve()
+            if not target.exists():
+                broken.append(
+                    {
+                        "source": md.relative_to(root).as_posix(),
+                        "target": raw,
+                    }
+                )
+    return broken
+
+
+def init_workspace(root: Path, *, name: str = "ArchiveBench Workspace") -> dict[str, Any]:
+    """Scaffold an idempotent ICM ArchiveBench workspace folder."""
+    ws = root.resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    created: list[str] = []
+
+    files: dict[str, str] = {
+        "AGENTS.md": _entry_agents_md(name),
+        "CLAUDE.md": "Read AGENTS.md.\n",
+        "GEMINI.md": "Read AGENTS.md.\n",
+        "CONTEXT.md": _root_context_md(),
+        "_shared/rules.md": _shared_rules_md(),
+        "_templates/camera-profile.md": (
+            "---\n"
+            "camera: <slug>\n"
+            "resolution: <widthxheight>\n"
+            "pix_fmt: <yuv420p10le|yuv422p10le>\n"
+            "personal_vmaf_floor: null\n"
+            "status: template\n"
+            "---\n"
+            "# Camera Profile Template\n\n"
+            "Copy via `archivebench workspace record-bench` after measuring one representative clip.\n"
+        ),
+        "_templates/shoot-job.md": (
+            "---\n"
+            "shoot: <slug>\n"
+            "camera: <slug>\n"
+            "status: pending\n"
+            "---\n"
+            "# Shoot Archive Status Template\n\n"
+            "Updated via `archivebench workspace record-job` after preflight or batch archive.\n"
+        ),
+        "01_camera-profiles/CONTEXT.md": _stage_context(
+            "01 Camera Profiles",
+            "- Working: benchmark summaries from `../03_benchmarks/`\n- Reference: `../_shared/eye-profile.md`, `../_templates/camera-profile.md`",
+            "Store one Markdown profile per camera format linking to its best presets and eye calibration floor.",
+            "- `<camera-slug>.md` with YAML frontmatter and relative links to presets and reports.",
+            "Status line is `calibrated` (eye test saved) or `measured` (metrics only); links resolve.",
+        ),
+        "02_presets/CONTEXT.md": _stage_context(
+            "02 Presets",
+            "- Working: 4-slot Preset Packs from `archivebench workspace record-bench`",
+            "Store portable `archive-preset` JSON files reused across future shoots.",
+            "- `<goal>-<encoder>-q<N>.json` files validated by `resolve_settings()`.",
+            "Every JSON file passes `archivebench preset inspect <file>`.",
+        ),
+        "03_benchmarks/CONTEXT.md": _stage_context(
+            "03 Benchmarks",
+            "- Working: raw camera clips (outside workspace) + `../_shared/rules.md`",
+            "Run progressive benchmarks (Scout -> Quick -> Standard -> Thorough) on SSD scratch.",
+            "- `<run-name>/results.json`, `<run-name>/report.html`, `<run-name>.md`, and `<run-name>/check.md`.",
+            "`check.md` starts with `pass` when benchmark completed with no fatal errors, or `fail: <reason>`.",
+        ),
+        "04_archive-jobs/CONTEXT.md": _stage_context(
+            "04 Archive Jobs",
+            "- Working: shoot folders (outside workspace) + presets from `../02_presets/`",
+            "Preflight, encode verified copies, inspect in editor/player, and only then consider cleanup.",
+            "- `<shoot-slug>/status.md` and `<shoot-slug>/check.md`.",
+            "`check.md` starts with `pass` only after verification AND acceptance; `pending:` or `fail:` stops deletion.",
+        ),
+    }
+    for rel, content in files.items():
+        if _write_if_missing(ws / rel, content):
+            created.append(rel)
+
+    sync = sync_workspace(ws)
+    return {
+        "workspace": str(ws),
+        "created": created,
+        "broken_links": sync["broken_links"],
+        "next": [
+            f'archivebench --json workspace status "{ws}"',
+            f'archivebench ui --preset-directory "{ws / "02_presets"}"',
+        ],
+    }
+
+
+def sync_workspace(root: Path) -> dict[str, Any]:
+    """Refresh generated _index.md files and _shared/eye-profile.md, and verify internal links."""
+    ws = root.resolve()
+    if not ws.is_dir():
+        raise ValueError(f"Workspace folder not found: {ws}")
+    eye = load_eye_profile()
+    shared = ws / "_shared"
+    shared.mkdir(parents=True, exist_ok=True)
+    (shared / "eye-profile.md").write_text(_eye_profile_md(eye), encoding="utf-8")
+
+    titles = {
+        "01_camera-profiles": "01 Camera Profiles",
+        "02_presets": "02 Presets",
+        "03_benchmarks": "03 Benchmarks",
+        "04_archive-jobs": "04 Archive Jobs",
+    }
+    indexes: list[str] = []
+    for rel in _STAGE_DIRS:
+        stage = ws / rel
+        stage.mkdir(parents=True, exist_ok=True)
+        idx_path = stage / "_index.md"
+        idx_path.write_text(_build_index_md(stage, titles[rel]), encoding="utf-8")
+        indexes.append(f"{rel}/_index.md")
+
+    broken = _check_links(ws)
+    return {"workspace": str(ws), "indexes": indexes, "broken_links": broken}
+
+
+def record_benchmark(
+    root: Path,
+    results_path: Path,
+    *,
+    camera: str | None = None,
+    save_presets: bool = True,
+) -> dict[str, Any]:
+    """Record a completed progressive benchmark into the ICM workspace shelves."""
+    ws = root.resolve()
+    if not (ws / "AGENTS.md").is_file():
+        init_workspace(ws)
+    res_file = results_path.resolve()
+    if not res_file.is_file():
+        raise ValueError(f"results.json not found: {res_file}")
+    result = json.loads(res_file.read_text(encoding="utf-8"))
+    pack = result.get("preset_pack") or build_preset_pack(result)
+
+    saved_presets: list[dict[str, Any]] = []
+    if save_presets and pack.get("slots"):
+        saved_presets = save_pack_to_library(pack, ws / "02_presets", overwrite=True)
+
+    run_dir = res_file.parent
+    run_slug = _slug(run_dir.name)
+    samples = [s for s in result.get("samples", []) if s.get("stage", "tuning") == "tuning"]
+    first_video = samples[0].get("video", {}) if samples else {}
+    res_text = f"{first_video.get('width', '?')}x{first_video.get('height', '?')}"
+    pix_fmt = str(first_video.get("pix_fmt", "unknown"))
+    cam_slug = _slug(camera or f"{res_text}-{pix_fmt}")
+
+    # Write benchmark summary note & check.md.
+    bench_dir = ws / "03_benchmarks"
+    bench_dir.mkdir(parents=True, exist_ok=True)
+    status = str(result.get("status", "unknown"))
+    advisories = result.get("advisories", [])
+    pareto = pack.get("pareto_analysis") or result.get("pareto_analysis") or {}
+    report_path = run_dir / "report.html"
+    report_link = (
+        f"[report.html]({report_path.as_uri()})"
+        if report_path.is_file()
+        else "report.html not generated"
+    )
+    preset_lines = [
+        f"- **{item['label']}:** [{Path(item['path']).name}](../02_presets/{Path(item['path']).name})"
+        for item in saved_presets
+    ]
+    adv_lines = [f"- `{a['severity']}` **{a['title']}** — {a['action']}" for a in advisories] or [
+        "- None detected."
+    ]
+    tel = result.get("telemetry") or {}
+    tel_line = (
+        f"peak GPU {tel.get('peak_gpu_temp_c')}°C, {tel.get('peak_gpu_power_w')} W, "
+        f"throttled={tel.get('throttled')}"
+        if tel.get("available")
+        else "unavailable"
+    )
+    note_md = "\n".join(
+        [
+            "---",
+            f"run: {run_slug}",
+            f"camera: {cam_slug}",
+            f"status: {status}",
+            f"depth: {result.get('config', {}).get('depth', 'unknown')}",
+            f"recorded_at: {datetime.now(timezone.utc).isoformat()}",
+            "---",
+            f"# Benchmark: {run_dir.name}",
+            "",
+            f"- **Report:** {report_link}",
+            f"- **Footage:** {res_text}, `{pix_fmt}`, {len(result.get('trials', []))} trials",
+            f"- **Pareto sweet spot:** {pareto.get('summary', 'n/a')}",
+            f"- **Telemetry:** {tel_line}",
+            "",
+            "## Saved presets",
+            "",
+            *(preset_lines or ["- None saved."]),
+            "",
+            "## Advisories",
+            "",
+            *adv_lines,
+            "",
+        ]
+    )
+    (bench_dir / f"{run_slug}.md").write_text(note_md, encoding="utf-8")
+
+    check_dir = bench_dir / run_slug
+    check_dir.mkdir(parents=True, exist_ok=True)
+    check_line = "pass" if status == "completed" else f"fail: benchmark status is {status}"
+    (check_dir / "check.md").write_text(
+        f"{check_line}\n\nRecorded {datetime.now(timezone.utc).isoformat()}.\n",
+        encoding="utf-8",
+    )
+
+    # Write camera profile.
+    eye = result.get("eye_calibration") or load_eye_profile()
+    floor = eye.get("personal_vmaf_floor") if eye else pack.get("quality_floor")
+    prof_status = "calibrated" if floor is not None else "measured"
+    cam_md = "\n".join(
+        [
+            "---",
+            f"camera: {cam_slug}",
+            f"resolution: {res_text}",
+            f"pix_fmt: {pix_fmt}",
+            f"personal_vmaf_floor: {floor if floor is not None else 'null'}",
+            f"status: {prof_status}",
+            f"latest_benchmark: ../03_benchmarks/{run_slug}.md",
+            "---",
+            f"# Camera Profile: {cam_slug}",
+            "",
+            f"- **Format:** {res_text}, `{pix_fmt}`",
+            f"- **Personal VMAF floor:** `{floor}`"
+            if floor is not None
+            else "- **Personal VMAF floor:** not calibrated yet",
+            f"- **Latest benchmark:** [{run_slug}](../03_benchmarks/{run_slug}.md)",
+            f"- **Pareto sweet spot:** {pareto.get('summary', 'n/a')}",
+            "",
+            "## Presets",
+            "",
+            *(preset_lines or ["- Run with `--save-presets` to populate `02_presets/`."]),
+            "",
+            "## Advisories",
+            "",
+            *adv_lines,
+            "",
+        ]
+    )
+    cam_path = ws / "01_camera-profiles" / f"{cam_slug}.md"
+    cam_path.write_text(cam_md, encoding="utf-8")
+
+    sync = sync_workspace(ws)
+    return {
+        "workspace": str(ws),
+        "camera_profile": str(cam_path),
+        "benchmark_note": str(bench_dir / f"{run_slug}.md"),
+        "saved_presets": saved_presets,
+        "check": check_line,
+        "broken_links": sync["broken_links"],
+    }
+
+
+def record_archive_job(
+    root: Path,
+    job_path: Path,
+    *,
+    shoot: str | None = None,
+) -> dict[str, Any]:
+    """Record an archive job's verification and acceptance status into 04_archive-jobs/."""
+    ws = root.resolve()
+    if not (ws / "AGENTS.md").is_file():
+        init_workspace(ws)
+    job_file = job_path.resolve()
+    job = json.loads(job_file.read_text(encoding="utf-8"))
+    out_root = Path(job["output_root"])
+    shoot_slug = _slug(shoot or out_root.name)
+    job_dir = ws / "04_archive-jobs" / shoot_slug
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest_path = out_root / "archive-manifest.json"
+    statuses: dict[str, int] = {}
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for rec in manifest.get("records", []):
+            st = str(rec.get("status", "unknown"))
+            statuses[st] = statuses.get(st, 0) + 1
+    eligible_count = 0
+    try:
+        acc = inspect_acceptance(out_root)
+        eligible_count = len(acc.get("eligible", []))
+    except ValueError, OSError:
+        acc = {}
+
+    failed = statuses.get("failed", 0)
+    if failed > 0:
+        check_line = f"fail: {failed} clip(s) failed archive verification"
+        stage_status = "failed"
+    elif eligible_count > 0:
+        check_line = "pass"
+        stage_status = "accepted"
+    elif manifest_path.is_file():
+        check_line = "pending: awaiting visual/editor or quality-tradeoff acceptance"
+        stage_status = "verified"
+    else:
+        check_line = "pending: archive job not executed yet"
+        stage_status = "planned"
+
+    status_md = "\n".join(
+        [
+            "---",
+            f"shoot: {shoot_slug}",
+            f"status: {stage_status}",
+            f"eligible_for_cleanup: {eligible_count}",
+            f"updated_at: {datetime.now(timezone.utc).isoformat()}",
+            "---",
+            f"# Shoot Archive: {shoot_slug}",
+            "",
+            f"- **Job config:** `{job_file}`",
+            f"- **Output folder:** `{out_root}`",
+            f"- **File counts:** `{json.dumps(statuses)}`",
+            f"- **Eligible for approved deletion:** {eligible_count}",
+            "",
+            "Originals stay untouched until visual/editor acceptance and explicit deletion approval.",
+            "",
+        ]
+    )
+    (job_dir / "status.md").write_text(status_md, encoding="utf-8")
+    (job_dir / "check.md").write_text(f"{check_line}\n", encoding="utf-8")
+    sync = sync_workspace(ws)
+    return {
+        "workspace": str(ws),
+        "shoot_dir": str(job_dir),
+        "status": stage_status,
+        "check": check_line,
+        "broken_links": sync["broken_links"],
+    }
+
+
+def workspace_status(root: Path) -> dict[str, Any]:
+    """Read workspace state purely from disk (files + check.md first lines + link check)."""
+    ws = root.resolve()
+    if not ws.is_dir():
+        raise ValueError(f"Workspace folder not found: {ws}")
+    profiles = sorted(
+        p.stem
+        for p in (ws / "01_camera-profiles").glob("*.md")
+        if p.name not in ("CONTEXT.md", "_index.md")
+    )
+    presets = sorted(p.name for p in (ws / "02_presets").glob("*.json"))
+    benchmarks: list[dict[str, str]] = []
+    bench_dir = ws / "03_benchmarks"
+    if bench_dir.is_dir():
+        for note in sorted(bench_dir.glob("*.md")):
+            if note.name in ("CONTEXT.md", "_index.md"):
+                continue
+            chk = bench_dir / note.stem / "check.md"
+            verdict = (
+                chk.read_text(encoding="utf-8").splitlines()[0].strip()
+                if chk.is_file()
+                else "unknown"
+            )
+            benchmarks.append({"name": note.stem, "check": verdict})
+    jobs: list[dict[str, str]] = []
+    jobs_dir = ws / "04_archive-jobs"
+    if jobs_dir.is_dir():
+        for folder in sorted(p for p in jobs_dir.iterdir() if p.is_dir()):
+            chk = folder / "check.md"
+            verdict = (
+                chk.read_text(encoding="utf-8").splitlines()[0].strip()
+                if chk.is_file()
+                else "unknown"
+            )
+            jobs.append({"shoot": folder.name, "check": verdict})
+    return {
+        "workspace": str(ws),
+        "initialized": (ws / "AGENTS.md").is_file(),
+        "camera_profiles": profiles,
+        "presets": presets,
+        "benchmarks": benchmarks,
+        "archive_jobs": jobs,
+        "eye_profile": load_eye_profile(),
+        "broken_links": _check_links(ws),
+        "next": [f'archivebench ui --preset-directory "{ws / "02_presets"}"'],
+    }

@@ -437,10 +437,50 @@ def summary_text(summary: dict[str, Any]) -> str:
 
 def plan_report(job: dict[str, Any], plan: dict[str, Any], files: bool = False) -> dict[str, Any]:
     """The plan for agents: summary first, the job's settings once, per-file rows on request."""
+    from .advisories import collect_advisories
+
     settings = resolve_settings(job["preset"])
+    summary = plan.get("summary") or summarize(plan)
+    clip_summaries: list[dict[str, Any]] = []
+    est_seconds = 0.0
+    est_bytes = 0
+    for row in plan.get("files", []):
+        meta = row.get("video") or row.get("source_video") or {}
+        if isinstance(meta, dict):
+            clip_summaries.append(
+                {
+                    "name": Path(row.get("relative", row.get("source", ""))).name,
+                    "path": row.get("source", ""),
+                    "pix_fmt": meta.get("pix_fmt", ""),
+                    "codec": meta.get("codec_name", ""),
+                    "fps": meta.get("avg_frame_rate", ""),
+                    "r_frame_rate": meta.get("r_frame_rate", ""),
+                    "color_transfer": meta.get("color_transfer", ""),
+                    "color_primaries": meta.get("color_primaries", ""),
+                    "color_space": meta.get("color_space", ""),
+                    "has_timecode": bool(row.get("timecode")),
+                    "has_data_stream": bool(row.get("data_streams")),
+                    "audio_streams": len(row.get("audio_streams") or []),
+                }
+            )
+        est = row.get("estimates") or {}
+        if est.get("encode_seconds"):
+            est_seconds += float(est["encode_seconds"])
+        if est.get("video_bytes"):
+            est_bytes += int(est["video_bytes"])
+    advisories = collect_advisories(
+        clips=clip_summaries,
+        encoders=[settings["encoder"]] if settings.get("encoder") else None,
+        container=settings.get("container"),
+        policies=settings,
+        output_dir=Path(job["output_root"]) if job.get("output_root") else None,
+        estimated_output_bytes=est_bytes or None,
+        estimated_seconds=est_seconds or None,
+    )
     report: dict[str, Any] = {
-        "summary": plan.get("summary") or summarize(plan),
+        "summary": summary,
         "settings": settings,
+        "advisories": advisories,
         **{k: v for k, v in plan.items() if k not in ("files", "summary", "alternatives")},
     }
     if "alternatives" in plan:

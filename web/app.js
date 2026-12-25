@@ -590,7 +590,37 @@ function renderMatrix() {
       syncBench();
     });
   });
+  renderAdvisories('matrix-advisories', m.advisories || [], 'Things to know before encoding');
   syncBench();
+}
+
+function renderAdvisories(panelId, items, heading) {
+  const panel = $(panelId);
+  const summary = $(`${panelId}-summary`);
+  const list = $(`${panelId}-list`);
+  if (!panel || !summary || !list) return;
+  if (!items.length) {
+    panel.hidden = true;
+    panel.open = false;
+    list.innerHTML = '';
+    return;
+  }
+  const warns = items.filter((a) => a.severity === 'warning').length;
+  summary.textContent = `${heading} (${items.length}${warns ? ` · ${plural(warns, 'warning')}` : ''})`;
+  list.innerHTML = items
+    .map(
+      (a) => `<div class="advisory-item">
+        <div class="advisory-head">
+          <span class="chip ${a.severity === 'warning' ? 'warn' : 'info'}">${a.severity === 'warning' ? '! Warning' : 'Note'}</span>
+          <strong>${esc(a.title)}</strong>
+        </div>
+        <p>${esc(a.message)}</p>
+        <p class="note">${esc(a.action)}</p>
+      </div>`,
+    )
+    .join('');
+  panel.open = warns > 0;
+  panel.hidden = false;
 }
 
 // The 4:2:2 callout carries its own opt-in, mirrored onto the lane row.
@@ -1541,6 +1571,7 @@ $('archive-preflight-btn').addEventListener('click', async () => {
         </tr>`,
       )
       .join('');
+    renderAdvisories('archive-advisories', res.advisories || [], 'Things to know before archiving');
     syncArchive();
     setStatus('Preflight complete.');
   } catch (err) {

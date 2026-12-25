@@ -553,6 +553,20 @@ def main() -> None:
     cal.add_argument("--floor", type=float, help="Personal VMAF floor (75-99) for apply")
     cal.add_argument("--save-profile", action="store_true", help="Save floor to user eye profile")
     cal.add_argument("--clear", action="store_true", help="Clear saved profile (operation=profile)")
+    ws = commands.add_parser(
+        "workspace",
+        help="Create, inspect, sync, or record into an ICM ArchiveBench workspace folder",
+        epilog="example: archivebench --json workspace init 'D:\\ArchiveBench Workspace'",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ws.add_argument("operation", choices=("init", "status", "sync", "record-bench", "record-job"))
+    ws.add_argument("folder", type=Path)
+    ws.add_argument("--name", default="ArchiveBench Workspace")
+    ws.add_argument("--results", type=Path, help="results.json for record-bench")
+    ws.add_argument("--camera", help="Camera profile slug for record-bench")
+    ws.add_argument("--no-presets", action="store_true", help="Skip saving presets on record-bench")
+    ws.add_argument("--job", type=Path, help="Job JSON path for record-job")
+    ws.add_argument("--shoot", help="Shoot slug for record-job")
     ui = commands.add_parser(
         "ui",
         help="Launch the local ArchiveBench Web UI",
@@ -776,6 +790,7 @@ def main() -> None:
                 value["note"] = (
                     "Hardware/FFmpeg limits exclude known unsupported formats. Remaining candidates need doctor --config CONFIG for bounded exact-format probes."
                 )
+            from .advisories import collect_advisories
             from .calibration import load_eye_profile
             from .scoring import detect_scoring_backends
             from .telemetry import snapshot_sensors
@@ -783,6 +798,7 @@ def main() -> None:
             value["telemetry"] = snapshot_sensors()
             value["scoring_backends"] = detect_scoring_backends()
             value["eye_profile"] = load_eye_profile()
+            value["advisories"] = collect_advisories(telemetry=value["telemetry"])
             print(json.dumps(value, indent=2))
         elif args.command == "scan":
             print(json.dumps([str(path) for path in candidates(args.source.resolve())], indent=2))
@@ -1018,6 +1034,7 @@ def main() -> None:
                     "validation_status": value.get("validation_status", "measured starting points"),
                     "scoring_backends": value.get("scoring_backends"),
                     "pareto_analysis": value.get("pareto_analysis"),
+                    "advisories": value.get("advisories", []),
                     "telemetry": value.get("telemetry"),
                     "warnings": value.get("warnings", []),
                     "preset_pack": value.get("preset_pack"),
@@ -1110,6 +1127,35 @@ def main() -> None:
                     floor = args.floor
                     res = apply_quality_floor(run_dir, floor, save_profile=args.save_profile)
                     print(json.dumps(res, indent=2))
+        elif args.command == "workspace":
+            from .workspace import (
+                init_workspace,
+                record_archive_job,
+                record_benchmark,
+                sync_workspace,
+                workspace_status,
+            )
+
+            if args.operation == "init":
+                ws_out = init_workspace(args.folder, name=args.name)
+            elif args.operation == "status":
+                ws_out = workspace_status(args.folder)
+            elif args.operation == "sync":
+                ws_out = sync_workspace(args.folder)
+            elif args.operation == "record-bench":
+                if args.results is None:
+                    raise ValueError("Supply --results path/to/results.json")
+                ws_out = record_benchmark(
+                    args.folder,
+                    args.results,
+                    camera=args.camera,
+                    save_presets=not args.no_presets,
+                )
+            else:
+                if args.job is None:
+                    raise ValueError("Supply --job path/to/job.json")
+                ws_out = record_archive_job(args.folder, args.job, shoot=args.shoot)
+            print(json.dumps(ws_out, indent=2))
         elif args.command == "ui":
             from .ui import serve_ui
 
