@@ -711,60 +711,101 @@ def _frontier_keys(rows: list[dict[str, Any]]) -> set[tuple[str, str, str, int]]
     }
 
 
+def _scored(trial: dict[str, Any]) -> bool:
+    score = trial.get("vmaf")
+    return score is not None and type(score) in (int, float) and math.isfinite(score)
+
+
 def aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
-    tuning_samples = [s for s in result.get("samples", []) if s.get("stage", "tuning") == "tuning"]
-    sample_map = {s["id"]: s for s in tuning_samples}
-    groups: dict[tuple[str, str, str, int], dict[str, dict[str, Any]]] = {}
+    config = result.get("config", {})
+    samples = result.get("samples", [])
+    tuning = [s for s in samples if s.get("stage", "tuning") == "tuning"]
+    sample_map = {s["id"]: s for s in tuning}
+    required = (
+        {f"sample-{i + 1}" for i in range(len(config["samples"]))}
+        if "samples" in config
+        else set(sample_map)
+    )
+    fresh = [s for s in samples if s.get("stage") == "validation"]
+    plan = config.get("validation_samples", [])
+    count = len(plan)
+    val_req = int(result.get("validation_required", 0))
+    expected = {f"validation-{i + 1}": section for i, section in enumerate(plan)}
+    fresh_matches = (
+        len(fresh) == count == val_req > 0
+        and {s["id"] for s in fresh} == set(expected)
+        and required.isdisjoint(expected)
+        and all(
+            "start" not in expected[s["id"]] or s.get("start") == expected[s["id"]]["start"]
+            for s in fresh
+        )
+        and all(
+            a["start"] + a["seconds"] <= b["start"] or b["start"] + b["seconds"] <= a["start"]
+            for i, a in enumerate(plan)
+            for b in [*config.get("samples", []), *plan[:i]]
+            if a.get("path") and a["path"] == b.get("path")
+        )
+    )
+    groups: dict[tuple[str, str, str, int], list[dict[str, Any]]] = {}
     for trial in result.get("trials", []):
-        if trial.get("stage", "tuning") != "tuning":
-            continue
-        if trial["sample"] not in sample_map:
-            continue
-        groups.setdefault(_config_key(trial), {})[trial["sample"]] = trial
+        if type(trial.get("quality")) is int:
+            groups.setdefault(_config_key(trial), []).append(trial)
     rows: list[dict[str, Any]] = []
-    for (variant, encoder, effort, quality), by_sample in groups.items():
+    for key, measurements in groups.items():
+        variant, encoder, effort, quality = key
+        tuned = [t for t in measurements if t.get("stage", "tuning") == "tuning"]
+        by_sample = {t["sample"]: t for t in tuned if t["sample"] in sample_map and _scored(t)}
         trials = list(by_sample.values())
-        if any(t.get("vmaf") is None or not math.isfinite(float(t["vmaf"])) for t in trials):
+        if not trials:
             continue
+        validation = [t for t in measurements if t.get("stage") == "validation"]
+        scores = {
+            t["sample"]: t["vmaf"] for t in validation if t["sample"] in expected and _scored(t)
+        }
+        failures = [
+            f
+            for f in result.get("skipped", [])
+            if f.get("stage") in ("tuning", "validation")
+            and f.get("quality") == quality
+            and _config_key(f) == key
+        ]
+        complete = (
+            set(by_sample) == required == set(sample_map)
+            and len(tuned) == len(required) == len(tuning)
+            and not any(f["stage"] == "tuning" for f in failures)
+        )
+        shortlisted = [
+            c
+            for c in result.get("validation_shortlist", [])
+            if c.get("quality") == quality and _config_key(c) == key
+        ]
+        if any(f.get("terminal") for f in failures):
+            status = "failed"
+        elif not complete or failures:
+            status = "incomplete"
+        elif config.get("strategy") == "fixed":
+            status = "measured starting point"
+        elif not shortlisted:
+            status = (
+                "provisional"
+                if count or val_req or config.get("depth") == "thorough"
+                else "measured starting point"
+            )
+        elif (
+            len(shortlisted) != 1
+            or not fresh_matches
+            or len(validation) != count
+            or set(scores) != set(expected)
+        ):
+            status = "incomplete"
+        else:
+            status = "complete"
         seconds = sum(sample_map[sid]["seconds"] for sid in by_sample)
         total_bytes = sum(t["bytes"] for t in trials)
         total_encode = sum(t["encode_seconds"] for t in trials)
         min_vmaf = min(float(t["vmaf"]) for t in trials)
         p5_vals = [t["vmaf_p5"] for t in trials if t.get("vmaf_p5") is not None]
         ssim_vals = [t["ssim"] for t in trials if t.get("ssim") is not None]
-        validation = [
-            t
-            for t in result.get("trials", [])
-            if t.get("stage") == "validation"
-            and t.get("variant") == variant
-            and t["encoder"] == encoder
-            and t.get("effort", "balanced") == effort
-            and int(t["quality"]) == quality
-            and t.get("vmaf") is not None
-        ]
-        val_req = int(result.get("validation_required", 0))
-        shortlisted = next(
-            (
-                c
-                for c in result.get("validation_shortlist", [])
-                if c.get("variant") == variant
-                and c.get("encoder") == encoder
-                and c.get("effort", "balanced") == effort
-                and int(c.get("quality", -1)) == quality
-            ),
-            None,
-        )
-        if (
-            shortlisted
-            and shortlisted.get("evidence_status") == "validated"
-            and val_req > 0
-            and len(validation) >= val_req
-        ):
-            evidence_status = "validated"
-        elif shortlisted and shortlisted.get("evidence_status") == "failed":
-            evidence_status = "failed"
-        else:
-            evidence_status = "measured starting point"
         rows.append(
             {
                 "variant": variant,
@@ -775,9 +816,9 @@ def aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
                 "quality": quality,
                 "resolution": trials[0].get("resolution", "original"),
                 "pixel_format": trials[0].get("pixel_format", "source"),
-                "complete": len(by_sample) == len(tuning_samples) and bool(tuning_samples),
+                "complete": complete,
                 "coverage": len(by_sample),
-                "expected": len(tuning_samples),
+                "expected": len(required),
                 "sample_seconds": seconds,
                 "bytes": total_bytes,
                 "encode_seconds": total_encode,
@@ -786,19 +827,37 @@ def aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
                 "vmaf": min_vmaf,
                 "vmaf_p5": min(p5_vals) if p5_vals else None,
                 "ssim": min(ssim_vals) if ssim_vals else None,
-                "validation_coverage": len(validation),
-                "validation_expected": val_req,
-                "validation_vmaf": min(t["vmaf"] for t in validation) if validation else None,
-                "evidence_status": evidence_status,
+                "validation_coverage": len(scores),
+                "validation_expected": max(count, val_req),
+                "validation_vmaf": min(scores.values(), default=None),
+                "evidence_status": status,
                 "trials": trials,
             }
         )
     return rows
 
 
+def _target_status(row: dict[str, Any], target: float) -> str:
+    status = row["evidence_status"]
+    if status != "complete":
+        return status
+    return "validated" if min(row["vmaf"], row["validation_vmaf"]) >= target else "failed"
+
+
+_COVERAGE = (
+    "coverage",
+    "expected",
+    "validation_coverage",
+    "validation_expected",
+    "validation_vmaf",
+)
+
+
 def make_slot_preset(
-    result: dict[str, Any], row: dict[str, Any], slot: dict[str, Any], met_tier: bool
+    result: dict[str, Any], row: dict[str, Any], slot: dict[str, Any]
 ) -> dict[str, Any]:
+    target = slot["target_vmaf"]
+    status = _target_status(row, target)
     config = result["config"]
     variant = next(
         (v for v in format_variants(config) if v["id"] == row["variant"]),
@@ -831,8 +890,10 @@ def make_slot_preset(
         "benchmark_identity": result.get("identity"),
         "source_sample": row["trials"][0]["sample"],
         "vmaf": row["vmaf"],
-        "evidence_status": row["evidence_status"],
-        "validated": row["evidence_status"] == "validated",
+        "evidence_status": status,
+        "validated": status == "validated",
+        "validation_target": target,
+        **{k: row[k] for k in _COVERAGE},
     }
     policy = config.get("saved_policy", {})
     for key in ("container", "data_mode", "timecode_mode", "minimum_saving"):
@@ -849,15 +910,15 @@ def make_slot_preset(
     )
     effort_tag = f", {row['effort']}" if row["effort"] != "balanced" else ""
     tier_note = (
-        f"Meets VMAF {slot['target_vmaf']:.0f} target on measured samples."
-        if met_tier
-        else f"Best available fallback (did not reach VMAF {slot['target_vmaf']:.0f} target on measured samples)."
+        f"Validated at VMAF {target:g}."
+        if status == "validated"
+        else f"VMAF {target:g} target unconfirmed ({status})."
     )
     name = f"{slot['label']} ({codec} / {row['encoder']} q{row['quality']}{effort_tag})"
     description = (
         f"{codec} via {row['encoder']} ({hardware}{effort_tag}), Q{row['quality']}, "
         f"measured weakest VMAF {row['vmaf']:.2f}. {tier_note} "
-        f"Evidence: {row['evidence_status']}; visual review remains separate."
+        f"Fresh coverage {row['validation_coverage']}/{row['validation_expected']}. Visual review remains separate."
     )
     preset = make_preset(settings, name=name, description=description)
     env = result.get("environment", {})
@@ -885,7 +946,7 @@ def make_slot_preset(
         for s in tuning_samples
     ]
     preset["evidence"]["benchmark_identity"] = result.get("identity")
-    preset["evidence"]["measurement_status"] = row["evidence_status"]
+    preset["evidence"].update({k: settings[k] for k in ("validation_target", *_COVERAGE)})
     preset["evidence"]["visual_status"] = "unreviewed"
     preset["evidence"]["estimates"] = {
         "basis": "measured" if row["sample_seconds"] > 0 else "unknown",
@@ -910,10 +971,10 @@ def _slots_for_floor(quality_floor: float | None) -> tuple[dict[str, Any], ...]:
         return PACK_SLOTS
     floor = max(75.0, min(99.0, float(quality_floor)))
     targets = {
-        "max_quality": round(max(floor, min(98.5, max(floor + 2.5, 96.0))), 1),
-        "balanced": round(floor, 1),
-        "smallest": round(min(floor, max(80.0, floor - 3.0)), 1),
-        "fastest": round(floor, 1),
+        "max_quality": max(floor, min(98.5, max(floor + 2.5, 96.0))),
+        "balanced": floor,
+        "smallest": floor,
+        "fastest": floor,
     }
     return tuple(
         {
@@ -950,13 +1011,21 @@ def _select_pack_slots(
         )
     for slot in goals:
         target = slot["target_vmaf"]
-        qualifying = [r for r in pool if r["vmaf"] >= target]
-        met_tier = bool(qualifying)
-        candidates_pool = qualifying if qualifying else pool
+        validated = [r for r in pool if _target_status(r, target) == "validated"]
+        qualifying = validated or [
+            r
+            for r in pool
+            if r["vmaf"] >= target
+            and _target_status(r, target) != "failed"
+            and (r["validation_vmaf"] is None or r["validation_vmaf"] >= target)
+        ]
+        if slot["id"] == "smallest" and quality_floor is not None and not qualifying:
+            continue
+        candidates_pool = qualifying or pool
         if slot["id"] == "max_quality":
             chosen = (
                 min(candidates_pool, key=lambda r: (r["bytes"], r["encode_seconds"], r["encoder"]))
-                if met_tier
+                if qualifying
                 else max(candidates_pool, key=lambda r: (r["vmaf"], -r["bytes"]))
             )
         elif slot["id"] == "balanced":
@@ -968,7 +1037,7 @@ def _select_pack_slots(
                         -r["vmaf"],
                     ),
                 )
-                if met_tier
+                if qualifying
                 else min(candidates_pool, key=lambda r: (abs(r["vmaf"] - target), r["bytes"]))
             )
         elif slot["id"] == "smallest":
@@ -980,7 +1049,8 @@ def _select_pack_slots(
                 candidates_pool, key=lambda r: (r["encode_seconds"], r["bytes"], -r["vmaf"])
             )
 
-        preset = make_slot_preset(result, chosen, slot, met_tier)
+        preset = make_slot_preset(result, chosen, slot)
+        status = preset["evidence"]["measurement_status"]
         orig_bps = statistics.mean(
             [s["original_bps"] for s in result.get("samples", []) if s.get("original_bps", 0) > 0]
             or [0.0]
@@ -994,7 +1064,7 @@ def _select_pack_slots(
                 "label": slot["label"],
                 "description": slot["description"],
                 "target_vmaf": target,
-                "met_tier": met_tier,
+                "met_tier": status == "validated",
                 "variant": chosen["variant"],
                 "variant_label": chosen["variant_label"],
                 "encoder": chosen["encoder"],
@@ -1012,13 +1082,10 @@ def _select_pack_slots(
                 "video_bytes_per_second": chosen["video_bytes_per_second"],
                 "encode_seconds_per_second": chosen["encode_seconds_per_second"],
                 "estimated_saving_percent": est_saving,
-                "evidence_status": chosen["evidence_status"],
+                "evidence_status": status,
                 "complete": chosen["complete"],
-                "note": (
-                    f"Meets VMAF {target:.0f}"
-                    if met_tier
-                    else f"Did not reach VMAF {target:.0f}; closest measured fallback"
-                ),
+                **{k: chosen[k] for k in _COVERAGE},
+                "note": f"VMAF {target:g} · {status}",
                 "preset": preset,
             }
         )
@@ -1034,9 +1101,7 @@ def build_preset_pack(
     if result.get("config", {}).get("goal") and quality_floor is None:
         quality_floor = result["config"]["quality_floor"]
     clamped_floor = (
-        round(max(75.0, min(99.0, float(quality_floor))) * 2.0) / 2.0
-        if quality_floor is not None
-        else None
+        max(75.0, min(99.0, float(quality_floor))) if quality_floor is not None else None
     )
     rows = aggregate_configs(result)
     if result.get("config", {}).get("goal"):
@@ -1054,7 +1119,7 @@ def build_preset_pack(
         for variant, vrows in by_variant.items()
     }
     slots = _select_pack_slots(result, rows, quality_floor=clamped_floor)
-    pareto_analysis = analyze_pareto_frontier(rows)
+    pareto_analysis = analyze_pareto_frontier([r for r in rows if r["complete"]])
     savings_vs_default_pct: float | None = None
     savings_vs_default_bps: float | None = None
     if clamped_floor is not None and rows:
@@ -1064,6 +1129,8 @@ def build_preset_pack(
         if (
             default_bal
             and custom_bal
+            and default_bal["complete"]
+            and custom_bal["complete"]
             and default_bal.get("bytes", 0) > 0
             and custom_bal.get("bytes", 0) > 0
         ):
@@ -1093,7 +1160,48 @@ def build_preset_pack(
     }
 
 
-def _saved_floor(result: dict[str, Any]) -> float | None:
+def _validation_candidates(pack: dict[str, Any]) -> list[dict[str, Any]]:
+    candidates: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+    for slots in pack["variants"].values():
+        for slot in slots:
+            target = slot["target_vmaf"]
+            if not slot["complete"] or slot["preset"]["settings"]["vmaf"] < target:
+                continue
+            candidate = candidates.setdefault(
+                _config_key(slot),
+                {
+                    **{k: slot[k] for k in ("variant", "encoder", "effort", "quality")},
+                    "targets": [],
+                },
+            )
+            if target not in candidate["targets"]:
+                candidate["targets"].append(target)
+    return list(candidates.values())
+
+
+def _refresh_validation(result: dict[str, Any]) -> None:
+    shortlist = result.get("validation_shortlist", [])
+    if not shortlist:
+        return
+    rows = {_config_key(row): row for row in aggregate_configs(result)}
+    for candidate in shortlist:
+        row = rows.get(_config_key(candidate))
+        targets = candidate.get("targets") or []
+        candidate["target_statuses"] = {
+            str(t): _target_status(row, t) if row else "incomplete" for t in targets
+        }
+        candidate["evidence_status"] = (
+            candidate["target_statuses"][str(min(targets))] if targets else "incomplete"
+        )
+        candidate["validation_coverage"] = row["validation_coverage"] if row else 0
+    passed = sum(c["evidence_status"] == "validated" for c in shortlist)
+    incomplete = sum(c["evidence_status"] == "incomplete" for c in shortlist)
+    result["validation_status"] = (
+        f"{passed} validated, {incomplete} incomplete, {len(shortlist) - passed - incomplete} failed"
+    )
+
+
+def saved_floor(result: dict[str, Any]) -> float | None:
     """The personal quality floor chosen for this run, kept when a deeper pass rebuilds the pack."""
     return (result.get("preset_pack") or {}).get("quality_floor") or result.get("config", {}).get("quality_floor")
 
@@ -1214,7 +1322,7 @@ def _measure_trial(
     if existing is not None:
         existing_sub = int(existing.get("subsample", 1))
         existing_ssim = existing.get("ssim") is not None
-        has_vmaf = existing.get("vmaf") is not None
+        has_vmaf = _scored(existing)
         if (
             Path(existing["output"]).is_file()
             and core.digest(Path(existing["output"])) == existing["sha256"]
@@ -1278,6 +1386,9 @@ def _measure_trial(
             )
             emit({"type": "trial", "trial": existing, "cache_hit": "upgrade-rescore"})
             return existing
+
+        # Never leave an invalidated encode alongside its replacement.
+        result["trials"].remove(existing)
 
     # 2. Check cross-run content-addressed cache.
     cached = _lookup_cache(cache_dir, base_key, subsample, include_ssim)
@@ -1544,6 +1655,7 @@ def run_progressive(
                 raise ValueError(f"Unsupported effort profile: {effort}")
 
         result: dict[str, Any]
+        prior_holdouts: dict[str, dict[str, Any]] = {}
         if result_path.exists():
             existing_result = json.loads(result_path.read_text(encoding="utf-8"))
             previous = existing_result.get("config", {})
@@ -1605,6 +1717,16 @@ def run_progressive(
                         reconciled_samples.append(dict(extra))
                 sources_cfg = reconciled_samples
                 normalized_config["samples"] = reconciled_samples
+            prior_holdouts = {
+                f"validation-{i}": section
+                for i, section in enumerate(
+                    existing_result["config"].get("validation_samples", []), 1
+                )
+                if any(
+                    s.get("id") == f"validation-{i}" and s.get("start") == section.get("start")
+                    for s in existing_result["samples"]
+                )
+            }
             result = existing_result
             result["config"] = normalized_config
             result["status"] = "running"
@@ -1647,7 +1769,6 @@ def run_progressive(
             emit({"type": "progress", **payload})
 
         try:
-            publish("initialization")
             versions = core.toolchain(ffmpeg, ffprobe)
             source_fps: dict[str, str] = {}
             for sample in sources_cfg:
@@ -1699,6 +1820,21 @@ def run_progressive(
                 raise ValueError(f"Unsupported encoder(s): {unknown_enc}")
             encoders = sorted(dict.fromkeys(requested_encoders), key=_encoder_sort_key)
             variants = normalized_config["variants"]
+
+            # Repeat the shortlist decision after tuning. Verified holdouts can return via the reference-keyed cache.
+            normalized_config.pop("validation_samples", None)
+            for field in ("trials", "samples", "skipped"):
+                result[field] = [r for r in result[field] if r.get("stage") != "validation"]
+            result["validation_shortlist"] = []
+            result["validation_required"] = 0
+            result["validation_status"] = (
+                "incomplete"
+                if depth["validate_holdouts"]
+                else "not requested; measured starting points"
+            )
+            result["preset_pack"] = {"quality_floor": saved_floor(result)}
+            result.pop("pareto_analysis", None)
+            publish("initialization")
 
             # Prepare tuning samples & lossless references.
             publish("preparation")
@@ -1854,6 +1990,16 @@ def run_progressive(
                     if measured_trial.get("vmaf") is not None and timing["first_score_seconds"] is None:
                         timing["first_score_seconds"] = time.monotonic() - started
                     transition("recording")
+                    result["skipped"] = [
+                        f
+                        for f in result["skipped"]
+                        if not (
+                            f.get("stage") == stage
+                            and f.get("sample") == sample_id
+                            and f.get("quality") == quality
+                            and _config_key(f) == (variant["id"], encoder, effort, quality)
+                        )
+                    ]
                     core.save(result_path, result)
                     return True
                 except subprocess.TimeoutExpired:
@@ -2113,19 +2259,49 @@ def run_progressive(
                     val_refs: dict[str, tuple[Path, str, dict[str, Any], dict[str, Any]]] = {}
                     for vidx, section in enumerate(proposals, 1):
                         vid = f"validation-{vidx}"
+                        if stopped() or time.monotonic() >= work_end:
+                            break
                         vpath = Path(section["path"]).resolve()
-                        vvideo = core.inspect_source(
-                            vpath, float(section["start"]), float(section["seconds"]), ffprobe
-                        )
                         vref_dir = output / vid
-                        vref = core.sample_reference(
-                            vref_dir,
-                            vpath,
-                            float(section["start"]),
-                            vvideo,
-                            ffmpeg,
-                            max(1.0, work_end - time.monotonic()),
+                        # A numbered reference can outlive its interval when tuning expands.
+                        marker = vref_dir / "section.json"
+                        cached_section = (
+                            json.loads(marker.read_text(encoding="utf-8"))
+                            if marker.exists()
+                            else prior_holdouts.get(vid)
                         )
+                        if (vref_dir / "reference.mkv").exists() and cached_section != section:
+                            result["skipped"].append(
+                                {
+                                    "stage": "validation",
+                                    "sample": vid,
+                                    "reason": "Cached holdout interval changed or unverified. Use a new output folder.",
+                                }
+                            )
+                            continue
+                        core.save(marker, section)
+                        try:
+                            vvideo = core.inspect_source(
+                                vpath, float(section["start"]), float(section["seconds"]), ffprobe
+                            )
+                            vref = core.sample_reference(
+                                vref_dir,
+                                vpath,
+                                float(section["start"]),
+                                vvideo,
+                                ffmpeg,
+                                max(1.0, work_end - time.monotonic()),
+                            )
+                        except subprocess.TimeoutExpired as error:
+                            result["skipped"].append(
+                                {
+                                    "stage": "validation",
+                                    "sample": vid,
+                                    "reason": str(error),
+                                    "terminal": False,
+                                }
+                            )
+                            break
                         vref_sha = core.reference_sha(vref)
                         if vref_sha is None:
                             continue
@@ -2148,32 +2324,21 @@ def run_progressive(
                                 }
                             )
                     # Validate top balanced/pack candidates across every holdout section.
-                    tentative_pack = build_preset_pack(result, quality_floor=_saved_floor(result))
-                    shortlist: list[dict[str, Any]] = []
-                    seen_shortlist: set[tuple[str, str, str, int]] = set()
-                    for slot in tentative_pack.get("slots", []):
-                        key = (
-                            slot["variant"],
-                            slot["encoder"],
-                            slot["effort"],
-                            int(slot["quality"]),
-                        )
-                        if key in seen_shortlist or not slot["met_tier"]:
-                            continue
-                        seen_shortlist.add(key)
+                    tentative_pack = build_preset_pack(result, quality_floor=saved_floor(result))
+                    shortlist = _validation_candidates(tentative_pack)
+                    result["validation_shortlist"] = shortlist
+                    for slot in shortlist:
                         variant = next((v for v in variants if v["id"] == slot["variant"]), None)
                         if variant is None:
                             continue
-                        passed_all = True
                         for vid, (vref, vref_sha, vvideo, section) in val_refs.items():
                             if stopped() or time.monotonic() >= work_end:
-                                passed_all = False
                                 break
                             try:
                                 vtarget = output_video(
                                     vvideo, {**variant, "encoder": slot["encoder"]}
                                 )
-                                vtrial = _measure_trial(
+                                _measure_trial(
                                     result=result,
                                     output=output,
                                     cache_dir=cache_root,
@@ -2195,31 +2360,20 @@ def run_progressive(
                                     work_end=work_end,
                                     emit=emit,
                                 )
-                                if vtrial["vmaf"] < slot["target_vmaf"]:
-                                    passed_all = False
-                            except ValueError, RuntimeError, subprocess.TimeoutExpired:
-                                passed_all = False
-                        shortlist.append(
-                            {
-                                "variant": slot["variant"],
-                                "encoder": slot["encoder"],
-                                "effort": slot["effort"],
-                                "quality": int(slot["quality"]),
-                                "targets": [slot["target_vmaf"]],
-                                "evidence_status": "validated"
-                                if (passed_all and len(val_refs) == len(proposals))
-                                else "failed"
-                                if not passed_all
-                                else "incomplete",
-                            }
-                        )
-                    result["validation_shortlist"] = shortlist
-                    validated_count = sum(c["evidence_status"] == "validated" for c in shortlist)
-                    result["validation_status"] = (
-                        f"validated ({validated_count} of {len(shortlist)} shortlisted configs passed fresh holdouts)"
-                        if shortlist
-                        else "no tier-meeting candidates to validate"
-                    )
+                            except (ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+                                failure = {
+                                    **slot,
+                                    "stage": "validation",
+                                    "sample": vid,
+                                    "reason": str(error),
+                                    "terminal": not isinstance(error, subprocess.TimeoutExpired),
+                                }
+                                result["skipped"].append(failure)
+                                emit({"type": "skipped", **failure})
+                    if shortlist:
+                        _refresh_validation(result)
+                    else:
+                        result["validation_status"] = "no tier-meeting candidates to validate"
 
                 timing["validation_seconds"] = time.monotonic() - validation_start
 
@@ -2278,7 +2432,7 @@ def run_progressive(
                 output_dir=output,
                 telemetry=result["telemetry"],
             )
-            result["preset_pack"] = build_preset_pack(result, quality_floor=_saved_floor(result))
+            result["preset_pack"] = build_preset_pack(result, quality_floor=saved_floor(result))
             result["pareto_analysis"] = result["preset_pack"].get("pareto_analysis")
             if config.get("goal") and has_candidate:
                 slots = result["preset_pack"]["slots"]
@@ -2376,7 +2530,7 @@ def refine_progressive(
             if chosen_q is None:
                 return {
                     "added": [],
-                    "preset_pack": result.get("preset_pack"),
+                    "preset_pack": build_preset_pack(result, quality_floor=saved_floor(result)),
                     "note": "No unmeasured quality step needed.",
                 }
 
@@ -2422,7 +2576,9 @@ def refine_progressive(
                 emit=lambda _event: None,
             )
             added.append(trial)
-        result["preset_pack"] = build_preset_pack(result, quality_floor=_saved_floor(result))
+        _refresh_validation(result)
+        result["preset_pack"] = build_preset_pack(result, quality_floor=saved_floor(result))
+        result["pareto_analysis"] = result["preset_pack"]["pareto_analysis"]
         core.save(result_path, result)
         from .report import write_report
 

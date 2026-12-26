@@ -10,7 +10,7 @@ from typing import Any
 
 from .acceptance import inspect_acceptance
 from .calibration import load_eye_profile
-from .progressive import build_preset_pack, save_pack_to_library
+from .progressive import build_preset_pack, saved_floor, save_pack_to_library
 
 _LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
 _STAGE_DIRS = (
@@ -311,7 +311,7 @@ def record_benchmark(
     if not res_file.is_file():
         raise ValueError(f"results.json not found: {res_file}")
     result = json.loads(res_file.read_text(encoding="utf-8"))
-    pack = result.get("preset_pack") or build_preset_pack(result)
+    pack = build_preset_pack(result, quality_floor=saved_floor(result))
 
     saved_presets: list[dict[str, Any]] = []
     if save_presets and pack.get("slots"):

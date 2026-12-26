@@ -59,7 +59,7 @@ def save_eye_profile(
     preference: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Persist the user's personal VMAF floor without altering hardware fingerprints."""
-    clamped = round(max(75.0, min(99.0, float(floor))) * 2.0) / 2.0
+    clamped = max(75.0, min(99.0, float(floor)))
     path = _profile_file(profile_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     history = (load_eye_profile(path) or {}).get("preferences", {})
@@ -350,7 +350,7 @@ def submit_eye_calibration(
         # Round down, so the floor never excludes the setting that was just accepted.
         floor = max(75.0, min(99.0, math.floor(row["vmaf"] * 2) / 2))
         slot = {"id": purpose, "label": PURPOSES[purpose], "target_vmaf": floor}
-        preset = make_slot_preset(result, row, slot, row["vmaf"] >= floor)
+        preset = make_slot_preset(result, row, slot)
         saved = save_pack_to_library({"slots": [{**row, **slot, "preset": preset}]}, library_dir)
         pack = build_preset_pack(result, quality_floor=floor)
         summary = {
@@ -392,14 +392,10 @@ def apply_quality_floor(
     result_path = root / "results.json"
     if not result_path.is_file():
         raise ValueError("No results.json found in run directory")
-    clamped = (
-        round(max(75.0, min(99.0, float(quality_floor))) * 2.0) / 2.0
-        if quality_floor is not None
-        else None
-    )
     with locked(root):
         result = json.loads(result_path.read_text(encoding="utf-8"))
-        pack = build_preset_pack(result, quality_floor=clamped)
+        pack = build_preset_pack(result, quality_floor=quality_floor)
+        clamped = pack["quality_floor"]
         result["preset_pack"] = pack
         result["pareto_analysis"] = pack.get("pareto_analysis")
         core.save(result_path, result)

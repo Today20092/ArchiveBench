@@ -1697,14 +1697,11 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         print(f"  {attempt['encoder']} {attempt['effort']} q{attempt['quality']} — {attempt['status']} ({scores})")
                 print(args.output / "report.html")
         elif args.command == "pack":
-            from .progressive import build_preset_pack, save_pack_to_library
+            from .progressive import build_preset_pack, saved_floor, save_pack_to_library
 
             data = json.loads(args.results.read_text(encoding="utf-8"))
-            built = (
-                build_preset_pack(data, quality_floor=args.quality_floor)
-                if args.quality_floor is not None
-                else (data.get("preset_pack") or build_preset_pack(data))
-            )
+            floor = args.quality_floor if args.quality_floor is not None else saved_floor(data)
+            built = build_preset_pack(data, quality_floor=floor)
             warnings = []
             if args.save_dir:
                 slot_list = (

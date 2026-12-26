@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from archivebench import progressive
 from archivebench.archive import archive
 from archivebench.calibration import apply_quality_floor
 from archivebench.cli import main
@@ -393,3 +394,158 @@ def test_quality_priority_never_targets_less_than_balanced():
     for floor in (75, 93, 98.5, 99):
         targets = {slot["id"]: slot["target_vmaf"] for slot in _slots_for_floor(floor)}
         assert targets["max_quality"] >= targets["balanced"] >= targets["smallest"]
+        assert targets["smallest"] == floor
+
+
+@pytest.fixture
+def measured():
+    key = {"variant": "legacy", "encoder": "libx264", "quality": 20}
+    return {
+        "config": {"strategy": "progressive", "samples": [{}], "validation_samples": [{}]},
+        "samples": [
+            {"id": "sample-1", "seconds": 5},
+            {"id": "validation-1", "stage": "validation", "seconds": 5},
+        ],
+        "validation_required": 1,
+        "validation_shortlist": [{**key, "targets": [93], "evidence_status": "validated"}],
+        "trials": [
+            {**key, "sample": "sample-1", "bytes": 100, "encode_seconds": 2, "vmaf": 95},
+            {**key, "sample": "validation-1", "stage": "validation", "vmaf": 93.5},
+        ],
+    }
+
+
+def test_recheck_saved_floor(measured, tmp_path, monkeypatch, capsys):
+    pack = build_preset_pack(measured, quality_floor=93)
+    balanced = pack["slots"][1]
+    assert balanced["met_tier"]
+    evidence = balanced["preset"]["evidence"]
+    assert evidence["validation_target"] == 93
+    assert evidence["validation_vmaf"] == 93.5
+    assert evidence["validation_coverage"] == evidence["validation_expected"] == 1
+    assert evidence["coverage"] == evidence["expected"] == 1
+    measured["preset_pack"] = {**pack, "quality_floor": 95}
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps(measured))
+    monkeypatch.setattr(sys, "argv", ["archivebench", "--json", "pack", str(path)])
+    main()
+    rebuilt = json.loads(capsys.readouterr().out)
+    assert rebuilt["quality_floor"] == 95
+    for slot in rebuilt["slots"]:
+        assert not slot["met_tier"]
+        assert not resolve_settings(slot["preset"])["validated"]
+        assert slot["evidence_status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "duplicate",
+        "wrong",
+        "missing",
+        "effort",
+        "nan",
+        "timeout",
+        "terminal",
+        "partial",
+        "duplicate_tuning",
+    ],
+)
+def test_invalid_evidence(measured, change):
+    tuning, fresh = measured["trials"]
+    if change == "duplicate":
+        measured["trials"].append(fresh)
+    elif change == "wrong":
+        fresh["sample"] = "sample-1"
+    elif change == "missing":
+        measured["config"]["validation_samples"].append({})
+    elif change == "effort":
+        fresh["effort"] = "compact"
+    elif change == "nan":
+        fresh["vmaf"] = float("nan")
+    elif change == "partial":
+        measured["config"]["samples"].append({})
+    elif change == "duplicate_tuning":
+        measured["trials"].append(tuning)
+    else:
+        measured["skipped"] = [{**fresh, "terminal": change == "terminal"}]
+    pack = build_preset_pack(measured)
+    slot = pack["slots"][1]
+    assert not slot["met_tier"]
+    assert slot["evidence_status"] == ("failed" if change == "terminal" else "incomplete")
+    if change in ("partial", "duplicate_tuning"):
+        assert not pack["pareto_analysis"]["frontier"]
+
+
+def test_prefer_passing_candidate(measured):
+    tuning, fresh = measured["trials"]
+    measured["trials"].extend(
+        [{**tuning, "quality": 19, "bytes": 150}, {**fresh, "quality": 19, "vmaf": 96}]
+    )
+    measured["validation_shortlist"].append({**measured["validation_shortlist"][0], "quality": 19})
+    slots = build_preset_pack(measured, quality_floor=95)["slots"]
+    assert len(slots) == 4
+    assert all(s["quality"] == 19 and s["met_tier"] for s in slots if s["id"] != "max_quality")
+
+
+def test_thorough_resume_rechecks_each_target(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.write_bytes(b"fixture")
+    config = {
+        "samples": [{"path": str(source), "seconds": 5, "start": 0}],
+        "depth": "thorough",
+        "encoders": ["libx264"],
+        "pixel_format": "source",
+        "efforts": ["balanced"],
+        "predict_targets": [],
+    }
+    for name in (
+        "inventory",
+        "availability",
+        "detect_scoring_backends",
+        "output_video",
+        "collect_advisories",
+    ):
+        monkeypatch.setattr(progressive, name, lambda *a, **kw: {})
+    for name in ("toolchain", "machine", "preview", "sample_reference", "reference_sha"):
+        monkeypatch.setattr(progressive.core, name, lambda *a: "fixture")
+    monkeypatch.setattr(progressive.core, "probe", lambda *a: {"format": {"duration": 30}})
+    monkeypatch.setattr(
+        progressive.core, "inspect_source", lambda *a: {"duration": 30, "frames": 120, "fps": "24"}
+    )
+    monkeypatch.setattr("archivebench.report.write_report", lambda *a: None)
+    attempts = []
+
+    def measure(result, stage, sample_id, variant, encoder, quality, **kw):
+        if stage == "validation":
+            attempts.append(quality)
+            if len(attempts) > 1:
+                raise subprocess.TimeoutExpired("score", 1)
+        trial = {
+            "variant": variant["id"],
+            "encoder": encoder,
+            "quality": quality,
+            "stage": stage,
+            "sample": sample_id,
+            "vmaf": 97 if stage == "tuning" else 93.5,
+            "bytes": quality,
+            "encode_seconds": quality,
+        }
+        if trial not in result["trials"]:
+            result["trials"].append(trial)
+        return trial
+
+    monkeypatch.setattr(progressive, "_measure_trial", measure)
+    output = tmp_path / "output"
+    first = run_progressive(config, output, cache_dir=tmp_path)
+    assert len(attempts) == 1
+    assert first["validation_shortlist"][0]["target_statuses"] == {
+        "96.0": "failed",
+        "93.0": "validated",
+        "90.0": "validated",
+        "88.0": "validated",
+    }
+    resumed = run_progressive(config, output, cache_dir=tmp_path)
+    assert len(attempts) == 2
+    assert resumed["validation_shortlist"][0]["evidence_status"] == "incomplete"
+    assert not any(s["met_tier"] for s in resumed["preset_pack"]["slots"])
