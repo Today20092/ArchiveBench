@@ -84,6 +84,17 @@ for kind, (steps, block, ink) in {
     save(f"wordmark-{kind}.svg", svg(name(ink), WORD))
     save(f"lockup-{kind}.svg", svg(lockup(steps, block, ink), LOCKUP))
 
+# The app and its reports inline this one, so it follows the page's theme.
+APP = HERE.parent / "archivebench" / "assets"
+x, y, w, h = LOCKUP
+(APP / "logo.svg").write_text(
+    f'<svg viewBox="{x:g} {y:g} {w:g} {h:g}" width="{w:g}" height="{h:g}" role="img" '
+    f'aria-label="ArchiveBench">'
+    f"{lockup(f'var(--accent,{GREEN})', f'var(--logo-block,{LEAF})', 'currentColor')}</svg>\n",
+    encoding="utf-8",
+    newline="\n",
+)
+
 avatar = svg(
     f'<path fill="{GREEN}" d="M0 0H160V160H0Z"/>'
     f'<g transform="translate(32 32)">{symbol("#fff", GREEN_DARK)}</g>',
@@ -92,6 +103,7 @@ avatar = svg(
 save("avatar.svg", avatar)
 favicon = svg(symbol(TAB, TAB, SMALL), SQUARE)
 save("favicon.svg", favicon)
+(APP / "favicon.svg").write_text(favicon, encoding="utf-8", newline="\n")
 
 # GitHub social preview: 1280 x 640, lockup and one line.
 x, y, w, h = LOCKUP

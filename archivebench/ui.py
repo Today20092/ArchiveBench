@@ -27,7 +27,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
-from . import core
+from . import brand, core
 from .acceptance import inspect_acceptance, record_acceptance
 from .archive import EXTENSIONS, cleanup, read_manifest, safe
 from .calibration import (
@@ -379,7 +379,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
             return bool(token) and secrets.compare_digest(token, state.csrf_token)
 
         def _index_html(self) -> bytes:
-            template = (ASSETS_DIR / "app.html").read_text(encoding="utf-8")
+            template = brand.add((ASSETS_DIR / "app.html").read_text(encoding="utf-8"))
             boot = {
                 "initial_view": state.initial_view,
                 "initial_paths": state.initial_paths,
