@@ -692,6 +692,27 @@ def _scored(trial: dict[str, Any]) -> bool:
     return score is not None and type(score) in (int, float) and math.isfinite(score)
 
 
+def _matches_plan(trial: dict, sample: dict, variants: dict[str, dict]) -> bool:
+    """A score belongs to the measured output of this lane on this particular source."""
+    if trial.get("subsample", 1) != 1 or trial.get("scoring_backend") == "xpsnr":
+        return False
+    variant = variants.get(trial.get("variant", "legacy"))
+    if not variant:
+        return not variants
+    if trial.get("resolution", "original") != variant.get("resolution", "original"):
+        return False
+    video = sample.get("video", {})
+    if not all(k in video for k in ("pix_fmt", "width", "height")):
+        return True  # Older reports do not record the resolved geometry.
+    try:
+        target = output_video(video, {**variant, "encoder": trial["encoder"]})
+    except ValueError:
+        return False
+    return all(trial.get(field) == target[k] for field, k in (
+        ("pixel_format", "pix_fmt"), ("width", "width"), ("height", "height"),
+    ))
+
+
 def aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
     config = result.get("config", {})
     samples = result.get("samples", [])
@@ -703,6 +724,8 @@ def aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
         else set(sample_map)
     )
     fresh = [s for s in samples if s.get("stage") == "validation"]
+    sections = {s["id"]: s for s in samples}
+    variants = {v["id"]: v for v in config.get("variants", [])}
     plan = config.get("validation_samples", [])
     count = len(plan)
     val_req = int(result.get("validation_required", 0))
@@ -757,7 +780,12 @@ def aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
         ]
         if any(f.get("terminal") for f in failures):
             status = "failed"
-        elif not complete or failures:
+        elif not complete or failures or (
+            shortlisted and any(
+                not _matches_plan(t, sections.get(t["sample"], {}), variants)
+                for t in [*tuned, *validation]
+            )
+        ):
             status = "incomplete"
         elif config.get("strategy") == "fixed":
             status = "measured starting point"
@@ -2046,7 +2074,13 @@ def run_progressive(
                         and t.get("stage", "tuning") == "tuning"
                     )
 
-                if not result.get("discovery", {}).get("frozen"):
+                if result.get("discovery", {}).get("frozen"):
+                    # Recheck the chosen encodes by hash, without exploring other settings.
+                    frozen = result["discovery"]["winner"]
+                    for sid in contexts:
+                        if not measure(sid, frozen["encoder"], frozen["effort"], frozen["quality"]):
+                            break
+                else:
                     from .calibration import preferred_setting
 
                     result["discovery"] = search(

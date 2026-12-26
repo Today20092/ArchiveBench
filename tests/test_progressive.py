@@ -617,3 +617,17 @@ def test_single_goal_cli_freezes_and_checks_coverage(
     assert again["discovery"]["status"] == verdict
     assert all(q == starting_q - 1 for _, q in calls[2:])
     assert calls[-1] == ("validation", starting_q - 1)
+
+
+@pytest.mark.parametrize("change", [{"subsample": 4}, {"resolution": "720p"}, {"pixel_format": "yuv420p"}])
+def test_sparse_or_wrong_output_never_qualifies(measured, change):
+    measured["config"]["variants"] = [
+        {"id": "legacy", "label": "Original", "pixel_format": "source", "resolution": "original"}
+    ]
+    for sample in measured["samples"]:
+        sample["video"] = {"pix_fmt": "yuv422p10le", "width": 1920, "height": 1080}
+    for trial in measured["trials"]:
+        trial.update(pixel_format="yuv422p10le", width=1920, height=1080)
+    assert build_preset_pack(measured)["slots"][1]["met_tier"]
+    measured["trials"][1].update(change)
+    assert not any(s["met_tier"] for s in build_preset_pack(measured)["slots"])
