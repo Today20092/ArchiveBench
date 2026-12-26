@@ -63,6 +63,7 @@ def search(
     encoders: list[str],
     measure: Callable[[str, str, str, int], dict[str, Any] | None],
     expired: Callable[[], bool],
+    preferred: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Explore quality controls, ranking complete choices only. Holdouts are never inputs."""
     goal = config["goal"]
@@ -74,17 +75,21 @@ def search(
     comparable = len({(s["source_id"], s["seconds"]) for s in samples}) == 1
     required = [s["id"] for s in samples]
     total_seconds = sum(s["seconds"] for s in samples)
-    if not required or len(required) != len(config["samples"]):
+    if not required or len(set(required)) != len(config["samples"]) or len(required) != len(set(required)):
         return {"attempts": [], "winner": None, "status": "incomplete"}
 
-    for encoder in encoders:
+    seed = preferred or {}
+    for encoder in sorted(encoders, key=lambda e: e != seed.get("encoder")):
         _, default, low, high, _ = SPECS[encoder]
         step = -1 if encoder.endswith("_videotoolbox") else 1
-        for effort in config["efforts"]:
+        use_seed = encoder == seed.get("encoder")
+        for effort in sorted(config["efforts"], key=lambda e: use_seed and e != seed.get("effort")):
             if effort not in available_efforts(encoder) or expired():
                 continue
             order = required.copy()
             q = config.get("seed_quality", default)
+            if use_seed and effort == seed.get("effort"):
+                q = seed["quality"]
             passing: int | None = None
             failing: int | None = None
             tried: set[int] = set()
@@ -149,6 +154,7 @@ def search(
 
     return {
         "attempts": attempts,
+        "preferred_setting": preferred,
         "winner": winner,
         "status": "shortlisted" if winner else "incomplete"
         if expired() or any(a["status"] == "incomplete" for a in attempts) or not attempts

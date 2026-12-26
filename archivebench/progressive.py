@@ -1925,10 +1925,13 @@ def run_progressive(
                     )
 
                 if not result.get("discovery", {}).get("frozen"):
+                    from .calibration import preferred_setting
+
                     result["discovery"] = search(
                         normalized_config,
                         [s for s in result["samples"] if s["id"] in contexts],
                         encoders, measure, lambda: stopped() or time.monotonic() >= work_end,
+                        preferred=preferred_setting(result, encoders),
                     )
                 # Single-goal search replaces the four-goal exploration phases only.
                 first_sample = None

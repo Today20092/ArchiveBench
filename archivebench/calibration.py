@@ -16,6 +16,7 @@ from typing import Any
 
 from . import core
 from .locks import locked
+from .encoders import SPECS, available_efforts
 from .progressive import (
     aggregate_configs,
     build_preset_pack,
@@ -55,13 +56,22 @@ def save_eye_profile(
     source_run: str | None = None,
     note: str = "",
     profile_path: Path | None = None,
+    preference: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Persist the user's personal VMAF floor without altering hardware fingerprints."""
     clamped = round(max(75.0, min(99.0, float(floor))) * 2.0) / 2.0
     path = _profile_file(profile_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    history = (load_eye_profile(path) or {}).get("preferences", {})
+    if not isinstance(history, dict):
+        history = {}
+    if preference:
+        history[core.fingerprint(preference["scope"])] = {
+            **preference, "floor": clamped, "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
     record = {
         "version": 1,
+        "preferences": history,
         "personal_vmaf_floor": clamped,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "source_run": source_run,
@@ -85,6 +95,55 @@ PURPOSES = {
     "edit": "Footage to edit again",
     "client": "Client work",
 }
+
+
+def preference_scope(result: dict, purpose: str, variant_id: str) -> dict | None:
+    """Match a camera mode and output policy independently of project, path and old scores."""
+    if purpose not in PURPOSES:
+        raise ValueError("Choose keep, edit or client")
+    variant = next((v for v in result["config"].get("variants", []) if v["id"] == variant_id), None)
+    if not variant:
+        return None
+    modes = {}
+    for sample in result.get("samples", []):
+        if sample.get("stage", "tuning") != "tuning":
+            continue
+        video = sample.get("video", {})
+        if not all(video.get(k) for k in ("codec_name", "width", "height", "pix_fmt", "fps")):
+            return None
+        mode = {k: video.get(k) for k in (
+            "codec_name", "width", "height", "pix_fmt", "fps", "color_transfer",
+            "color_range", "color_primaries", "color_space",
+        )}
+        tags = video.get("tags", {})
+        mode["model"] = tags.get("model") or tags.get("com.apple.quicktime.model")
+        modes[core.fingerprint(mode)] = mode
+    if not modes:
+        return None
+    return {
+        "purpose": purpose, "modes": [modes[k] for k in sorted(modes)],
+        "pixel_format": variant["pixel_format"], "resolution": variant.get("resolution", "original"),
+    }
+
+
+def preferred_setting(result: dict, encoders: list[str], profile_path: Path | None = None) -> dict | None:
+    config = result["config"]
+    if not config.get("purpose") or "seed_quality" in config:
+        return None
+    scope = preference_scope(result, config["purpose"], config["variants"][0]["id"])
+    history = (load_eye_profile(profile_path) or {}).get("preferences")
+    if not scope or not isinstance(history, dict):
+        return None
+    entry = history.get(core.fingerprint(scope))
+    if not isinstance(entry, dict) or entry.get("scope") != scope:
+        return None
+    encoder, effort, q = entry.get("encoder"), entry.get("effort"), entry.get("quality")
+    if (encoder not in encoders or effort not in config["efforts"] or effort not in available_efforts(encoder)
+            or type(q) is not int or not SPECS[encoder][2] <= q <= SPECS[encoder][3]):
+        return None
+    return {"encoder": encoder, "effort": effort, "quality": q}
+
+
 MAX_STOPS = 5
 CLIP_SECONDS = 6
 COLUMNS = 2
@@ -310,8 +369,13 @@ def submit_eye_calibration(
         write_report(result, root)
 
     if save_profile:
+        scope = preference_scope(result, purpose, row["variant"])
         save_eye_profile(
-            floor, source_run=str(root), note=preset["name"], profile_path=profile_path
+            floor, source_run=str(root), note=preset["name"], profile_path=profile_path,
+            preference=(
+                {"scope": scope, **{k: row[k] for k in ("encoder", "effort", "quality")}}
+                if scope and row["complete"] else None
+            )
         )
     return {**summary, "saved": saved[0], "preset_pack": pack}
 

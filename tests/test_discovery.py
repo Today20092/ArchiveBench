@@ -93,3 +93,36 @@ def test_no_pass_and_fastest_under_space_limit():
         lambda s, e, f, q: row(94, 10**8 if e == "libx264" else 1000), lambda: False,
     )
     assert result["winner"]["encoder"] == "libx265"
+
+
+def test_local_history_orders_only_matching_purpose_and_mode(tmp_path):
+    from archivebench.calibration import (
+        clear_eye_profile, preference_scope, preferred_setting, save_eye_profile,
+    )
+
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({"version": 1, "personal_vmaf_floor": 90}))
+    video = dict(codec_name="hevc", width=1280, height=720, pix_fmt="yuv420p", fps="30")
+    config = plan(purpose="edit", variants=[{"id": "source", "pixel_format": "source"}])
+    result = {"samples": [{"video": video}], "config": config}
+    choices = ["libx265", "libx264"]
+    assert preferred_setting(result, choices, profile) is None
+    setting = dict(encoder="libx264", effort="balanced", quality=19)
+    for purpose, quality in [("edit", 19), ("client", 22)]:
+        scope = preference_scope(result, purpose, "source")
+        save_eye_profile(92, profile_path=profile, preference={**setting, "quality": quality, "scope": scope})
+    choice = preferred_setting(result, choices, profile)
+    assert choice == setting
+    failed = search(config, SAMPLES, choices, lambda *_: row(90), lambda: False, choice)
+    assert failed["winner"] is None
+    assert all(failed["attempts"][0][k] == v for k, v in setting.items())
+    config["purpose"] = "client"
+    assert preferred_setting(result, choices, profile)["quality"] == 22
+    assert preferred_setting(result, ["libx265"], profile) is None
+    video["fps"] = "60"
+    assert preferred_setting(result, choices, profile) is None
+    video["fps"] = "30"
+    config["seed_quality"] = 27
+    assert preferred_setting(result, choices, profile) is None
+    assert clear_eye_profile(profile)
+    assert preferred_setting(result, choices, profile) is None
