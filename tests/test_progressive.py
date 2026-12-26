@@ -119,6 +119,8 @@ def test_suggest_scenes_returns_non_overlapping_thumbnails(tmp_path):
     scenes = suggest_scenes([clip], count=3, sample_seconds=1.0)
     assert len(scenes) == 3
     for scene in scenes:
+        assert scene["selection_method"] == "images"
+        assert scene["untested_sources"] == scene["untested_groups"] == 0
         assert scene["thumbnail"].startswith("data:image/jpeg;base64,")
         assert 0.0 <= scene["start"] <= 5.5
     starts = sorted(s["start"] for s in scenes)

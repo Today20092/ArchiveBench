@@ -535,16 +535,11 @@ def _thumbnail_data_url(ffmpeg: str, path: Path, start: float) -> str:
 
 
 def _pick_starts_from_packets(
-    ffprobe: str, path: Path, duration: float, sample_seconds: float, count: int
-) -> list[tuple[float, str]]:
-    if duration < sample_seconds * max(2, count) * 1.1:
-        max_start = max(0.0, duration - sample_seconds)
-        if count == 1 or max_start <= 0.1:
-            return [(0.0, "representative")]
-        positions = [max_start * i / (count - 1) for i in range(count)]
-        labels = ["opening", "mid-clip", "closing"]
-        return [(round(pos, 2), labels[i % len(labels)]) for i, pos in enumerate(positions)]
-    bins: dict[int, int] = {}
+    ffprobe: str, path: Path, starts: list[float], seconds: float, demanding_first: bool
+) -> list[dict[str, Any]]:
+    from .sampling import rank_windows
+
+    volumes = dict.fromkeys(starts, 0)
     try:
         raw = core.run(
             [
@@ -553,68 +548,44 @@ def _pick_starts_from_packets(
                 "error",
                 "-select_streams",
                 "v:0",
+                "-read_intervals",
+                ",".join(f"{s}%{s + seconds}" for s in starts),
                 "-show_entries",
                 "packet=pts_time,size",
                 "-of",
                 "csv=p=0",
                 str(path),
             ],
-            timeout=20,
+            timeout=10,
         )
-        max_bin = max(0, int((duration - sample_seconds) // sample_seconds))
-        for line in raw.splitlines():
-            parts = line.strip().split(",")
-            if len(parts) < 2:
-                continue
+        # Keyframe seeks may emit the same packets across adjacent intervals.
+        for line in set(raw.splitlines()):
             try:
-                pts = float(parts[0])
-                size = int(parts[1])
+                stamp, size, *_ = line.split(",")
+                pts = float(stamp)
+                packet_bytes = int(size)
             except ValueError:
                 continue
-            index = int(pts // sample_seconds)
-            if 0 <= index <= max_bin:
-                bins[index] = bins.get(index, 0) + size
+            for start in starts:
+                if start <= pts < start + seconds:
+                    volumes[start] += packet_bytes
+                    break
+        if all(volumes.values()):
+            return rank_windows(
+                {s: {"packet_bytes": n} for s, n in volumes.items()}, demanding_first
+            )
     except OSError, RuntimeError, subprocess.TimeoutExpired:
-        bins = {}
-
-    if len(bins) >= count:
-        ranked = sorted(bins.items(), key=lambda kv: kv[1])
-        chosen: list[tuple[int, str]] = []
-
-        def non_overlapping(idx: int) -> bool:
-            return all(abs(idx - other) >= 1 for other, _ in chosen)
-
-        # High motion/detail peak.
-        for idx, _ in reversed(ranked):
-            if non_overlapping(idx):
-                chosen.append((idx, "high-motion"))
-                break
-        # Quiet / dark valley.
-        if len(chosen) < count:
-            for idx, _ in ranked:
-                if non_overlapping(idx):
-                    chosen.append((idx, "quiet-dark"))
-                    break
-        # Representative median window.
-        if len(chosen) < count:
-            median_size = statistics.median(val for _, val in ranked)
-            for idx, _ in sorted(ranked, key=lambda kv: abs(kv[1] - median_size)):
-                if non_overlapping(idx):
-                    chosen.append((idx, "representative"))
-                    break
-        if chosen:
-            return [
-                (round(min(max(0.0, duration - sample_seconds), idx * sample_seconds), 2), role)
-                for idx, role in chosen[:count]
-            ]
-
-    # Fallback: evenly spaced representative points.
-    max_start = max(0.0, duration - sample_seconds)
-    fractions = (
-        [0.15, 0.5, 0.8][:count] if count <= 3 else [i / max(1, count - 1) for i in range(count)]
-    )
-    roles = ["high-motion", "representative", "quiet-dark"]
-    return [(round(max_start * frac, 2), roles[i % len(roles)]) for i, frac in enumerate(fractions)]
+        pass
+    return [
+        {
+            "start": s,
+            "role": "representative",
+            "reason": "Even spacing, no usable image or packet observations",
+            "selection_method": "spacing",
+            "observations": {},
+        }
+        for s in starts
+    ]
 
 
 def suggest_scenes(
@@ -625,59 +596,64 @@ def suggest_scenes(
     ffmpeg: str = "ffmpeg",
     ffprobe: str = "ffprobe",
 ) -> list[dict[str, Any]]:
-    """Suggest up to `count` non-overlapping sample intervals with small JPEG thumbnails."""
+    """Cover different recording modes first, then additional sources and intervals."""
+    from .sampling import observe, rank_windows, source_groups
+
     sources = _expand_sources(paths)
     count = max(1, min(6, int(count)))
     sample_seconds = max(0.5, min(60.0, float(sample_seconds)))
-    suggestions: list[dict[str, Any]] = []
-
-    if len(sources) == 1:
-        src = sources[0]
-        info = core.probe(src, ffprobe)
-        video = core.primary(info)
-        duration = float(info.get("format", {}).get("duration") or 0.0)
-        length = min(sample_seconds, max(0.2, duration - 0.05)) if duration > 0 else sample_seconds
-        picks = _pick_starts_from_packets(ffprobe, src, duration, length, count)
-        for i, (start, role) in enumerate(picks, 1):
-            suggestions.append(
-                {
-                    "id": f"scene-{i}",
-                    "path": str(src),
-                    "label": f"{src.name} ({role})",
-                    "role": role,
-                    "start": start,
-                    "seconds": round(length, 2),
-                    "duration": round(duration, 2),
-                    "pix_fmt": video.get("pix_fmt", "unknown"),
-                    "thumbnail": _thumbnail_data_url(ffmpeg, src, start),
-                }
-            )
-        return suggestions
-
-    per_clip = max(1, math.ceil(count / len(sources)))
-    for src in sources:
-        if len(suggestions) >= count:
+    groups = source_groups(sources, ffprobe)
+    # Only inspect images from selected sources, at most six windows apiece.
+    selected = []
+    for index in range(count):
+        for clips in groups.values():
+            if index < len(clips):
+                selected.append(clips[index])
+                if len(selected) == count:
+                    break
+        if len(selected) == min(count, len(sources)):
             break
-        info = core.probe(src, ffprobe)
-        video = core.primary(info)
-        duration = float(info.get("format", {}).get("duration") or 0.0)
-        length = min(sample_seconds, max(0.2, duration - 0.05)) if duration > 0 else sample_seconds
-        take = min(per_clip, count - len(suggestions))
-        picks = _pick_starts_from_packets(ffprobe, src, duration, length, take)
-        for start, role in picks:
+
+    choices: list[list[dict[str, Any]]] = []
+    for index, clip in enumerate(selected):
+        path = Path(clip["path"])
+        duration = clip["duration"]
+        seconds = min(sample_seconds, duration)
+        windows = min(6, int(duration / seconds))
+        starts = [round((duration - seconds) * i / max(1, windows - 1), 6) for i in range(windows)]
+        demanding_first = index % 2 == 1
+        observations = {}
+        for start in starts:
+            metrics = observe(ffmpeg, path, start)
+            if metrics is None:
+                break
+            observations[start] = metrics
+        ranked = (
+            rank_windows(observations, demanding_first)
+            if len(observations) == windows
+            else _pick_starts_from_packets(ffprobe, path, starts, seconds, demanding_first)
+        )
+        choices.append([{**clip, "seconds": seconds, **pick} for pick in ranked])
+
+    suggestions = []
+    for i in range(count):
+        for ranked in choices:
+            if i >= len(ranked):
+                continue
+            scene = ranked[i]
+            src = Path(scene["path"])
             suggestions.append(
                 {
+                    **scene,
                     "id": f"scene-{len(suggestions) + 1}",
-                    "path": str(src),
-                    "label": f"{src.name} ({role})",
-                    "role": role,
-                    "start": start,
-                    "seconds": round(length, 2),
-                    "duration": round(duration, 2),
-                    "pix_fmt": video.get("pix_fmt", "unknown"),
-                    "thumbnail": _thumbnail_data_url(ffmpeg, src, start),
+                    "label": f"{src.name} ({scene['role']})",
+                    "untested_sources": len(sources) - len(selected),
+                    "untested_groups": max(0, len(groups) - len(selected)),
+                    "thumbnail": _thumbnail_data_url(ffmpeg, src, scene["start"]),
                 }
             )
+            if len(suggestions) == count:
+                return suggestions
     return suggestions
 
 
