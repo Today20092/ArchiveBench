@@ -1,12 +1,17 @@
-# ArchiveBench
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/svg/lockup-reverse.svg">
+    <img alt="ArchiveBench" src="brand/svg/lockup-color.svg" width="380">
+  </picture>
+</h1>
 
-Find the right video compression settings for your footage and your computer, then make verified smaller copies.
+<p align="center">Find the right video compression settings for your footage and your computer, then make verified smaller copies.</p>
 
 <p align="center">
-  <a href="https://github.com/Today20092/ArchiveBench/releases/tag/v0.2.0"><img alt="Version: 0.2.0" src="https://img.shields.io/badge/Version-0.2.0-C4A7E7?style=for-the-badge&amp;labelColor=493267"></a>
-  <a href="#install"><img alt="Platform: Windows" src="https://img.shields.io/badge/Platform-Windows-B5DFE8?style=for-the-badge&amp;labelColor=29626B"></a>
-  <a href="docs/benchmark.md"><img alt="Reports: offline" src="https://img.shields.io/badge/Reports-Offline-A2FFB0?style=for-the-badge&amp;labelColor=246732"></a>
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-F4C98B?style=for-the-badge&amp;labelColor=75512B"></a>
+  <a href="https://github.com/Today20092/ArchiveBench/releases/tag/v0.2.0"><img alt="Version: 0.2.0" src="https://img.shields.io/badge/Version-0.2.0-74DBB9?style=for-the-badge&amp;labelColor=0A654B"></a>
+  <a href="#install"><img alt="Platform: Windows" src="https://img.shields.io/badge/Platform-Windows-74DBB9?style=for-the-badge&amp;labelColor=0A654B"></a>
+  <a href="docs/benchmark.md"><img alt="Reports: offline" src="https://img.shields.io/badge/Reports-Offline-74DBB9?style=for-the-badge&amp;labelColor=0A654B"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-74DBB9?style=for-the-badge&amp;labelColor=0A654B"></a>
 </p>
 
 <p align="center">
@@ -155,7 +160,7 @@ This project was built with AI coding agents. You can ask your agent to install 
 
 ## Development
 
-See [development and checks](docs/development.md) for the source checkout, builds, tests and synthetic examples. [AGENTS.md](AGENTS.md) has the maintenance rules for agents. ArchiveBench does not redistribute FFmpeg. See the [third-party notices](THIRD_PARTY_NOTICES.md).
+See [development and checks](docs/development.md) for the source checkout, builds, tests and synthetic examples. [AGENTS.md](AGENTS.md) has the maintenance rules for agents. The [brand guide](brand/README.md) has the logo files and colours. ArchiveBench does not redistribute FFmpeg. See the [third-party notices](THIRD_PARTY_NOTICES.md).
 
 Report bugs through [GitHub Issues](https://github.com/Today20092/ArchiveBench/issues). Review diagnostic data before you post it, because raw results and configs can contain private paths.
 
