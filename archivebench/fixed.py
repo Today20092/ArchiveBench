@@ -16,27 +16,12 @@ from .encoders import SPECS
 from .experiments import experiment_plan, fixed_settings
 from .formats import format_variants, output_video
 from .hardware import availability, inventory
+from .optimization import nondominated
 
 
 def frontier(rows: list[dict[str, Any]]) -> set[tuple[str, str, int]]:
     """Only compare settings on the same scene and format."""
-    return {
-        (row["variant"], row["encoder"], row["quality"])
-        for row in rows
-        if not any(
-            other["variant"] == row["variant"]
-            and other["sample"] == row["sample"]
-            and other["bytes"] <= row["bytes"]
-            and other["encode_seconds"] <= row["encode_seconds"]
-            and other["vmaf"] >= row["vmaf"]
-            and (
-                other["bytes"] < row["bytes"]
-                or other["encode_seconds"] < row["encode_seconds"]
-                or other["vmaf"] > row["vmaf"]
-            )
-            for other in rows
-        )
-    }
+    return {(row["variant"], row["encoder"], row["quality"]) for row in nondominated(rows)}
 
 
 def work_items(config: dict[str, Any]) -> list[dict[str, Any]]:

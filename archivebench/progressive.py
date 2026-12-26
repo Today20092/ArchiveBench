@@ -29,9 +29,9 @@ from .formats import VARIANT_PRESETS, format_variants, output_video
 from .hardware import availability, inventory, probe_encode
 from .hardware_limits import check_capability
 from .locks import locked
+from .optimization import nondominated, storage_summary
 from .presets import make_preset, resolve_settings
 from .scoring import (
-    analyze_pareto_frontier,
     detect_scoring_backends,
     optimal_vmaf_threads,
     predict_quality_curve,
@@ -659,23 +659,7 @@ def _config_key(trial: dict[str, Any]) -> tuple[str, str, str, int]:
 
 def _frontier_keys(rows: list[dict[str, Any]]) -> set[tuple[str, str, str, int]]:
     scored = [r for r in rows if r.get("vmaf") is not None and math.isfinite(float(r["vmaf"]))]
-    return {
-        _config_key(row)
-        for row in scored
-        if not any(
-            other["variant"] == row["variant"]
-            and other["sample"] == row["sample"]
-            and other["bytes"] <= row["bytes"]
-            and other["encode_seconds"] <= row["encode_seconds"]
-            and other["vmaf"] >= row["vmaf"]
-            and (
-                other["bytes"] < row["bytes"]
-                or other["encode_seconds"] < row["encode_seconds"]
-                or other["vmaf"] > row["vmaf"]
-            )
-            for other in scored
-        )
-    }
+    return {_config_key(row) for row in nondominated(scored)}
 
 
 def _scored(trial: dict[str, Any]) -> bool:
@@ -683,9 +667,11 @@ def _scored(trial: dict[str, Any]) -> bool:
     return score is not None and type(score) in (int, float) and math.isfinite(score)
 
 
-def _matches_plan(trial: dict, sample: dict, variants: dict[str, dict]) -> bool:
+def _matches_plan(
+    trial: dict, sample: dict, variants: dict[str, dict], *, full: bool = True
+) -> bool:
     """A score belongs to the measured output of this lane on this particular source."""
-    if trial.get("subsample", 1) != 1 or trial.get("scoring_backend") == "xpsnr":
+    if (full and trial.get("subsample", 1) != 1) or trial.get("scoring_backend") == "xpsnr":
         return False
     variant = variants.get(trial.get("variant", "legacy"))
     if not variant:
@@ -743,13 +729,27 @@ def aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
     )
     groups: dict[tuple[str, str, str, int], list[dict[str, Any]]] = {}
     for trial in result.get("trials", []):
-        if type(trial.get("quality")) is int:
+        if type(trial.get("quality")) is int and trial.get("encoder") in SPECS:
             groups.setdefault(_config_key(trial), []).append(trial)
     rows: list[dict[str, Any]] = []
     for key, measurements in groups.items():
         variant, encoder, effort, quality = key
         tuned = [t for t in measurements if t.get("stage", "tuning") == "tuning"]
-        by_sample = {t["sample"]: t for t in tuned if t["sample"] in sample_map and _scored(t)}
+        by_sample = {
+            t["sample"]: t
+            for t in tuned
+            if t.get("sample") in sample_map
+            and _scored(t)
+            and all(
+                n is not None and type(n) in (int, float) and math.isfinite(n) and n > 0
+                for n in (
+                    t.get("bytes"),
+                    t.get("encode_seconds"),
+                    sample_map[t["sample"]].get("seconds"),
+                )
+            )
+            and _matches_plan(t, sample_map[t["sample"]], variants, full=False)
+        }
         trials = list(by_sample.values())
         if not trials:
             continue
@@ -1127,7 +1127,7 @@ def build_preset_pack(
         for variant, vrows in by_variant.items()
     }
     slots = _select_pack_slots(result, rows, quality_floor=clamped_floor)
-    pareto_analysis = analyze_pareto_frontier([r for r in rows if r["complete"]])
+    pareto_analysis = storage_summary(rows, result.get("config", {}), quality_floor)
     savings_vs_default_pct: float | None = None
     savings_vs_default_bps: float | None = None
     if clamped_floor is not None and rows:

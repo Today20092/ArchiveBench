@@ -164,7 +164,9 @@ def test_quality_slider_flow_and_profile(tmp_path, monkeypatch, capsys):
     main()
     cli_pack = json.loads(capsys.readouterr().out)
     assert cli_pack["quality_floor"] == 90.0
-    assert cli_pack["pareto_analysis"]["knee"] is not None
+    # Scout measures only two anchors, too few to establish a bend.
+    assert cli_pack["pareto_analysis"]["knee"] is None
+    assert all(p["vmaf"] >= 90 for p in cli_pack["pareto_analysis"]["frontier"])
 
     monkeypatch.setattr(sys, "argv", ["archivebench", "--json", "calibrate", "profile", "--clear"])
     main()
