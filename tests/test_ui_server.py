@@ -444,6 +444,91 @@ def test_scout_upgrade_resolves_depth_defaults(live_server, monkeypatch, depth):
     assert upgrade(cfg)["predict_targets"] == [91]
 
 
+def test_single_goal_uses_library_settings_and_explicit_limits(live_server, monkeypatch):
+    base, state, _ = live_server
+    _, library = _req(f"{base}/api/presets")
+    preset = library["starters"][0]
+    seen = []
+
+    def capture(config, *args, **kwargs):
+        seen.append(config)
+        return {"status": "completed", "config": config, "trials": []}
+
+    monkeypatch.setattr("archivebench.ui.run_progressive", capture)
+    body = {
+        "goal": "check",
+        "depth": "scout",
+        "scoring": "fast",
+        "purpose": "edit",
+        "samples": [{"path": "clip.mkv", "start": 0, "seconds": 3}],
+        "variants": [{"id": "ignored"}],
+        "encoders": ["ignored"],
+        "preset_id": preset["id"],
+        "quality_floor": 92.5,
+        "max_gib_hour": 4.5,
+        "budget_minutes": 8,
+    }
+
+    def start(**options):
+        return _req(
+            f"{base}/api/bench/start", method="POST", body=body | options, token=state.csrf_token
+        )
+
+    for invalid in (
+        {"purpose": "other"},
+        {"preset_id": ""},
+        {"preset_id": preset["path"]},
+        {"quality_floor": 92.1},
+        {"max_gib_hour": 0},
+        {"goal": "unknown"},
+    ):
+        assert start(**invalid)[0] == 400
+    assert not seen
+    assert start(variants=[])[0] == 202
+    state.bench_thread.join(10)
+    cfg = seen.pop()
+    assert cfg["goal"] == "check" and cfg["purpose"] == "edit"
+    assert cfg["scoring"] == "vmaf" and cfg["depth"] == "thorough"
+    assert cfg["encoders"] == [preset["encoder"]] and cfg["efforts"] == [preset["effort"]]
+    assert cfg["seed_quality"] == preset["quality"]
+    assert cfg["variants"][0]["pixel_format"] == preset["pixel_format"]
+    assert cfg["predict_targets"] == [92.5]
+    assert cfg["budget_minutes"] == 8 and cfg["max_gib_hour"] == 4.5
+    for goal in ("smallest", "fastest"):
+        assert (
+            start(
+                goal=goal,
+                purpose="",
+                preset_id="",
+                variants=[
+                    {
+                        "id": "source",
+                        "label": "Source",
+                        "resolution": "original",
+                        "pixel_format": "source",
+                    }
+                ],
+                encoders=["libx265"],
+            )[0]
+            == 202
+        )
+        state.bench_thread.join(10)
+        cfg = seen.pop()
+        assert cfg["goal"] == goal and "purpose" not in cfg and "seed_quality" not in cfg
+
+
+def test_single_goal_cannot_upgrade_to_pack(live_server):
+    base, state, root = live_server
+    (root / "results.json").write_text(json.dumps({"config": {"goal": "check"}}), encoding="utf-8")
+    status, reply = _req(
+        f"{base}/api/bench/upgrade",
+        method="POST",
+        body={"run_dir": str(root), "depth": "quick"},
+        token=state.csrf_token,
+    )
+    assert status == 400 and "new benchmark" in reply["error"]
+
+
 def test_historical_pack_rebuilt_for_display_and_save(live_server, monkeypatch):
     base, state, root = live_server
     stale = {"quality_floor": 91, "slots": [{"evidence_status": "validated"}]}

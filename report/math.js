@@ -29,7 +29,9 @@ function evidence(result, row, floor) {
   const candidates = result.validation_shortlist?.filter(item => sameSetting(item, row)) ?? [];
   const [candidate] = candidates;
   const frozen = candidate?.targets?.length ? Math.min(...candidate.targets) : result.validation_target;
-  const target = candidate && Number.isFinite(frozen) ? Math.max(frozen, floor ?? frozen) : null;
+  const progressive = config.strategy === 'progressive';
+  const active = floor ?? result.preset_pack?.quality_floor ?? config.quality_floor;
+  const target = progressive ? active ?? frozen : Math.max(frozen, floor ?? frozen);
   const matches = (result.trials ?? []).filter(trial => sameSetting(trial, row));
   const tuning = matches.filter(trial => (trial.stage ?? 'tuning') === 'tuning');
   const validation = matches.filter(trial => trial.stage === 'validation');
@@ -38,7 +40,6 @@ function evidence(result, row, floor) {
   const scored = validation.filter(t => ids.has(t.sample) && Number.isFinite(t.vmaf));
   const coverage = new Set(scored.map(t => t.sample)).size;
   const expected = result.validation_required ?? 0;
-  const progressive = config.strategy === 'progressive';
   const failures = (result.skipped ?? []).filter(f => ['tuning','validation'].includes(f.stage) && sameSetting(f, row));
   const samples = (result.samples ?? []).filter(s => (s.stage ?? 'tuning') === 'tuning');
   const fresh = (result.samples ?? []).filter(s => s.stage === 'validation');
@@ -59,7 +60,7 @@ function evidence(result, row, floor) {
   }
   return {
     tuning_complete: complete, evidence_status: status,
-    validation_target: progressive ? target : candidate ? frozen ?? null : null,
+    validation_target: candidate ? (progressive ? target : frozen) ?? null : null,
     validation_coverage: coverage, validation_expected: expected,
     validation_vmaf: scored.length ? Math.min(...scored.map(t => t.vmaf)) : null,
     validation_vmaf_p5: scored.length && scored.every(t => Number.isFinite(t.vmaf_p5)) ? Math.min(...scored.map(t => t.vmaf_p5)) : null,
@@ -140,7 +141,10 @@ export function archiveSettings(result, trial, floor = null) {
     resolution:trial.resolution ?? variant.resolution ?? 'original',
     variant:trial.variant ?? 'legacy',variant_label:variant.label ?? 'Single format',
     measured_pixel_format:trial.pixel_format,measured_width:trial.width,measured_height:trial.height,
-    minimum_saving:0.1,audio_mode:config.audio_mode ?? 'copy',
+    minimum_saving:0.1,
+    ...Object.fromEntries(['container','data_mode','timecode_mode','minimum_saving']
+      .filter(key => Object.hasOwn(config.saved_policy ?? {}, key)).map(key => [key, config.saved_policy[key]])),
+    audio_mode:config.audio_mode ?? 'copy',
     drop_audio_tracks:config.drop_audio_tracks ?? [],audio_kbps_per_channel:config.audio_kbps_per_channel ?? 192,
     subtitles:config.subtitles ?? 'copy',attachments:config.attachments ?? 'copy',metadata:config.metadata ?? 'copy',
     benchmark_identity:result.identity,source_sample:trial.sample,vmaf:trial.vmaf,

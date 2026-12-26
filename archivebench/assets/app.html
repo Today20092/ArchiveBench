@@ -575,6 +575,7 @@ dialog::backdrop { background: var(--scrim); }
               </div>
               <button id="bench-suggest-btn" type="button" class="small">Suggest scenes again</button>
             </div>
+            <p id="scene-coverage" class="note" hidden></p>
             <div id="bench-scenes" class="scene-grid" aria-label="Suggested scenes"></div>
           </div>
         </div>
@@ -583,30 +584,64 @@ dialog::backdrop { background: var(--scrim); }
       <section class="step" aria-labelledby="bench-h-matrix">
         <div class="rail">
           <span class="step-num">Step 2 of 4</span>
-          <h2 id="bench-h-matrix">Hardware × format</h2>
-          <p>Tick the format lanes (rows) and encoders (columns) to compare. Match source keeps native chroma and bit depth.</p>
+          <h2 id="bench-h-matrix">Goal &amp; format</h2>
+          <p id="matrix-help">Tick the format lanes (rows) and encoders (columns) to compare. Match source keeps native chroma and bit depth.</p>
           <span id="bench-state-matrix" class="step-state" hidden></span>
         </div>
         <div class="stack">
-          <div id="matrix-422-banner" class="callout" hidden>
-            <strong>4:2:2 footage detected</strong>
-            <p>Most GPU encoders and SVT-AV1 cannot keep 4:2:2, so Match source leaves them out. Converting to 10-bit 4:2:0 unlocks them. ArchiveBench never converts without your say-so.</p>
-            <label class="check">
-              <input id="matrix-422-optin" type="checkbox">
-              <span>Also test a 10-bit 4:2:0 lane, so GPU encoders can run</span>
+          <div class="row-end">
+            <label class="field grow">What do you need?
+              <select id="bench-goal">
+                <option value="">Preset pack for four goals</option>
+                <option value="check">Check a saved preset</option>
+                <option value="smallest">Smallest file at my quality floor</option>
+                <option value="fastest">Fastest encode at my quality floor</option>
+              </select>
+            </label>
+            <label id="goal-preset-field" class="field grow" hidden>Starting preset
+              <select id="goal-preset"></select>
             </label>
           </div>
-          <div id="matrix-toolbar" class="subhead" hidden>
-            <button id="matrix-filter-btn" type="button" class="small" aria-pressed="true">Show all encoders</button>
-            <button id="matrix-probe-btn" type="button" class="small">Run quick encode probes</button>
+          <div id="goal-options" class="stack-tight" hidden>
+            <div class="row-end">
+              <label class="field">Minimum VMAF
+                <input id="goal-floor" type="number" min="75" max="99" step="0.5" value="93" required>
+              </label>
+              <label class="field">Max video GiB/hour (optional)
+                <input id="goal-size" type="number" min="0" step="any">
+              </label>
+              <label class="field">Purpose
+                <select id="goal-purpose">
+                  <option value="">No saved preference</option>
+                  <option value="keep">Keep</option>
+                  <option value="edit">Edit</option>
+                  <option value="client">Client</option>
+                </select>
+              </label>
+            </div>
+            <p id="goal-policy" role="status" class="note"></p>
           </div>
-          <div id="matrix-container">
-            <div class="empty">Inspect footage in step 1 to see which GPU and CPU encoders can handle each format lane.</div>
+          <div id="matrix-choices" class="stack">
+            <div id="matrix-422-banner" class="callout" hidden>
+              <strong>4:2:2 footage detected</strong>
+              <p>Most GPU encoders and SVT-AV1 cannot keep 4:2:2, so Match source leaves them out. Converting to 10-bit 4:2:0 unlocks them. ArchiveBench never converts without your say-so.</p>
+              <label class="check">
+                <input id="matrix-422-optin" type="checkbox">
+                <span>Also test a 10-bit 4:2:0 lane, so GPU encoders can run</span>
+              </label>
+            </div>
+            <div id="matrix-toolbar" class="subhead" hidden>
+              <button id="matrix-filter-btn" type="button" class="small" aria-pressed="true">Show all encoders</button>
+              <button id="matrix-probe-btn" type="button" class="small">Run quick encode probes</button>
+            </div>
+            <div id="matrix-container">
+              <div class="empty">Inspect footage in step 1 to see which GPU and CPU encoders can handle each format lane.</div>
+            </div>
+            <details id="matrix-advisories" class="advisory-panel" hidden>
+              <summary id="matrix-advisories-summary">Things to know before encoding</summary>
+              <div id="matrix-advisories-list" class="advisory-list"></div>
+            </details>
           </div>
-          <details id="matrix-advisories" class="advisory-panel" hidden>
-            <summary id="matrix-advisories-summary">Things to know before encoding</summary>
-            <div id="matrix-advisories-list" class="advisory-list"></div>
-          </details>
         </div>
       </section>
 
@@ -614,15 +649,15 @@ dialog::backdrop { background: var(--scrim); }
         <div class="rail">
           <span class="step-num">Step 3 of 4</span>
           <h2 id="bench-h-depth">Depth &amp; budget</h2>
-          <p>Start shallow. Every finished encode is cached and reused when you go deeper or refine a point.</p>
+          <p id="depth-help">Start shallow. Every finished encode is cached and reused when you go deeper or refine a point.</p>
         </div>
         <div class="stack">
           <div id="depth-grid" class="depth-grid" role="group" aria-label="Benchmark depth"></div>
           <div class="row-end">
             <label class="field">Time budget (minutes)
-              <input id="bench-budget" class="w-budget" type="number" min="0.5" max="240" step="0.5" value="3">
+              <input id="bench-budget" required class="w-budget" type="number" min="0.5" max="240" step="0.5" value="3">
             </label>
-            <label class="field">Scoring speed
+            <label id="scoring-field" class="field">Scoring speed
               <select id="bench-scoring">
                 <option value="auto" selected>Auto (GPU VMAF if available)</option>
                 <option value="fast">Fast XPSNR pre-screen → VMAF finalists</option>
@@ -646,12 +681,13 @@ dialog::backdrop { background: var(--scrim); }
         <div class="rail">
           <span class="step-num">Step 4 of 4</span>
           <h2 id="bench-h-results">Your preset pack</h2>
-          <p>Four measured recipes, one per goal. Untick any you do not want, then save.</p>
+          <p id="pack-help">Four measured recipes, one per goal. Untick any you do not want, then save.</p>
           <p id="bench-results-meta" class="note"></p>
           <a id="bench-report-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Open standalone report</a>
         </div>
         <div class="stack" style="gap:48px">
           <div class="stack">
+            <div id="goal-result" class="stack-tight" hidden></div>
             <div id="pareto-knee-callout" class="insight-strip" hidden>
               <span id="pareto-knee-text"></span>
             </div>
@@ -670,7 +706,7 @@ dialog::backdrop { background: var(--scrim); }
               </div>
               <button id="open-calibrate-btn" type="button" class="tonal">Choose with my eyes</button>
             </div>
-            <div class="stack">
+            <div id="bench-plots" class="stack">
               <div class="subhead">
                 <h3>Measured tradeoffs</h3>
                 <div id="live-legend" class="legend"></div>
@@ -695,7 +731,7 @@ dialog::backdrop { background: var(--scrim); }
             </div>
           </div>
 
-          <div class="stack rule-top">
+          <div id="bench-followup" class="stack rule-top">
             <div id="upgrade-block" class="stack-tight">
               <h3>Go deeper</h3>
               <p id="upgrade-note" class="note">Adds measurements on top of this run. Finished encodes are reused.</p>

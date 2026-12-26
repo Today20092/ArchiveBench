@@ -32,8 +32,8 @@ let selectedId = null, pinnedId = null, inspectedTrialId = null;
 let showStill = () => false;
 
 $('status').textContent = result.status.replaceAll('_', ' ');
-$('target').value = result.config.target_vmaf ?? Math.max(...qualityTargets(result));
-if (result.config.strategy === 'fixed') $('target').value = 0;
+const defaultTarget = result.config.strategy === 'fixed' ? 0 : result.preset_pack?.quality_floor ?? result.config.quality_floor ?? result.config.target_vmaf ?? Math.max(...qualityTargets(result));
+$('target').value = defaultTarget;
 for (const sample of result.samples.filter(sample => (sample.stage ?? 'tuning') === 'tuning')) $('sample').add(new Option(sample.label, sample.id));
 if (result.config.strategy === 'fixed' && result.samples.some(s => s.id === 'sample-1')) $('sample').value = 'sample-1';
 const sampledSeconds = result.samples.reduce((sum, sample) => sum + sample.seconds, 0);
@@ -50,7 +50,7 @@ $('run-limit').hidden = !$('run-limit').textContent;
 $('skip-title').textContent = `Skipped or failed configurations (${result.skipped.length})`;
 $('skips').textContent = JSON.stringify(result.skipped, null, 2);
 $('environment').textContent = JSON.stringify({environment:result.environment, identity:result.identity, config:result.config, tools:Object.fromEntries(Object.entries(result.tools).map(([name, value]) => [name, {version:value.version.split('\n')[0], sha256:value.sha256}]))}, null, 2);
-const savedRows = qualityTargets(result).flatMap(target => recommendations(configurations(result, 60), target));
+const savedRows = qualityTargets(result).flatMap(target => recommendations(configurations(result, 60, '', target), target));
 const savedSmallest = [...savedRows].sort((a,b) => a.gib-b.gib)[0];
 $('outcome').textContent = savedSmallest ? 'Validated settings are available. Compare size and time, then review the footage before exporting settings.' : 'No validated project recommendation yet. Explore the measurements; fresh-footage validation is absent, failed or incomplete.';
 $('saved-conclusion').textContent = `Saved quality targets: ${qualityTargets(result).join(', ')}. ` + (savedSmallest ? 'Validated choices are available at one or more targets; compare each level below. Visual review remains separate.' : 'Provisional tuning evidence. No validated project recommendation, because fresh-footage validation is absent, failed or incomplete. Per-sample results remain available for exploration.');
@@ -188,10 +188,10 @@ function render() {
   if (!rows.some(row => row.id === selectedId)) selectedId = (smallest ?? rows[0])?.id ?? null;
   const selected = rows.find(row => row.id === selectedId), baseline = rows.find(row => row.id === pinnedId);
   const levels = qualityTargets(result);
-  const collection = configurations(result, minutes);
-  const highChoice = choices(recommendations(collection, Math.max(...levels))).smallest;
+  const choiceAt = level => choices(recommendations(configurations(result, minutes, '', level), level)).smallest;
+  const highChoice = choiceAt(Math.max(...levels));
   $('quality-levels').innerHTML = `<h2>Compare quality levels</h2><p class="note">Shared measurements, ${result.config.encode_repeats ?? 1} measured encode(s) per setting. Scores are model predictions, not percentages. Each row shows the smallest fully validated collection choice at that threshold. Size is a video-only projection for the selected duration; missing targets are not interpolated. Click a target to explore its charts and footage.</p><div class="table-wrap"><table><thead><tr><th>Target</th><th>Settings</th><th>Measured quality<br>tuning / fresh</th><th>Video size</th><th>Smaller than highest target</th><th>Encode time</th></tr></thead><tbody>${levels.map(level => {
-    const row = choices(recommendations(collection, level)).smallest;
+    const row = choiceAt(level);
     const saving = row && highChoice ? tradeoff(row, highChoice).savingPercent : null;
     return `<tr><td><button data-quality-target="${escape(level)}">${escape(level)}</button></td>${row ? `<td><button data-quality-choice="${escape(row.id)}" data-level="${escape(level)}">${escape(label(row))} · ${escape(row.encoder)}</button></td><td>${number(row.vmaf)} / ${number(row.validation_vmaf)}</td><td>${number(row.gib)} GiB</td><td>${saving === null ? 'Unavailable' : `${saving.toFixed(1)}%`}</td><td>${durationText(row.minutes)}</td>` : '<td colspan="5">No validated choice at this target: missing coverage, failed checks or target unmet. Explore provisional measurements in the charts.</td>'}</tr>`;
   }).join('')}</tbody></table></div>`;
@@ -391,7 +391,7 @@ document.querySelector('.plots').addEventListener('click', event => {
 $('color-mode').addEventListener('change', () => {hiddenEncoders.clear(); render();});
 for (const id of ['sample','minutes','target','low-target','max-time','sort-by']) $(id).addEventListener('input', () => {if (id === 'minutes') $('duration').value = 'custom'; if (id === 'sample' && $('sample').value) $('review-sample').value = $('sample').value; render();});
 $('duration').addEventListener('change', () => {if ($('duration').value === 'source') $('minutes').value = sourceMinutes; else if ($('duration').value !== 'custom') $('minutes').value = $('duration').value; else $('minutes').value = Number(Number($('minutes').value).toFixed(3)); render();});
-$('reset').addEventListener('click', () => {$('target').value = result.config.strategy === 'fixed' ? 0 : result.config.target_vmaf ?? Math.max(...qualityTargets(result)); $('low-target').value = ''; $('max-time').value = ''; $('sample').value = ''; $('minutes').value = sourceMinutes; $('duration').value = 'source'; hiddenEncoders.clear(); render();});
+$('reset').addEventListener('click', () => {$('target').value = defaultTarget; $('low-target').value = ''; $('max-time').value = ''; $('sample').value = ''; $('minutes').value = sourceMinutes; $('duration').value = 'source'; hiddenEncoders.clear(); render();});
 document.querySelector('.quality-starts').addEventListener('click', event => {const button = event.target.closest('[data-target]'); if (button) {$('target').value = button.dataset.target; render();}});
 $('divider').addEventListener('input', () => {$('wipe-original').style.clipPath = `inset(0 ${100-Number($('divider').value)}% 0 0)`;});
 $('theme').addEventListener('click', () => {document.documentElement.classList.toggle('light'); render();});

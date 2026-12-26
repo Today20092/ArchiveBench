@@ -1095,7 +1095,10 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 if state.bench_running:
                     self._send_json(HTTPStatus.CONFLICT, {"error": "Benchmark is already running"})
                     return
-                depth = str(body.get("depth", "quick"))
+                goal = body.get("goal")
+                if goal and upgrade:
+                    raise ValueError("Start a new benchmark to change the goal")
+                depth = "thorough" if goal else str(body.get("depth", "quick"))
                 if depth not in DEPTHS:
                     raise ValueError(f"Unsupported depth: {depth}")
                 budget = float(body.get("budget_minutes", DEPTHS[depth]["budget_minutes"]))
@@ -1108,10 +1111,12 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         raise ValueError("No existing progressive run to upgrade")
                     prior = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
                     cfg.update(prior["config"])
+                    if cfg.get("goal"):
+                        raise ValueError("Start a new benchmark for a different goal or depth")
                 else:
                     if not body.get("samples"):
                         raise ValueError("Select at least one scene sample")
-                    if not body.get("variants"):
+                    if not body.get("variants") and not (goal and body.get("preset_id")):
                         raise ValueError("Select at least one format lane")
                     run_name = time.strftime("bench-%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6]
                     run_dir = (
@@ -1138,6 +1143,34 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         cfg[key] = list(body[key])
                 if body.get("scoring") in ("auto", "vmaf", "fast"):
                     cfg["scoring"] = body["scoring"]
+                if goal:
+                    from .discovery import configure
+
+                    preset = None
+                    if preset_id := body.get("preset_id"):
+                        library = _list_presets(state)
+                        preset = next(
+                            (
+                                p["preset"]
+                                for p in library["user"] + library["starters"]
+                                if p["id"] == preset_id
+                            ),
+                            None,
+                        )
+                        if preset is None:
+                            raise ValueError("Choose a preset from the current library")
+                    if purpose := body.get("purpose"):
+                        if purpose not in ("keep", "edit", "client"):
+                            raise ValueError("Choose keep, edit or client")
+                        cfg["purpose"] = purpose
+                    limit = body.get("max_gib_hour")
+                    configure(
+                        cfg,
+                        goal=goal,
+                        floor=float(body["quality_floor"]),
+                        preset=preset,
+                        max_gib_hour=float(limit) if limit is not None else None,
+                    )
                 run_dir = safe(run_dir)
                 run_id = state.register_run(run_dir)
                 state.active_run_id = run_id

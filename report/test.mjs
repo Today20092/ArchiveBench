@@ -36,6 +36,16 @@ test('holdouts, failures and exports stay with their effort and active floor',()
   assert.equal(archivePreset(result,compact,90).settings.validated,false);
   assert.equal(archiveSettings(result,compact,90).validation_target,90);
   assert.equal(configurations(result,null,'',90)[0].evidence_status,'failed');
+  result.config.saved_policy = {container:'mkv',data_mode:'drop',timecode_mode:'copy',minimum_saving:0.2,encoder:'other',validated:false};
+  const lowered = archiveSettings(result,fast,88);
+  assert.equal(lowered.validated,true);
+  assert.equal(lowered.validation_target,88);
+  assert.equal(lowered.encoder,'libx265');
+  assert.equal(lowered.container,'mkv');
+  assert.equal(lowered.minimum_saving,0.2);
+  assert.equal(lowered.timecode_mode,'copy');
+  assert.equal(lowered.data_mode,'drop');
+  assert.equal(recommendations(configurations(result,null,'',88),88).length,2);
   result.samples[1].id = 'wrong';
   assert.equal(archiveSettings(result,compact).validated,false);
   result.samples[1].id = 'validation-1';

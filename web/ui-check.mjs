@@ -92,11 +92,33 @@ try {
   await page.keyboard.press('Home');
   assert.equal(await page.locator('#tab-bench').getAttribute('aria-selected'), 'true');
 
+  await page.click('#tab-library');
+  const starter = page.locator('#starter-presets-grid [data-check-preset]').first();
+  const starterId = await starter.getAttribute('data-check-preset');
+  await starter.click();
+  assert.equal(await page.inputValue('#bench-goal'), 'check');
+  assert.equal(await page.inputValue('#goal-preset'), starterId);
+  assert.match(await page.innerText('#goal-policy'), /Q\d+.*resolution/);
+  assert.equal(await page.inputValue('#bench-budget'), '45');
+  assert.equal(await page.inputValue('#goal-purpose'), '');
+  assert.equal(await page.isVisible('#depth-grid'), false);
+  await page.selectOption('#bench-goal', '');
+  assert.equal(await page.inputValue('#bench-budget'), '3');
+  assert.equal(await page.isVisible('#depth-grid'), true);
+
   // Workspace 1: Inspect footage -> Matrix -> Auto-scenes -> Scout benchmark.
+  await page.route('**/api/scenes', async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    Object.assign(data.scenes[0], {reason:'Fast <movement>', untested_sources:2, untested_groups:1});
+    await route.fulfill({json:data});
+  });
   await page.fill('#bench-path-input', clipPath);
   await page.click('#bench-load-btn');
   await page.waitForSelector('#matrix-container table');
   await page.waitForSelector('#bench-scenes .scene-card');
+  assert.match(await page.innerText('#bench-scenes'), /Fast <movement>/);
+  assert.match(await page.innerText('#scene-coverage'), /1 group · 2 sources/);
   const shot = async (name) => {
     if (!shotDir) return;
     await page.waitForTimeout(300); // let colour transitions settle
@@ -312,6 +334,32 @@ try {
     await page.locator('#pack-grid').scrollIntoViewIfNeeded();
     await page.screenshot({ path: join(shotDir, 'mobile-dark-results.png'), fullPage: false });
   }
+
+  // Reopen a check that tried an alternative without a qualified winner.
+  await page.route('**/api/state', async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    const attempt = {encoder:'libx265',effort:'fast',quality:24,scores:{'sample-1':88},status:'below floor'};
+    const alternative = {...attempt,quality:23,scores:{'sample-1':95},status:'passed tuning'};
+    data.last_result = {
+      status:'completed', config:{goal:'check',depth:'thorough',quality_floor:93,samples:[{}],
+        variants:[{id:'source',pixel_format:'yuv420p10le',resolution:'original'}]},
+      trials:[{...alternative,variant:'source',sample:'validation-1',id:'fresh',vmaf:86,stage:'validation',bytes:1024,encode_seconds:1}],
+      samples:[{id:'sample-1',label:'Night <scene>'},{id:'validation-1',label:'Fresh scene'}], preset_pack:{slots:[]},
+      discovery:{status:'failed',winner:alternative,attempts:[attempt,alternative]},
+      session_timing:{first_score_seconds:2,pack_seconds:4,qualified_seconds:null,phase_seconds:{tuning:3}},
+    };
+    await route.fulfill({json:data});
+  });
+  await page.reload();
+  await page.waitForSelector('#goal-result');
+  const resultText = await page.innerText('#goal-result');
+  assert.match(resultText, /No preset selected. Fresh checks failed/);
+  assert.match(resultText, /Below floor on Fresh scene/);
+  assert.match(resultText, /Saved preset[\s\S]*Q24[\s\S]*Below floor on Night <scene>[\s\S]*Alternative[\s\S]*Q23/);
+  assert.match(resultText, /First score 2.0s/);
+  assert.equal(await page.isDisabled('#save-pack-btn'), true);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
 
   assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(pageErrors, [], `Page errors: ${pageErrors.join('; ')}`);

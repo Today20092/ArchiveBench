@@ -349,6 +349,33 @@ function renderDepthGrid() {
   });
 }
 
+function selectedGoalPreset() {
+  return $('bench-goal').value && [...state.library.user, ...state.library.starters]
+    .find(p => p.id === $('goal-preset').value);
+}
+
+function syncGoal() {
+  const goal = $('bench-goal').value;
+  const preset = selectedGoalPreset();
+  $('goal-options').hidden = $('goal-preset-field').hidden = !goal;
+  $('goal-preset').required = goal === 'check';
+  $('goal-preset').options[0].text = goal === 'check' ? 'Choose a preset' : 'Use selected encoders and format';
+  $('matrix-choices').hidden = $('matrix-help').hidden = Boolean(preset);
+  $('depth-grid').hidden = $('depth-help').hidden = $('scoring-field').hidden = Boolean(goal);
+  $('goal-policy').textContent = preset
+    ? `Uses ${preset.encoder} · ${preset.effort} · Q${preset.quality} · ${preset.resolution} resolution. ${preset.pixel_format === 'source' ? 'Keeps source chroma and depth.' : `Converts to ${chromaLabel(preset.pixel_format)} (${preset.pixel_format}).`} Your saved preset stays unchanged.`
+    : goal === 'check' ? 'Choose a preset to see its exact settings.' : 'Choose one format and the encoders to test below.';
+  if (!state.customBudget) $('bench-budget').value = state.depths[goal ? 'thorough' : state.selectedDepth].budget_minutes;
+  syncBench();
+}
+
+$('bench-goal').addEventListener('change', syncGoal);
+$('goal-preset').addEventListener('change', syncGoal);
+$('goal-size').addEventListener('input', event => {
+  const size = event.target;
+  size.setCustomValidity(size.value && size.valueAsNumber <= 0 ? 'Enter a positive size limit.' : '');
+});
+
 // Which button is loud, and the quiet one-line summary each finished step settles into.
 function syncBench() {
   const ready = Boolean(state.matrix);
@@ -362,17 +389,21 @@ function syncBench() {
   $('pack-open-library-btn').hidden = !state.packSaved;
 
   const scenes = state.scenes.filter((sc) => sc.enabled).length;
+  const preset = selectedGoalPreset();
   const lanes = state.matrix ? state.matrix.lanes.filter((l) => state.selectedLanes.has(l.id)).length : 0;
   const encoders = state.selectedEncoders.size;
   setStepState(
     'bench-state-footage',
     ready ? `✓ ${plural(state.matrix.clips.length, 'clip')} · ${scenes} of ${plural(state.scenes.length, 'scene')} ticked` : '',
   );
-  setStepState('bench-state-matrix', ready ? `✓ ${plural(lanes, 'lane')} × ${plural(encoders, 'encoder')}` : '');
+  setStepState('bench-state-matrix', preset ? preset.name : ready ? `✓ ${plural(lanes, 'lane')} × ${plural(encoders, 'encoder')}` : '');
   const depth = state.depths[state.selectedDepth]?.label || state.selectedDepth;
   $('bench-plan-note').textContent = ready
     ? `Will run ${plural(scenes, 'scene')} × ${plural(lanes, 'lane')} × ${plural(encoders, 'encoder')} at ${depth} depth, with a ${$('bench-budget').value} min budget.`
     : 'Inspect footage first; the benchmark needs at least one scene, lane and encoder.';
+  if ($('bench-goal').value) {
+    $('bench-plan-note').textContent = `Thorough checks score every frame and reserve fresh footage when available. ${plural(scenes, 'scene')} selected. The ${$('bench-budget').value} min budget may leave checks unfinished.`;
+  }
   $('matrix-container').querySelectorAll('td[data-cell-lane]').forEach((td) => {
     td.classList.toggle(
       'will-run',
@@ -423,8 +454,7 @@ async function loadSuggestedScenes() {
   if (!paths.length) return;
   setStatus('Suggesting distinct sample scenes…');
   try {
-    const count = state.selectedDepth === 'standard' || state.selectedDepth === 'thorough' ? 3 : 3;
-    const data = await apiPost('/api/scenes', { paths, count, sample_seconds: 5.0 });
+    const data = await apiPost('/api/scenes', { paths, count: 3, sample_seconds: 5.0 });
     state.scenes = data.scenes.map((scene, idx) => ({
       ...scene,
       enabled: idx === 0,
@@ -460,6 +490,11 @@ function renderClipsSummary() {
 function renderScenes() {
   const grid = $('bench-scenes');
   $('bench-scenes-block').hidden = !state.scenes.length;
+  const first = state.scenes[0];
+  const gaps = [['untested_groups', 'group'], ['untested_sources', 'source']]
+    .filter(([key]) => Number.isInteger(first?.[key])).map(([key, noun]) => plural(first[key], noun));
+  $('scene-coverage').hidden = !gaps.length;
+  $('scene-coverage').textContent = `Outside these suggestions · ${gaps.join(' · ')}`;
   grid.innerHTML = state.scenes
     .map(
       (scene, idx) => `<article class="scene-card ${scene.enabled ? 'selected' : ''}">
@@ -474,6 +509,7 @@ function renderScenes() {
             <span class="chip">${esc(scene.role)}</span>
           </label>
           <p class="note scene-file">${esc(String(scene.path).split(/[\\/]/).pop())}</p>
+          ${scene.reason ? `<p class="note">${esc(scene.reason)}</p>` : ''}
           <div class="scene-inputs">
             <label class="field">Start (s)
               <input type="number" min="0" step="0.1" data-scene-start="${idx}" value="${esc(scene.start)}">
@@ -717,20 +753,34 @@ function syncUpgrades() {
 }
 
 async function startBenchmark(depthOverride = null, upgrade = false) {
-  const depth = depthOverride || state.selectedDepth;
+  const goal = upgrade ? '' : $('bench-goal').value;
+  const preset = selectedGoalPreset();
+  const depth = depthOverride || (goal ? 'thorough' : state.selectedDepth);
   if ((!upgrade || state.customBudget) && !$('bench-budget').reportValidity()) return;
   const body = {depth, budget_minutes: upgrade ? upgradeBudget(depth) : $('bench-budget').valueAsNumber};
   if (upgrade) {
     body.run_dir = state.activeRunDir;
   } else {
-    body.variants = selectedVariantsPayload();
+    if (goal) {
+      if (!['goal-preset', 'goal-floor', 'goal-size'].every(id => $(id).reportValidity())) return;
+      body.goal = goal;
+      body.quality_floor = $('goal-floor').valueAsNumber;
+      body.purpose = $('goal-purpose').value || undefined;
+      body.max_gib_hour = $('goal-size').value ? $('goal-size').valueAsNumber : undefined;
+      body.preset_id = preset?.id;
+    }
+    body.variants = preset ? [] : selectedVariantsPayload();
     body.samples = selectedSamplesPayload();
-    if (!body.variants.length || !body.samples.length) {
+    if (goal && !preset && (body.variants.length !== 1 || !state.selectedEncoders.size)) {
+      showToast('Select one format and at least one encoder.');
+      return;
+    }
+    if ((!preset && !body.variants.length) || !body.samples.length) {
       showToast('Select at least one scene and one format lane first.');
       return;
     }
-    body.scoring = $('bench-scoring')?.value || 'auto';
-    if (state.selectedEncoders.size) body.encoders = [...state.selectedEncoders];
+    body.scoring = goal ? 'vmaf' : $('bench-scoring')?.value || 'auto';
+    if (!preset && state.selectedEncoders.size) body.encoders = [...state.selectedEncoders];
   }
   try {
     const endpoint = upgrade ? '/api/bench/upgrade' : '/api/bench/start';
@@ -739,6 +789,11 @@ async function startBenchmark(depthOverride = null, upgrade = false) {
     state.activeRunDir = data.run_dir;
     state.benchRunning = true;
     state.packSaved = false;
+    if (!upgrade) {
+      state.result = {status:'running', config:body, trials:[]};
+      state.selectedPackSlots = new Set(['max_quality', 'balanced', 'smallest', 'fastest']);
+      $('bench-results-section').hidden = true;
+    }
     syncBench();
     $('bench-start-btn').disabled = true;
     $('bench-stop-btn').hidden = false;
@@ -763,7 +818,7 @@ $('upgrade-thorough-btn').addEventListener('click', () => startBenchmark('thorou
 
 function renderLiveCharts() {
   const result = state.result;
-  if (!result?.trials?.length) return;
+  if (!result?.trials?.length || result.config?.goal) return;
   const rows = result.trials.filter((t) => (t.stage || 'tuning') === 'tuning').map((t) => ({
     ...t,
     mib: t.bytes / 1024 ** 2,
@@ -1089,7 +1144,7 @@ function renderPack() {
   const groups = packGroups();
   const grid = $('pack-grid');
   if (!groups.length) {
-    grid.innerHTML = '<div class="empty">The preset pack appears here as soon as the first trials finish.</div>';
+    grid.innerHTML = state.benchRunning ? '<div class="empty">Waiting for measurements…</div>' : '<div class="empty">No measured presets available.</div>';
     return;
   }
   const floor = shownFloor();
@@ -1193,6 +1248,54 @@ function syncPackNote() {
   $('save-pack-note').textContent = slots.length ? `${ticked} of ${slots.length} ticked` : '';
 }
 
+function renderGoal(result, slot) {
+  const {config, discovery, session_timing: timing} = result;
+  const panel = $('goal-result');
+  const goal = config?.goal;
+  const check = goal === 'check';
+  panel.hidden = !goal;
+  $('bench-followup').hidden = $('bench-plots').hidden = $('pack-help').hidden = Boolean(goal);
+  $('pack-grid').hidden = Boolean(goal && !slot);
+  $('bench-h-results').textContent = !goal ? 'Your preset pack' : check ? 'Preset check' : goal === 'smallest' ? 'Smallest file' : 'Fastest encode';
+  if (!goal) return;
+  const attempts = discovery?.attempts || [];
+  const floor = config.quality_floor;
+  const variant = config.variants?.[0];
+  const scene = id => result.samples?.find(s => s.id === id)?.label || id;
+  const settings = a => `${a.encoder} · ${a.effort} · Q${a.quality}`;
+  const describe = scores => {
+    const measured = Object.entries(scores).filter(([, v]) => Number.isFinite(v)).sort((a, b) => a[1] - b[1]);
+    if (!measured.length) return 'No scores yet';
+    const failed = measured.filter(([, v]) => v < floor).map(([id]) => scene(id));
+    return `Weakest ${scene(measured[0][0])} · ${fmtNum(measured[0][1])}${failed.length ? '. Below floor on ' + failed.join(', ') : ''}`;
+  };
+  const checked = slot || discovery?.winner;
+  const rows = attempts.map((a, index) => {
+    const role = check && !index ? 'Saved preset' : check ? 'Alternative' : 'Tested';
+    const match = checked && settings(a) === settings(checked);
+    return `<tr><th scope="row">${role}<br>${esc(settings(a))}</th>
+      <td>${esc(describe(a.scores))}<br>${Object.keys(a.scores).length}/${config.samples.length} scenes</td>
+      <td>${esc(a.status)}${match ? ' · selected for fresh checks' : ''}</td></tr>`;
+  });
+  const fresh = checked ? result.trials.filter(t => t.stage === 'validation' && t.variant === variant?.id &&
+    t.encoder === checked.encoder && (t.effort ?? 'balanced') === checked.effort && t.quality === checked.quality) : [];
+  const freshScores = Object.fromEntries(fresh.map(t => [t.sample, t.vmaf]));
+  let summary = 'Checking settings…';
+  if (slot) {
+    summary = `${settings(slot)} · ${slot.evidence_status}. Fresh checks ${slot.validation_coverage ?? fresh.length}/${slot.validation_expected ?? result.validation_required ?? 0}.`;
+  } else if (result.status !== 'running') {
+    const reason = discovery?.status === 'failed' ? 'Fresh checks failed' : discovery?.winner ? 'Fresh checks incomplete' : discovery?.status || 'Incomplete';
+    summary = `No preset selected. ${reason}.`;
+  }
+  const phases = Object.entries(timing?.phase_seconds || {}).map(([name, seconds]) => `${name.replaceAll('_', ' ')} ${fmtDur(seconds)}`);
+  panel.innerHTML = `<h3>${esc(summary)}</h3>
+    ${fresh.length ? `<p>Fresh footage · ${esc(describe(freshScores))}</p>` : ''}
+    <p>Minimum VMAF ${esc(floor)}${config.max_gib_hour ? ' · up to ' + esc(config.max_gib_hour) + ' GiB/hour' : ''} · ${esc(chromaLabel(variant?.pixel_format))} · ${esc(variant?.resolution)} resolution</p>
+    ${check ? '<p>Your library preset stays unchanged. Save a tested alternative separately.</p>' : ''}
+    ${rows.length ? `<div class="table-wrap"><table aria-label="Tuning attempts"><thead><tr><th>Setting</th><th>Tuning scenes</th><th>Outcome</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>` : ''}
+    ${timing ? `<details><summary>First score ${fmtDur(timing.first_score_seconds)} · pack ${fmtDur(timing.pack_seconds)} · qualified ${fmtDur(timing.qualified_seconds)}</summary><p class="note">${esc(phases.join(' · '))}</p></details>` : ''}`;
+}
+
 function renderResults() {
   const result = state.result;
   if (!result) return;
@@ -1219,7 +1322,7 @@ function renderResults() {
     );
     telNote = ` Telemetry: ${parts.join(' · ')}.`;
   }
-  $('bench-results-meta').textContent = `${plural(trials.length, 'trial')} at ${depth} depth · ${String(result.status).replaceAll('_', ' ')}. ${result.config?.budget_minutes ? `${result.config.budget_minutes} min budget. ` : ''}See each preset for fresh footage checks.${telNote}`;
+  $('bench-results-meta').textContent = `${plural(trials.length, 'trial')} at ${depth} depth · ${String(result.status).replaceAll('_', ' ')}. ${result.config?.budget_minutes ? `${result.config.budget_minutes} min budget. ` : ''}${result.config?.goal ? '' : 'See each preset for fresh footage checks.'}${telNote}`;
 
   // Refine selectors keep whatever the person already chose.
   const labels = new Map(trials.map((t) => [t.variant, t.variant_label || t.variant]));
@@ -1232,7 +1335,8 @@ function renderResults() {
 
   // Preset Pack cards: one large figure, two supporting rows, then the recipe.
   const pack = result.preset_pack || {};
-  const paretoInfo = pack.pareto_analysis;
+  renderGoal(result, pack.slots?.[0]);
+  const paretoInfo = !result.config?.goal && pack.pareto_analysis;
   const kneeBox = $('pareto-knee-callout');
   if (paretoInfo?.summary) {
     $('pareto-knee-text').textContent = paretoInfo.summary;
@@ -1242,7 +1346,7 @@ function renderResults() {
   }
   const scoredCount = trials.filter((t) => t.vmaf != null).length;
   const floorBar = $('floor-bar');
-  if (scoredCount >= 2) {
+  if (!result.config?.goal && scoredCount >= 2) {
     floorBar.hidden = false;
     const activeFloor = pack.quality_floor;
     const shownFloor = activeFloor != null ? Number(activeFloor) : 93.0;
@@ -1272,13 +1376,13 @@ function renderResults() {
   renderTrials();
   syncPackNote();
   syncBench();
-  renderLiveCharts();
+  if (!result.config?.goal) renderLiveCharts();
 }
 
 $('pack-open-library-btn').addEventListener('click', () => activateTab('library', true));
 
 $('save-pack-btn').addEventListener('click', async () => {
-  const slots = [...state.selectedPackSlots];
+  const slots = (state.result?.preset_pack?.slots || []).map(s => s.id).filter(id => state.selectedPackSlots.has(id));
   if (!slots.length) {
     showToast('Select at least one Preset Pack slot to save.');
     return;
@@ -1659,6 +1763,7 @@ function renderPresetCard(preset, allowDelete) {
       <span class="chip ${statusClass}">${glyph} ${esc(status.replaceAll('-', ' '))}</span>
     </div>
     <div class="row">
+      <button type="button" data-check-preset="${esc(preset.id)}">Check on footage</button>
       <button type="button" class="tonal" data-use-preset="${esc(preset.path)}">Use for Archive →</button>
       ${
         allowDelete
@@ -1682,6 +1787,19 @@ function renderLibrary() {
     .join('');
 
   $('user-presets-grid').querySelector('[data-go-bench]')?.addEventListener('click', () => activateTab('bench', true));
+  const selected = $('goal-preset').value;
+  $('goal-preset').replaceChildren(new Option('', ''), ...[...state.library.user, ...state.library.starters]
+    .map(p => new Option(`${p.name} · ${p.encoder} Q${p.quality} (${p.source})`, p.id, false, p.id === selected)));
+  syncGoal();
+  document.querySelectorAll('[data-check-preset]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      $('bench-goal').value = 'check';
+      $('goal-preset').value = btn.dataset.checkPreset;
+      syncGoal();
+      activateTab('bench');
+      $(state.scenes.length ? 'goal-preset' : 'bench-path-input').focus();
+    });
+  });
   document.querySelectorAll('[data-use-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
       syncArchivePresetDropdown(btn.dataset.usePreset);
