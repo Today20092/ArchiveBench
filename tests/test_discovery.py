@@ -22,7 +22,7 @@ def test_strict_search_follows_later_miss_and_confirms_every_scene():
 
     def measure(s, e, effort, q):
         calls.append((s, q))
-        return row(93 + (22 if s == "b" else 26) - q)
+        return row(93 + (22 if s == "b" else 26) - q, 100 - q)
 
     result = search(plan(), SAMPLES, ["libx265"], measure, lambda: False)
     assert calls[:3] == [("a", 24), ("b", 24), ("b", 23)]
@@ -30,7 +30,7 @@ def test_strict_search_follows_later_miss_and_confirms_every_scene():
     assert result["winner"]["quality"] == 22
     assert set(result["winner"]["scores"]) == set("abc")
     assert result["status"] == "shortlisted"
-    assert len(calls) == 6
+    assert len(calls) == 9
 
 
 def test_preset_check_preserves_its_controls_without_reusing_evidence():

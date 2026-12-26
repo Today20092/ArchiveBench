@@ -60,6 +60,7 @@ def public_result(result: dict[str, Any]) -> dict[str, Any]:
     # Capability diagnostics include device identifiers, executable and source paths.
     # Keep that detailed evidence in local canonical results, not portable reports.
     value.pop("capabilities", None)
+    value.pop("source_fingerprints", None)
     for item in value.get("work", []):
         item.pop("capability", None)
         if "reason" in item:

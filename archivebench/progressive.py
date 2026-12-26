@@ -834,7 +834,10 @@ def make_slot_preset(
         "evidence_status": row["evidence_status"],
         "validated": row["evidence_status"] == "validated",
     }
-    settings.update(config.get("saved_policy", {}))
+    policy = config.get("saved_policy", {})
+    for key in ("container", "data_mode", "timecode_mode", "minimum_saving"):
+        if key in policy:
+            settings[key] = policy[key]
     if row["effort"] != "balanced":
         settings["effort"] = row["effort"]
 
@@ -938,9 +941,13 @@ def _select_pack_slots(
     min_bytes = max(1.0, min(r["bytes"] for r in pool))
     min_time = max(0.001, min(r["encode_seconds"] for r in pool))
     goals = _slots_for_floor(quality_floor)
-    if goal := result["config"].get("goal"):
+    if goal := result.get("config", {}).get("goal"):
         slot_id = "balanced" if goal == "check" else goal
-        goals = tuple(s for s in goals if s["id"] == slot_id)
+        floor = quality_floor if quality_floor is not None else result["config"]["quality_floor"]
+        goals = tuple(
+            {**s, "target_vmaf": floor, "description": f"At least VMAF {floor:g} on every section."}
+            for s in goals if s["id"] == slot_id
+        )
     for slot in goals:
         target = slot["target_vmaf"]
         qualifying = [r for r in pool if r["vmaf"] >= target]
@@ -1024,7 +1031,7 @@ def build_preset_pack(
     quality_floor: float | None = None,
 ) -> dict[str, Any]:
     """Build 4-slot goal-based Preset Packs per variant and overall from benchmark results."""
-    if result["config"].get("goal") and quality_floor is None:
+    if result.get("config", {}).get("goal") and quality_floor is None:
         quality_floor = result["config"]["quality_floor"]
     clamped_floor = (
         round(max(75.0, min(99.0, float(quality_floor))) * 2.0) / 2.0
@@ -1032,7 +1039,7 @@ def build_preset_pack(
         else None
     )
     rows = aggregate_configs(result)
-    if result["config"].get("goal"):
+    if result.get("config", {}).get("goal"):
         chosen = result.get("discovery", {}).get("winner")
         rows = [
             row for row in rows
@@ -1088,7 +1095,7 @@ def build_preset_pack(
 
 def _saved_floor(result: dict[str, Any]) -> float | None:
     """The personal quality floor chosen for this run, kept when a deeper pass rebuilds the pack."""
-    return (result.get("preset_pack") or {}).get("quality_floor") or result["config"].get("quality_floor")
+    return (result.get("preset_pack") or {}).get("quality_floor") or result.get("config", {}).get("quality_floor")
 
 
 def _slug(value: str) -> str:
@@ -1217,6 +1224,7 @@ def _measure_trial(
                 and existing_sub <= subsample
                 and (existing_ssim or not include_ssim)
             ):
+                emit({"type": "trial", "trial": existing, "cache_hit": "resume"})
                 return existing
             # Reuse verified encode, only re-score at higher precision!
             emit(
@@ -1472,7 +1480,8 @@ def run_progressive(
     last_stage = "initialization"
     changed_at = started
     phases: dict[str, float] = {}
-    timing: dict[str, Any] = {"phase_seconds": phases, "first_score_seconds": None}
+    reuse: dict[str, int] = {}
+    timing: dict[str, Any] = {"phase_seconds": phases, "first_score_seconds": None, "trial_counts": reuse}
 
     def transition(stage: str) -> None:
         nonlocal last_stage, changed_at
@@ -1484,6 +1493,8 @@ def run_progressive(
         if event["type"] == "progress" and event.get("trial_id"):
             transition(event["stage"])
         if event["type"] == "trial":
+            kind = event["cache_hit"]
+            reuse[kind] = reuse.get(kind, 0) + 1
             transition("recording")
         if on_event is not None:
             on_event({**event, "elapsed_seconds": round(time.monotonic() - started, 2)})
@@ -1538,7 +1549,8 @@ def run_progressive(
             previous = existing_result.get("config", {})
             if previous.get("goal") or config.get("goal"):
                 keys = ("goal", "quality_floor", "seed_quality", "saved_policy", "max_gib_hour",
-                        "efforts", "encoders", "variants", "samples", "depth")
+                        "efforts", "encoders", "variants", "samples", "depth", "purpose",
+                        "audio_mode", "drop_audio_tracks", "audio_kbps_per_channel", "subtitles", "metadata", "attachments")
                 if any(previous.get(k) != normalized_config.get(k) for k in keys):
                     raise ValueError("A changed search needs a new output folder")
             if existing_result.get("strategy") != "progressive":
@@ -1815,6 +1827,7 @@ def run_progressive(
                 )
                 try:
                     target = output_video(video, {**variant, "encoder": encoder})
+                    transition("trial lookup")
                     measured_trial = _measure_trial(
                         result=result,
                         output=output,
@@ -1911,11 +1924,12 @@ def run_progressive(
                         and t.get("stage", "tuning") == "tuning"
                     )
 
-                result["discovery"] = search(
-                    normalized_config,
-                    [s for s in result["samples"] if s["id"] in contexts],
-                    encoders, measure, lambda: stopped() or time.monotonic() >= work_end,
-                )
+                if not result.get("discovery", {}).get("frozen"):
+                    result["discovery"] = search(
+                        normalized_config,
+                        [s for s in result["samples"] if s["id"] in contexts],
+                        encoders, measure, lambda: stopped() or time.monotonic() >= work_end,
+                    )
                 # Single-goal search replaces the four-goal exploration phases only.
                 first_sample = None
                 active_sample_ids = []
@@ -2074,7 +2088,10 @@ def run_progressive(
             if not has_candidate:
                 result["validation_status"] = "no tuning candidate to validate"
             if depth["validate_holdouts"] and has_candidate and not stopped() and time.monotonic() < work_end:
+                if config.get("goal"):
+                    result["discovery"]["frozen"] = True
                 publish("validation")
+                validation_start = time.monotonic()
                 durations = {
                     str(Path(s["path"]).resolve()): float(
                         core.probe(Path(s["path"]).resolve(), ffprobe)["format"]["duration"]
@@ -2201,7 +2218,10 @@ def run_progressive(
                         else "no tier-meeting candidates to validate"
                     )
 
+                timing["validation_seconds"] = time.monotonic() - validation_start
+
             # Finalize status, Preset Pack, and standalone offline report.
+            transition("pack")
             deadline.set(None)
             if stopped():
                 result["status"] = "interrupted"
@@ -2257,6 +2277,9 @@ def run_progressive(
             )
             result["preset_pack"] = build_preset_pack(result, quality_floor=_saved_floor(result))
             result["pareto_analysis"] = result["preset_pack"].get("pareto_analysis")
+            if config.get("goal") and has_candidate:
+                slots = result["preset_pack"]["slots"]
+                result["discovery"]["status"] = slots[0]["evidence_status"] if slots else "incomplete"
             timing["pack_seconds"] = time.monotonic() - started
             timing["qualified_seconds"] = (timing["pack_seconds"] if any(
                 s["evidence_status"] == "validated" and s["met_tier"]
@@ -2265,15 +2288,13 @@ def run_progressive(
             result["session_seconds"] = time.monotonic() - started
             result["budget_overrun_seconds"] = max(0.0, result["session_seconds"] - budget_seconds)
             emit({"type": "pack", "preset_pack": result["preset_pack"]})
-            publish("finished")
+            publish("report")
             from .report import write_report
 
-            transition("report")
             write_report(result, output)
-            transition("finished")
             result["session_seconds"] = time.monotonic() - started
             result["budget_overrun_seconds"] = max(0.0, result["session_seconds"] - budget_seconds)
-            core.save(result_path, result)
+            publish("finished")
             emit(
                 {
                     "type": "done",
