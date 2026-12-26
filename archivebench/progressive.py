@@ -23,6 +23,7 @@ from . import core
 from .advisories import clip_summary, collect_advisories
 from .archive import candidates, safe
 from .budget import deadline
+from .discovery import search
 from .encoders import EFFORTS, SPECS, available_efforts, is_hardware_encoder, options
 from .formats import VARIANT_PRESETS, format_variants, output_video
 from .hardware import availability, inventory, probe_encode
@@ -833,6 +834,7 @@ def make_slot_preset(
         "evidence_status": row["evidence_status"],
         "validated": row["evidence_status"] == "validated",
     }
+    settings.update(config.get("saved_policy", {}))
     if row["effort"] != "balanced":
         settings["effort"] = row["effort"]
 
@@ -935,7 +937,11 @@ def _select_pack_slots(
     slots: list[dict[str, Any]] = []
     min_bytes = max(1.0, min(r["bytes"] for r in pool))
     min_time = max(0.001, min(r["encode_seconds"] for r in pool))
-    for slot in _slots_for_floor(quality_floor):
+    goals = _slots_for_floor(quality_floor)
+    if goal := result["config"].get("goal"):
+        slot_id = "balanced" if goal == "check" else goal
+        goals = tuple(s for s in goals if s["id"] == slot_id)
+    for slot in goals:
         target = slot["target_vmaf"]
         qualifying = [r for r in pool if r["vmaf"] >= target]
         met_tier = bool(qualifying)
@@ -1018,12 +1024,21 @@ def build_preset_pack(
     quality_floor: float | None = None,
 ) -> dict[str, Any]:
     """Build 4-slot goal-based Preset Packs per variant and overall from benchmark results."""
+    if result["config"].get("goal") and quality_floor is None:
+        quality_floor = result["config"]["quality_floor"]
     clamped_floor = (
         round(max(75.0, min(99.0, float(quality_floor))) * 2.0) / 2.0
         if quality_floor is not None
         else None
     )
     rows = aggregate_configs(result)
+    if result["config"].get("goal"):
+        chosen = result.get("discovery", {}).get("winner")
+        rows = [
+            row for row in rows
+            if chosen and row["complete"]
+            and all(row[k] == chosen[k] for k in ("encoder", "effort", "quality"))
+        ]
     by_variant: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         by_variant.setdefault(row["variant"], []).append(row)
@@ -1073,7 +1088,7 @@ def build_preset_pack(
 
 def _saved_floor(result: dict[str, Any]) -> float | None:
     """The personal quality floor chosen for this run, kept when a deeper pass rebuilds the pack."""
-    return (result.get("preset_pack") or {}).get("quality_floor")
+    return (result.get("preset_pack") or {}).get("quality_floor") or result["config"].get("quality_floor")
 
 
 def _slug(value: str) -> str:
@@ -1116,13 +1131,16 @@ def save_pack_to_library(
             while path.exists() and path.read_text(encoding="utf-8") != content:
                 path = dest_dir / f"{stem}-{suffix_num}.json"
                 suffix_num += 1
+        saved_at = time.monotonic()
         core.save(path, preset)
+        resolve_settings(json.loads(path.read_text(encoding="utf-8")))
         saved.append(
             {
                 "id": slot["id"],
                 "label": slot["label"],
                 "name": preset["name"],
                 "path": str(path),
+                "save_reload_seconds": time.monotonic() - saved_at,
                 **({"requested_path": str(requested)} if path != requested else {}),
             }
         )
@@ -1451,7 +1469,22 @@ def run_progressive(
     output.mkdir(parents=True, exist_ok=True)
     cache_root = _default_cache_dir(cache_dir)
 
+    last_stage = "initialization"
+    changed_at = started
+    phases: dict[str, float] = {}
+    timing: dict[str, Any] = {"phase_seconds": phases, "first_score_seconds": None}
+
+    def transition(stage: str) -> None:
+        nonlocal last_stage, changed_at
+        now = time.monotonic()
+        phases[last_stage] = phases.get(last_stage, 0.0) + now - changed_at
+        last_stage, changed_at = stage, now
+
     def emit(event: dict[str, Any]) -> None:
+        if event["type"] == "progress" and event.get("trial_id"):
+            transition(event["stage"])
+        if event["type"] == "trial":
+            transition("recording")
         if on_event is not None:
             on_event({**event, "elapsed_seconds": round(time.monotonic() - started, 2)})
 
@@ -1461,7 +1494,8 @@ def run_progressive(
     with locked(output):
         end = started + budget_seconds
         reserve = min(45.0, budget_seconds * 0.12)
-        work_end = end - reserve
+        validation_end = end - reserve
+        work_end = validation_end
         token = deadline.set(work_end)
         result_path = output / "results.json"
         progress_path = output / "progress.json"
@@ -1501,6 +1535,12 @@ def run_progressive(
         result: dict[str, Any]
         if result_path.exists():
             existing_result = json.loads(result_path.read_text(encoding="utf-8"))
+            previous = existing_result.get("config", {})
+            if previous.get("goal") or config.get("goal"):
+                keys = ("goal", "quality_floor", "seed_quality", "saved_policy", "max_gib_hour",
+                        "efforts", "encoders", "variants", "samples", "depth")
+                if any(previous.get(k) != normalized_config.get(k) for k in keys):
+                    raise ValueError("A changed search needs a new output folder")
             if existing_result.get("strategy") != "progressive":
                 raise ValueError(
                     "Existing run folder uses a different strategy; choose a new output folder"
@@ -1575,7 +1615,10 @@ def run_progressive(
                 "budget_scope": "wall clock including preparation, scoring, preset pack and report",
             }
 
+        result["session_timing"] = timing
+
         def publish(stage: str, **details: Any) -> None:
+            transition(stage)
             payload = {
                 "status": result["status"],
                 "stage": stage,
@@ -1704,6 +1747,11 @@ def run_progressive(
                 hardware=hardware,
             )
             result["capabilities"] = caps
+            if depth["validate_holdouts"]:
+                validation_reserve = max(0.0, validation_end - time.monotonic()) * 0.3
+                timing["validation_reserve_seconds"] = validation_reserve
+                work_end -= validation_reserve
+                deadline.set(work_end)
             unsupported_pairs = {
                 (r["variant"], r["encoder"])
                 for r in caps.get("checks", [])
@@ -1767,7 +1815,7 @@ def run_progressive(
                 )
                 try:
                     target = output_video(video, {**variant, "encoder": encoder})
-                    _measure_trial(
+                    measured_trial = _measure_trial(
                         result=result,
                         output=output,
                         cache_dir=cache_root,
@@ -1790,6 +1838,9 @@ def run_progressive(
                         emit=emit,
                         scoring_mode=effective_mode,
                     )
+                    if measured_trial.get("vmaf") is not None and timing["first_score_seconds"] is None:
+                        timing["first_score_seconds"] = time.monotonic() - started
+                    transition("recording")
                     core.save(result_path, result)
                     return True
                 except subprocess.TimeoutExpired:
@@ -1846,6 +1897,28 @@ def run_progressive(
                                 pick.get("effort", "balanced"),
                                 int(pick["quality"]),
                             )
+
+            if normalized_config.get("goal"):
+                publish("search")
+                variant = variants[0]
+
+                def measure(sid: str, enc: str, profile: str, q: int) -> dict[str, Any] | None:
+                    if not attempt_trial(sid, variant, enc, profile, q):
+                        return None
+                    return next(
+                        t for t in result["trials"] if t["sample"] == sid
+                        and _config_key(t) == (variant["id"], enc, profile, q)
+                        and t.get("stage", "tuning") == "tuning"
+                    )
+
+                result["discovery"] = search(
+                    normalized_config,
+                    [s for s in result["samples"] if s["id"] in contexts],
+                    encoders, measure, lambda: stopped() or time.monotonic() >= work_end,
+                )
+                # Single-goal search replaces the four-goal exploration phases only.
+                first_sample = None
+                active_sample_ids = []
 
             # Phase A: Spaced anchor encodes on first scene (balanced effort, hardware first).
             if first_sample is not None:
@@ -1994,7 +2067,13 @@ def run_progressive(
                             attempt_trial(sample_id, variant, encoder, effort, quality)
 
             # Phase E: Fresh holdout validation (thorough tier only).
-            if depth["validate_holdouts"] and not stopped() and time.monotonic() < work_end:
+            tuning_exhausted = time.monotonic() >= work_end
+            work_end = validation_end
+            deadline.set(work_end)
+            has_candidate = not config.get("goal") or result["discovery"]["winner"] is not None
+            if not has_candidate:
+                result["validation_status"] = "no tuning candidate to validate"
+            if depth["validate_holdouts"] and has_candidate and not stopped() and time.monotonic() < work_end:
                 publish("validation")
                 durations = {
                     str(Path(s["path"]).resolve()): float(
@@ -2126,7 +2205,7 @@ def run_progressive(
             deadline.set(None)
             if stopped():
                 result["status"] = "interrupted"
-            elif time.monotonic() >= work_end:
+            elif tuning_exhausted or time.monotonic() >= work_end:
                 result["status"] = "budget_exhausted"
             else:
                 result["status"] = "completed"
@@ -2178,13 +2257,23 @@ def run_progressive(
             )
             result["preset_pack"] = build_preset_pack(result, quality_floor=_saved_floor(result))
             result["pareto_analysis"] = result["preset_pack"].get("pareto_analysis")
+            timing["pack_seconds"] = time.monotonic() - started
+            timing["qualified_seconds"] = (timing["pack_seconds"] if any(
+                s["evidence_status"] == "validated" and s["met_tier"]
+                for s in result["preset_pack"]["slots"]
+            ) else None)
             result["session_seconds"] = time.monotonic() - started
             result["budget_overrun_seconds"] = max(0.0, result["session_seconds"] - budget_seconds)
             emit({"type": "pack", "preset_pack": result["preset_pack"]})
             publish("finished")
             from .report import write_report
 
+            transition("report")
             write_report(result, output)
+            transition("finished")
+            result["session_seconds"] = time.monotonic() - started
+            result["budget_overrun_seconds"] = max(0.0, result["session_seconds"] - budget_seconds)
+            core.save(result_path, result)
             emit(
                 {
                     "type": "done",
