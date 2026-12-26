@@ -7,6 +7,22 @@ from typing import Any
 from .encoders import SPECS, available_efforts
 from .formats import format_variants, retention
 from .presets import resolve_settings
+from .scoring import predict_quality_curve
+
+
+def anchor_qualities(encoder: str, count: int = 2) -> list[int]:
+    """Return spaced anchor quality controls bracketing typical archive VMAF targets."""
+    _, initial, low, high, _ = SPECS[encoder]
+    if encoder.endswith("_videotoolbox"):
+        pairs = [min(high, initial + 10), max(low, initial - 10)]
+    else:
+        pairs = [max(low, initial - 4), min(high, initial + 6)]
+    unique = list(dict.fromkeys(pairs))
+    if count <= 1:
+        return [initial]
+    if len(unique) < 2:
+        return unique
+    return unique[:count]
 
 
 def configure(
@@ -96,6 +112,7 @@ def search(
             passing: int | None = None
             failing: int | None = None
             tried: set[int] = set()
+            observations: dict[str, list[tuple[int, float]]] = {sid: [] for sid in required}
             for _ in range(7):
                 if q in tried or not low <= q <= high or expired():
                     break
@@ -116,6 +133,7 @@ def search(
                     if score is None or type(score) not in (float, int) or not math.isfinite(score):
                         break
                     record["scores"][sid] = score
+                    observations[sid].append((q, score))
                     record["bytes"] += trial["bytes"]
                     record["encode_seconds"] += trial["encode_seconds"]
                     if score < floor and not (goal == "check" and len(tried) == 1):
@@ -156,7 +174,22 @@ def search(
                 if passing is not None and failing is not None:
                     if abs(passing - failing) <= 1:
                         break
-                    q = (passing + failing) // 2
+                    # Fit just one section's curve. A prediction always needs a real trial.
+                    points = observations[order[0]]
+                    candidate = predict_quality_curve(points, floor, low, high, inverted=step < 0)
+                    if candidate is not None and min(passing, failing) < candidate < max(passing, failing) and candidate not in tried:
+                        q = candidate
+                    elif record["status"] == "below floor" and floor - points[-1][1] <= 0.5:
+                        q = failing - step
+                    else:
+                        q = (passing + failing) // 2
+                elif (
+                    goal == "smallest" and len(tried) == 1 and q == default and not use_seed
+                    and "seed_quality" not in config and record["status"] == "passed tuning"
+                    and min(record["scores"].values()) > floor + 1.5
+                ):
+                    # When there is headroom, bracket with the same spaced anchor as a pack.
+                    q = anchor_qualities(encoder)[-1]
                 else:
                     direction = -step if failing is not None else step
                     q = min(high, max(low, q + direction * min(8, 2 ** (len(tried) - 1))))

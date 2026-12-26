@@ -23,7 +23,7 @@ from . import core
 from .advisories import clip_summary, collect_advisories
 from .archive import candidates, safe
 from .budget import deadline
-from .discovery import describe_choice, search
+from .discovery import anchor_qualities, describe_choice, search
 from .encoders import EFFORTS, SPECS, available_efforts, is_hardware_encoder, options
 from .formats import VARIANT_PRESETS, format_variants, output_video
 from .hardware import availability, inventory, probe_encode
@@ -222,21 +222,6 @@ def fast_source_fingerprint(path: Path) -> str:
             stream.seek(max(0, size - FAST_CHUNK))
             hasher.update(stream.read(FAST_CHUNK))
     return hasher.hexdigest()
-
-
-def anchor_qualities(encoder: str, count: int = 2) -> list[int]:
-    """Return spaced anchor quality controls bracketing typical archive VMAF targets."""
-    _, initial, low, high, _ = SPECS[encoder]
-    if encoder.endswith("_videotoolbox"):
-        pairs = [min(high, initial + 10), max(low, initial - 10)]
-    else:
-        pairs = [max(low, initial - 4), min(high, initial + 6)]
-    unique = list(dict.fromkeys(pairs))
-    if count <= 1:
-        return [initial]
-    if len(unique) < 2:
-        return unique
-    return unique[:count]
 
 
 def predict_quality(

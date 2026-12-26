@@ -127,3 +127,42 @@ def test_local_history_orders_only_matching_purpose_and_mode(tmp_path):
     assert preferred_setting(result, choices, profile) is None
     assert clear_eye_profile(profile)
     assert preferred_setting(result, choices, profile) is None
+
+
+def test_partial_bytes_bound_still_brackets_smaller_neighbor():
+    def measure(sid, encoder, effort, q):
+        if encoder == "libx265":
+            return row(93, 100)
+        if q > 25:
+            return row(92)
+        return row(93, 94 if q == 25 else 151)
+
+    result = search(plan(), SAMPLES, ["libx265", "libx264"], measure, lambda: False)
+    second = [a for a in result["attempts"] if a["encoder"] == "libx264"]
+    assert [a["quality"] for a in second] == [23, 24, 26, 25]
+    assert second[0]["status"] == second[1]["status"] == "larger"
+    assert result["winner"]["bytes"] == 282
+    assert result["winner"]["quality"] == 25
+
+
+def test_expired_search_distinguishes_passing_setting_from_full_comparison():
+    calls = []
+
+    def measure(sid, encoder, effort, q):
+        calls.append(sid)
+        return row(96)
+
+    result = search(plan(), SAMPLES, ["libx264", "libx265"], measure, lambda: len(calls) >= 3)
+    assert result["winner"] and result["winner"]["encoder"] == "libx264"
+    assert result["search_complete"] is False
+
+
+def test_curve_fit_needs_observed_neighbor_and_reduces_steps():
+    def measure(sid, encoder, effort, q):
+        return row(93.4 + (28 - q) * 0.8, 100 - q)
+
+    result = search(plan(), SAMPLES, ["libx264"], measure, lambda: False)
+    assert result["winner"]["quality"] == 28
+    assert [a["quality"] for a in result["attempts"]] == [23, 29, 28]
+    assert result["attempts"][1]["status"] == "below floor"
+    assert result["search_complete"] is True

@@ -631,3 +631,43 @@ def test_sparse_or_wrong_output_never_qualifies(measured, change):
     assert build_preset_pack(measured)["slots"][1]["met_tier"]
     measured["trials"][1].update(change)
     assert not any(s["met_tier"] for s in build_preset_pack(measured)["slots"])
+
+
+def test_goal_requires_fresh_room_before_any_trial(synthetic_thorough, tmp_path, monkeypatch):
+    from archivebench.discovery import configure
+    cfg = synthetic_thorough
+    cfg["samples"][0]["seconds"] = 11
+    configure(cfg, goal="smallest", floor=93)
+    monkeypatch.setattr(progressive, "_measure_trial", lambda **kw: pytest.fail("Unexpected encode"))
+    with pytest.raises(ValueError, match="shorter tuning"):
+        run_progressive(cfg, tmp_path / "too-short")
+
+
+def test_thorough_rescores_previous_prediction_before_fresh_check(
+    synthetic_thorough, tmp_path, monkeypatch
+):
+    cfg = synthetic_thorough
+    cfg.update(depth="standard", predict_targets=[93])
+    calls = []
+
+    def measure(result, stage, sample_id, variant, encoder, quality, subsample, **kw):
+        calls.append((stage, quality, subsample))
+        trials = result["trials"]
+        trials[:] = [t for t in trials if (t["sample"], t["quality"]) != (sample_id, quality)]
+        trial = {
+            "variant": variant["id"], "sample": sample_id, "stage": stage, "quality": quality,
+            "encoder": encoder, "subsample": subsample, "vmaf": 93.2 if quality == 27 else 89,
+            "bytes": 100 - quality, "encode_seconds": 1,
+        }
+        trials.append(trial)
+        return trial
+
+    monkeypatch.setattr(progressive, "_measure_trial", measure)
+    monkeypatch.setattr(progressive, "predict_quality", lambda *a, **kw: 27)
+    output = tmp_path / "upgrade"
+    run_progressive(cfg, output)
+    assert ("tuning", 27, 2) in calls
+    monkeypatch.setattr(progressive, "predict_quality", lambda *a, **kw: None)
+    result = run_progressive({**cfg, "depth": "thorough"}, output)
+    assert calls.index(("tuning", 27, 1)) < calls.index(("validation", 27, 1))
+    assert result["preset_pack"]["slots"][1]["evidence_status"] == "validated"
