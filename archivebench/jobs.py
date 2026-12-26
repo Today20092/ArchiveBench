@@ -1,9 +1,7 @@
 """Local project jobs with portable preset snapshots and explicit file exceptions."""
 
-import contextlib
 import copy
 import json
-import math
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -38,6 +36,7 @@ from .core import (
     validate_output,
 )
 from .formats import output_video, retention
+from .planning import file_estimates, project_plan, project_text
 from .presets import inspect_preset, make_preset, resolve_settings, starter_paths
 from .mux import suffix, stream_gaps
 from .hardware import inventory, failure_status
@@ -346,11 +345,7 @@ def summarize(plan: dict[str, Any]) -> dict[str, Any]:
     """Counts and GB by outcome, with keep-original files grouped by reason code."""
 
     def gb(rows: list[dict[str, Any]]) -> float:
-        total = 0
-        for row in rows:
-            with contextlib.suppress(OSError):
-                total += Path(row["source"]).stat().st_size
-        return round(total / 1e9, 1)
+        return round(sum(row["source_bytes"] for row in rows) / 1e9, 1)
 
     encode = [row for row in plan["files"] if row["action"] == "encode"]
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -389,7 +384,11 @@ def summarize(plan: dict[str, Any]) -> dict[str, Any]:
             {"from": a, "to": b, "files": n, "reduces_chroma": _chroma(b) < _chroma(a)}
             for (a, b), n in sorted(conversions.items())
         ]
-    estimated = [row["estimates"] for row in encode if "video_bytes" in row.get("estimates", {})]
+    estimated = [
+        row["estimates"]
+        for row in encode
+        if row.get("estimates", {}).get("status") == "historical-video-only"
+    ]
     if estimated:
         summary["estimates"] = {
             "files": len(estimated),
@@ -428,6 +427,8 @@ def summary_text(summary: dict[str, Any]) -> str:
             f"Estimate ({e['files']} files): about {e['video_gb']} GB video, "
             f"{e['encode_hours']} h encoding; {e['basis']}"
         )
+    if "project" in summary:
+        lines.append(project_text(summary["project"]))
     if summary.get("acceptance_required"):
         lines.append(
             "Acceptance required: the preset is untested on some of this footage. After the "
@@ -456,7 +457,7 @@ def plan_report(job: dict[str, Any], plan: dict[str, Any], files: bool = False) 
         container=settings.get("container"),
         policies=settings,
         output_dir=Path(job["output_root"]) if job.get("output_root") else None,
-        estimated_output_bytes=est_bytes or None,
+        estimated_output_bytes=summary.get("project", {}).get("output_bytes") or est_bytes or None,
         estimated_seconds=est_seconds or None,
     )
     report: dict[str, Any] = {
@@ -496,6 +497,15 @@ def inspect_job(
     *,
     hardware: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    plan = _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware)
+    plan["summary"] = summarize(plan)
+    plan["summary"]["project"] = project_plan(
+        Path(job["source_root"]), Path(job["output_root"]), plan
+    )
+    return plan
+
+
+def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]:
     validate_job(job)
     if hardware is None:
         try:
@@ -534,6 +544,7 @@ def inspect_job(
         destinations.add(str(destination).casefold())
         row: dict[str, Any] = {
             "source": str(path),
+            "source_bytes": path.stat().st_size,
             "relative": relative,
             "action": item.get("action", "encode"),
             "output": str(destination),
@@ -617,25 +628,7 @@ def inspect_job(
                 evidence = (
                     item.get("preset", job["preset"]).get("evidence", {}).get("estimates", {})
                 )
-                rates = (
-                    evidence.get("video_bytes_per_second"),
-                    evidence.get("encode_seconds_per_second"),
-                )
-                if evidence.get("basis") == "measured" and all(
-                    isinstance(rate, (int, float))
-                    and not isinstance(rate, bool)
-                    and math.isfinite(rate)
-                    and rate >= 0
-                    for rate in rates
-                ):
-                    duration = float(info["format"]["duration"])
-                    row["estimates"] = {
-                        "status": "historical-video-only",
-                        "video_bytes": duration * rates[0],
-                        "encode_seconds": duration * rates[1],
-                        "exclusions": ["retained streams", "verification", "untested footage"],
-                        "coverage": evidence.get("coverage", []),
-                    }
+                row["estimates"] = file_estimates(info, settings, evidence, row["source_bytes"])
             except (ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
                 row.update(
                     action="keep-original",
@@ -651,7 +644,7 @@ def inspect_job(
     ancestor = output
     while not ancestor.exists():
         ancestor = ancestor.parent
-    result = {
+    result: dict[str, Any] = {
         "files": rows,
         "hardware": hardware,
         "completed_deletions": list(deleted.values()),
@@ -667,16 +660,24 @@ def inspect_job(
             if any(row["estimates"]["status"] == "unknown" and row["output"] for row in rows)
             or not any(row["output"] for row in rows)
             else "historical-video-only",
-            "scratch_bytes": sum(
-                Path(row["source"]).stat().st_size for row in rows if row["output"]
-            ),
+            "scratch_bytes": sum(row["source_bytes"] for row in rows if row["output"]),
             "available_bytes": shutil.disk_usage(ancestor).free,
             "scratch_basis": "source-size planning allowance; output size not guaranteed",
         },
     }
-    if alternatives is None:
+    gaps = [gap for row in rows for gap in row["gaps"]]
+    if (
+        alternatives is None
+        and gaps
+        and all("Sidecar preservation" in gap or "Multiple video streams" in gap for gap in gaps)
+    ):
+        result["alternative_selection"] = (
+            "Keep originals with sidecars or multiple video streams. No bundled preset resolves these gaps."
+        )
+        return result
+    if alternatives is None and gaps:
         alternatives = starter_paths()
-    if alternatives and any(row["gaps"] for row in rows):
+    if alternatives and gaps:
         result["alternative_selection"] = (
             "Select an alternative explicitly and preflight the new job; current job remains unchanged"
         )
@@ -695,7 +696,7 @@ def inspect_job(
             candidate["preset"] = document
             item = {"path": str(path), "preset": document}
             try:
-                checked = inspect_job(
+                checked = _inspect_job(
                     candidate, ffprobe, ffmpeg, alternatives=[], hardware=hardware
                 )
                 item.update(
@@ -781,22 +782,23 @@ def run_job(
 ) -> dict[str, Any]:
     job = json.loads(job_path.read_text(encoding="utf-8"))
     log(
-        "Job preflight performs up to one frame per eligible file and, on incompatibility, up to four bundled alternative probes per file in temporary scratch (30-second limit per probe). This is compatibility checking; full archive encoding requires --execute.",
+        "Job preflight performs up to one frame per eligible file in temporary scratch (30-second limit per probe). "
+        + (
+            "Checking only the selected plan."
+            if execute
+            else "Incompatibilities may trigger bundled alternative probes. Full archive encoding requires --execute."
+        ),
         flush=True,
     )
-    plan = inspect_job(job, ffprobe, ffmpeg)
+    plan = inspect_job(job, ffprobe, ffmpeg, alternatives=[] if execute else None)
     if stop_requested and stop_requested():
         raise KeyboardInterrupt
     plan["suitability"] = suitability_decision(job, plan, accept_uncertain_suitability)
-    plan["summary"] = summarize(plan)
+    plan["summary"]["acceptance_required"] = plan["suitability"]["status"] == "acceptance-required"
     encodes = plan["summary"]["encode"]["files"]
     log(
         summary_text(plan["summary"]) + "\n"
         f"Saved job: {job_path}\nSource: {job['source_root']}\nOutput: {job['output_root']}\n"
-        f"Space planning allowance: {plan['estimates']['scratch_bytes']} bytes "
-        f"(source-size estimate, not guaranteed output size); available: {plan['estimates']['available_bytes']} bytes.\n"
-        "Duration and output-size estimates, when available below, use historical video measurements; "
-        "retained streams, verification and untested footage are excluded. Otherwise estimates are unknown.\n"
         "Stop retains completed records; current processing must finish stopping, and unfinished files "
         "restart from the beginning. Originals remain intact.\n"
         + (
