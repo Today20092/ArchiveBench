@@ -909,6 +909,10 @@ dialog::backdrop { background: var(--scrim); }
             <p id="archive-preflight-job" class="note" style="overflow-wrap:anywhere"></p>
           </div>
           <div class="stack">
+            <details id="archive-storage" class="advisory-panel" hidden>
+              <summary id="archive-storage-summary">Project storage</summary>
+              <div id="archive-storage-details" class="stack"></div>
+            </details>
             <div class="table-wrap">
               <table>
                 <thead>
@@ -916,6 +920,7 @@ dialog::backdrop { background: var(--scrim); }
                     <th>Clip</th>
                     <th>Action</th>
                     <th>Compatibility or reason</th>
+                    <th class="num">Est. output</th>
                     <th class="num">Est. time</th>
                   </tr>
                 </thead>

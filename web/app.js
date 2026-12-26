@@ -1966,6 +1966,36 @@ function renderArchiveFiles() {
   syncArchive();
 }
 
+const estimatedSize = bytes => Number.isFinite(bytes) ? fmtBytes(bytes) : 'Unknown';
+function renderProjectPlan(project) {
+  $('archive-storage').hidden = !project;
+  if (!project) return;
+  const size = key => estimatedSize(project[key]);
+  const savings = project.potential_savings_bytes;
+  $('archive-storage-summary').textContent = Number.isFinite(savings)
+    ? `Project storage · ${fmtBytes(savings)} potential savings after approved cleanup`
+    : 'Project storage · savings unknown';
+  const rows = [
+    ['Project now', size('project_bytes')],
+    ['Selected clips', size('source_bytes')],
+    ['Keep as originals', size('kept_original_bytes')],
+    ['Unselected video', size('unselected_video_bytes')],
+    [`Supporting assets (${project.asset_files})`, size('asset_bytes')],
+    ['Estimated outputs', size('output_bytes')],
+    ['Retained streams', `${size('known_retained_bytes')} known · ${project.unknown_streams} unknown`],
+    ['Scratch allowance', size('scratch_bytes')],
+    ['Available at destination', size('available_bytes')],
+    ['Encoding', fmtDur(project.encode_seconds)],
+    ['Verification', fmtDur(project.verification_seconds)],
+    ['Projected after cleanup', size('projected_project_bytes')],
+    ['Already reclaimed', size('actual_reclaimed_bytes')],
+  ];
+  $('archive-storage-details').innerHTML = `<table aria-label="Project space and time"><tbody>${rows.map(
+    ([name, value]) => `<tr><th scope="row">${esc(name)}</th><td class="num">${esc(value)}</td></tr>`,
+  ).join('')}</tbody></table>
+    <p class="note">Includes recognized supporting files. Estimates exclude container overhead. Unknown rates and unmeasured verification time are left open. Original removal always requires separate approval.</p>`;
+}
+
 $('archive-preflight-btn').addEventListener('click', async () => {
   if (!state.archiveScan) {
     showToast('Scan clips first.');
@@ -1993,12 +2023,14 @@ $('archive-preflight-btn').addEventListener('click', async () => {
     $('archive-run-btn').disabled = needSuitability;
     $('archive-preflight-summary').textContent = `${res.summary?.encode?.files ?? 0} to encode, ${res.summary?.keep?.files ?? 0} kept as original. Nothing has been encoded yet.`;
     $('archive-preflight-job').textContent = `Job saved at ${res.job_path}`;
+    renderProjectPlan(res.summary?.project);
     $('archive-preflight-body').innerHTML = (res.files || [])
       .map(
         (f) => `<tr>
           <td class="wrap">${esc(f.relative)}</td>
           <td><span class="chip ${f.action === 'encode' ? '' : 'warn'}">${f.action === 'encode' ? '' : '! '}${esc(f.action)}</span></td>
           <td class="wrap">${esc(f.compatibility || (f.gaps || []).join('; '))}</td>
+          <td class="num">${f.action === 'encode' ? esc(estimatedSize(f.estimates?.output_bytes)) : '—'}${f.estimates?.likely_small_saving ? '<br><span class="chip warn">Low savings</span>' : ''}</td>
           <td class="num">${f.estimates?.encode_seconds != null ? esc(fmtDur(f.estimates.encode_seconds)) : '—'}</td>
         </tr>`,
       )

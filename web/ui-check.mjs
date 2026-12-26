@@ -269,6 +269,9 @@ try {
   await page.selectOption('#archive-data', 'drop');
   await page.click('#archive-preflight-btn');
   await page.waitForSelector('#archive-preflight-card:not([hidden])', { timeout: 30000 });
+  await page.click('#archive-storage-summary');
+  assert.match(await page.locator('#archive-storage-details').innerText(), /Already reclaimed\s+0 B/);
+  await page.click('#archive-storage-summary');
 
   const acceptBox = page.locator('#archive-accept-suitability');
   if (await acceptBox.isVisible()) {
