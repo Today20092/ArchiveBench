@@ -44,7 +44,7 @@ The name is Instrument Sans SemiBold with letters set slightly tighter. The line
 
 ## Change it
 
-Edit the colours or symbol in [build.py](build.py), then run this from the repository root. It rewrites every file in `svg/` and `png/`.
+Edit the colours or symbol in [build.py](build.py), then run this from the repository root. It rewrites every file in `svg/` and `png/`, and the `logo.svg` and `favicon.svg` that the app and its reports use from `archivebench/assets/`.
 
 ```sh
 uv run brand/build.py

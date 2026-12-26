@@ -7,6 +7,7 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
+from . import brand
 from .formats import format_variants
 from .media import safe_asset_path
 from .validation import quality_targets
@@ -148,7 +149,7 @@ def write_report(result: dict[str, Any], directory: Path) -> Path:
         for record in reviews
     ]
     payload = json.dumps(public, ensure_ascii=True, allow_nan=False).replace("<", "\\u003c")
-    template = (assets / "report.html").read_text(encoding="utf-8")
+    template = brand.add((assets / "report.html").read_text(encoding="utf-8"))
     decisions = (
         '<section class="section" aria-label="Saved visual decisions"><h2>Saved visual decisions</h2><p>User attestations, separate from metric validation. Invalid decisions cannot support replacement.</p><ul>'
         + "".join(

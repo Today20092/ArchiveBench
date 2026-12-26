@@ -5,6 +5,8 @@ from collections import Counter
 from html import escape
 from pathlib import Path
 
+from . import brand
+
 
 def job_outcome(manifest: dict) -> str:
     records = {row["source"]: row for row in manifest.get("records", [])}
@@ -136,9 +138,9 @@ def write_summary(output_root: Path) -> Path:
             if selection is None
             else "No unfinished or failed files are recorded. Follow the outcome-specific next step above."
         )
-    html = f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Archive job summary</title>
-<style>body{{font:16px system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem}}table{{border-collapse:collapse;width:100%}}td,th{{padding:.6rem;border:1px solid #aaa;text-align:left;overflow-wrap:anywhere}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style>
-<h1>Archive job summary</h1><p>Selected video files only; this is not a complete editing-project backup.</p>
+    html = f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Archive job summary</title><link rel="icon" type="image/svg+xml" href="{brand.icon()}">
+<style>body{{font:16px system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem}}table{{border-collapse:collapse;width:100%}}td,th{{padding:.6rem;border:1px solid #aaa;text-align:left;overflow-wrap:anywhere}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}header svg{{height:19px;width:auto;max-width:100%}}</style>
+<header>{brand.logo()}</header><h1>Archive job summary</h1><p>Selected video files only; this is not a complete editing-project backup.</p>
 <p>{escape(job_outcome(manifest))}</p>
 <p>Source: {escape(str(manifest.get("source_root", "Not recorded")))} · Output: {escape(str(root))}</p>
 <p>Last run: {escape(str(manifest.get("last_run", "Not recorded")))}</p>

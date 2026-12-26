@@ -6,6 +6,7 @@
 <meta name="archivebench-csrf" content="__CSRF__">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; font-src 'self'">
 <title>ArchiveBench</title>
+<link rel="icon" type="image/svg+xml" href="__ICON__">
 <style>
 /*
   Grid: 8px unit, 24px line pitch. Text styles are 12/16, 14/24, 16/24, 20/24 and 28/32;
@@ -25,6 +26,7 @@
   --faint: #8a97a4;
   --accent: #74dbb9;
   --accent-ink: #06211a;
+  --logo-block: #c4f2e2;
   --focus: #8fc2ff;
   --info: #8fc2ff;
   --warn: #efc079;
@@ -68,6 +70,7 @@ html.light {
   --faint: #586470;
   --accent: #0a654b;
   --accent-ink: #ffffff;
+  --logo-block: #3fb48f;
   --focus: #1456b8;
   --info: #17498c;
   --warn: #744806;
@@ -188,7 +191,8 @@ button.small { min-height: 32px; padding: 3px 12px; font-size: 12px; }
 }
 .topbar-inner, .shell { max-width: 1440px; margin: 0 auto; padding-inline: var(--gutter); }
 .topbar-inner { display: flex; align-items: center; gap: 0 32px; min-height: 64px; }
-.brand { font-size: 16px; line-height: 24px; font-weight: 700; letter-spacing: -0.02em; white-space: nowrap; }
+.brand { flex: none; line-height: 0; }
+.brand svg { height: 16px; width: auto; }
 .tabs { display: flex; align-self: stretch; gap: 8px; }
 .tab {
   border: 0; border-radius: 0; min-height: 0; padding: 0 12px;
@@ -502,7 +506,7 @@ dialog::backdrop { background: var(--scrim); }
 <a class="skip-link" href="#main-content">Skip to workspace</a>
 <header class="topbar">
   <div class="topbar-inner">
-    <h1 class="brand">ArchiveBench</h1>
+    <h1 class="brand">__LOGO__</h1>
     <nav class="tabs" role="tablist" aria-label="ArchiveBench workspaces">
       <button id="tab-bench" class="tab" type="button" role="tab" aria-selected="true" aria-controls="panel-bench" tabindex="0">Find Presets</button>
       <button id="tab-library" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-library" tabindex="-1">Preset Library</button>
