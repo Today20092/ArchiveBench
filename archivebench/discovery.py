@@ -103,6 +103,7 @@ def search(
         return {"attempts": [], "winner": None, "status": "incomplete", "search_complete": False}
 
     seed = preferred or {}
+    unfinished = []
     for encoder in sorted(encoders, key=lambda e: e != seed.get("encoder")):
         _, default, low, high, _ = SPECS[encoder]
         step = -1 if encoder.endswith("_videotoolbox") else 1
@@ -117,6 +118,7 @@ def search(
             passing: int | None = None
             failing: int | None = None
             tried: set[int] = set()
+            finished = False
             observations: dict[str, list[tuple[int, float]]] = {sid: [] for sid in required}
             for _ in range(7):
                 if q in tried or not low <= q <= high or expired():
@@ -176,7 +178,8 @@ def search(
                             winner[k] for k in rank
                         ):
                             winner = record
-                        if goal == "check":
+                        if goal == "check" and len(tried) == 1:
+                            finished = True
                             break
 
                 if record["status"] == "incomplete" or (
@@ -193,6 +196,7 @@ def search(
                     passing = q
                 if passing is not None and failing is not None:
                     if abs(passing - failing) <= 1:
+                        finished = True
                         break
                     # Fit just one section's curve. A prediction always needs a real trial.
                     points = observations[order[0]]
@@ -220,13 +224,18 @@ def search(
                     q = anchor_qualities(encoder)[-1]
                 else:
                     direction = -step if failing is not None else step
-                    q = min(high, max(low, q + direction * min(8, 2 ** (len(tried) - 1))))
+                    next_q = min(high, max(low, q + direction * min(8, 2 ** (len(tried) - 1))))
+                    if next_q == q:
+                        finished = True
+                        break
+                    q = next_q
+            if not finished:
+                unfinished.append({"encoder": encoder, "effort": effort})
 
-    complete = (
-        bool(attempts) and not expired() and all(a["status"] != "incomplete" for a in attempts)
-    )
+    complete = bool(attempts) and not unfinished and not expired()
     return {
         "attempts": attempts,
+        "unfinished": unfinished,
         "search_complete": complete,
         "preferred_setting": preferred,
         "winner": winner,

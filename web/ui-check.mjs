@@ -349,7 +349,7 @@ try {
         variants:[{id:'source',pixel_format:'yuv420p10le',resolution:'original'}]},
       trials:[{...alternative,variant:'source',sample:'validation-1',id:'fresh',vmaf:86,stage:'validation',bytes:1024,encode_seconds:1}],
       samples:[{id:'sample-1',label:'Night <scene>'},{id:'validation-1',label:'Fresh scene'}], preset_pack:{slots:[]},
-      discovery:{status:'failed',winner:alternative,attempts:[attempt,alternative]},
+      discovery:{status:'failed',winner:alternative,attempts:[attempt,alternative],search_complete:false},
       session_timing:{first_score_seconds:2,pack_seconds:4,qualified_seconds:null,phase_seconds:{tuning:3}},
     };
     await route.fulfill({json:data});
@@ -358,6 +358,7 @@ try {
   await page.waitForSelector('#goal-result');
   const resultText = await page.innerText('#goal-result');
   assert.match(resultText, /No preset selected. Fresh checks failed/);
+  assert.match(resultText, /Search incomplete/);
   assert.match(resultText, /Below floor on Fresh scene/);
   assert.match(resultText, /Saved preset[\s\S]*Q24[\s\S]*Below floor on Night <scene>[\s\S]*Alternative[\s\S]*Q23/);
   assert.match(resultText, /First score 2.0s/);

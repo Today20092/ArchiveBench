@@ -264,6 +264,8 @@ def write_report(result: dict[str, Any], directory: Path) -> Path:
         lines = [
             f"Single goal **{result['config']['goal']}** at VMAF {result['config']['quality_floor']:g} — {decision['status']}."
         ]
+        if decision.get("search_complete") is False:
+            lines.append("Search incomplete. Scores apply only to the settings checked.")
         if winner := decision.get("winner"):
             lines.append(
                 f"Tuning choice — {winner['encoder']} {winner['effort']} Q{winner['quality']}."

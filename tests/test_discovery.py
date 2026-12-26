@@ -83,6 +83,13 @@ def test_byte_bound_does_not_drop_other_goals_or_compare_unlike_samples():
     assert run("smallest", mixed)["unmeasured_sections"] == 0
 
 
+def test_a_quality_limit_is_different_from_running_out_of_attempts():
+    result = search(plan(), SAMPLES, ["librav1e"], lambda *_: row(90), lambda: False)
+    assert len(result["attempts"]) == 7
+    assert result["unfinished"] == [{"encoder": "librav1e", "effort": "balanced"}]
+    assert result["status"] == "incomplete" and not result["search_complete"]
+
+
 def test_no_pass_and_fastest_under_space_limit():
     result = search(plan(), SAMPLES, ["libx265"], lambda *_: row(92.9), lambda: False)
     assert result["winner"] is None

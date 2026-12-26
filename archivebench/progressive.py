@@ -608,6 +608,8 @@ def suggest_scenes(
         reserve = min(60, 2 * seconds)
         if reserve_validation and duration >= seconds + reserve:
             duration -= reserve
+            # Keep a small gap for fractional timestamps without dropping a whole scene.
+            duration -= min(0.01, duration % seconds)
         windows = min(6, int(duration / seconds))
         starts = [round((duration - seconds) * i / max(1, windows - 1), 6) for i in range(windows)]
         demanding_first = index % 2 == 1

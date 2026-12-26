@@ -3,6 +3,7 @@ from subprocess import CompletedProcess
 
 from archivebench import progressive
 from archivebench.progressive import suggest_scenes
+from archivebench.validation import validation_sections
 
 
 def _folder(tmp_path, monkeypatch, modes, duration=12):
@@ -26,6 +27,16 @@ def _folder(tmp_path, monkeypatch, modes, duration=12):
 
     monkeypatch.setattr(progressive.core, "probe", probe)
     monkeypatch.setattr(progressive, "_thumbnail_data_url", lambda *a: "")
+
+
+def test_goal_suggestions_leave_a_full_fresh_interval(tmp_path, monkeypatch):
+    _folder(tmp_path, monkeypatch, {"clip.mp4": ("24/1", "yuv420p")}, duration=20.016)
+    monkeypatch.setattr("archivebench.sampling.observe", lambda *a: None)
+    monkeypatch.setattr(progressive.core, "run", lambda *a, **kw: "")
+    scenes = suggest_scenes([tmp_path], count=3, sample_seconds=5, reserve_validation=True)
+    assert len(scenes) == 2
+    fresh = validation_sections(scenes, {str(tmp_path / "clip.mp4"): 20.016})
+    assert fresh[0]["seconds"] == 10
 
 
 def test_folder_spreads_groups_before_repeating(tmp_path, monkeypatch):
