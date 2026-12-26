@@ -400,8 +400,7 @@ async function inspectFootage(probe = false) {
     const matrix = await apiPost('/api/matrix', { paths, probe });
     state.matrix = matrix;
     if (!state.selectedEncoders.size) {
-      const hwFirst = matrix.encoders.map((e) => e.encoder);
-      for (const enc of hwFirst.slice(0, 4)) state.selectedEncoders.add(enc);
+      for (const enc of matrix.default_encoders) state.selectedEncoders.add(enc);
     }
     renderMatrix();
     renderClipsSummary();

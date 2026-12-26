@@ -488,6 +488,9 @@ def hardware_matrix(
             }
             for e in encoders
         ],
+        "default_encoders": default_progressive_encoders(
+            hardware, clips, [lane for lane in lanes if lane["id"] == "match-source"]
+        ),
         "cells": cells,
         "advisories": advisories,
         "note": (

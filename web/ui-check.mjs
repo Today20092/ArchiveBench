@@ -105,6 +105,17 @@ try {
   await page.evaluate(() => window.scrollTo(0, 0));
   await shot('desktop-dark-matrix.png');
 
+  // Only encoders that can encode the Match source lane start ticked.
+  const tickedStatuses = await page.locator('[data-enc-toggle]:checked').evaluateAll((inputs) =>
+    inputs.map((input) => {
+      const enc = input.dataset.encToggle;
+      const cell = document.querySelector(`[data-cell-lane="match-source"][data-cell-enc="${enc}"]`);
+      return `${enc}: ${cell.dataset.cellStatus}`;
+    }),
+  );
+  assert.ok(tickedStatuses.length > 0, 'Some encoders start ticked');
+  assert.deepEqual(tickedStatuses.filter((s) => !/: (verified|candidate)$/.test(s)), []);
+
   // Verify matrix filter toggles cleanly (show all -> hide unsupported/unprobed), then keep only libx264 checked.
   await page.locator('#matrix-filter-btn').click();
   await page.locator('#matrix-filter-btn').click();
