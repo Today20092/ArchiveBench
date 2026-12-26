@@ -27,11 +27,15 @@ Each goal uses Thorough, full-frame VMAF and up to three suggested scenes by def
 
 The search tries up to seven quality settings per encoder and effort. After a clear miss it can skip the remaining scenes for that setting. For equal-length sections of one source, Smallest can also stop when the partial bytes already equal or exceed the best total. Read the result as the best passing choice found within the search. The runner freezes that choice before fresh checks. A failed fresh check cannot select a replacement.
 
+When the first setting comfortably exceeds the floor, Smallest can try a more compressed setting several steps away. A curve fitted to scores on one scene can suggest the next quality control. Only measured scores count. A prediction near the target never rounds a miss up to a pass.
+
 ### Check scene coverage
 
 `scenes` groups clips by recording mode, including camera model when available. It samples across groups before taking more clips from a group. Check `group`, `reason`, `selection_method`, `observations`, `untested_groups` and `untested_sources`. Counts describe the suggestions. Check the actual selected sections again after changing them.
 
 At up to six positions per selected clip, two small grayscale frames give clues about brightness, detail, motion and variation in shadows. Texture and motion can look like noise. If frames are unavailable, suggestions use packet volume or even spacing. Inspect the thumbnails for low light, noise, action and fine detail. Use the UI to pick scenes or `setup` for exact intervals. Leave room for non-overlapping fresh sections.
+
+Single-goal suggestions leave an interval at the end of each source when possible. The fresh check needs twice the length of that source's longest tuning scene, up to 60 seconds. For example, a five-second scene needs another ten seconds clear of all tuning scenes. If there is no room, the search stops before encoding. Choose shorter scenes or longer clips. In the Web UI, refresh the suggestions after choosing a goal.
 
 ### Read a result before saving
 
@@ -50,6 +54,8 @@ The first command saves available slots. The second previews a different floor f
 ### Resume and read the clock
 
 Repeat the same `bench` command and output path with an authorized `--budget` in minutes. Each invocation gets a new allowance. Keep the single-goal inputs unchanged. A frozen choice stays fixed on restart. Use a new folder for a changed search. Fast scoring, point refinement and shallower depths apply only to the broader comparison.
+
+Check `discovery.search_complete` separately from the score. A setting can pass fresh validation even if the time allowance cut the comparison short. If `frozen` is true, resuming checks the same choice. To compare the remaining settings, start a new search in another output folder. ArchiveBench can reuse matching verified measurements.
 
 For a pack, upgrade from Scout to Quick, Standard and Thorough in the same folder. Keep the original samples. Quick adds target predictions, Standard adds eligible effort profiles and Thorough reserves 30% of the remaining time for fresh checks. Allow time for preparation, scoring, the pack and report. Check `budget_overrun_seconds` and unfinished work.
 

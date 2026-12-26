@@ -35,6 +35,8 @@ Report `discovery` attempts, weakest section, full tuning and fresh coverage, an
 
 Repeat the same command within the authorized budget to resume a frozen choice. Each invocation has a new allowance. Change the search in a new folder. Use `session_timing` for phase times, first score, provisional and qualified milestones and trial reuse. Separate cached encode and scoring times from elapsed time and preset save/reload.
 
+When `discovery.search_complete` is false, report the untested scope even if the frozen choice passed. Resume only the frozen choice in that folder. For a wider comparison, start a new run. If the fresh interval cannot fit, select shorter tuning sections or a longer clip.
+
 ## Quick fixed comparison (custom config)
 
 Before launching or resuming, read [wait-what](wait-what.md) and show a concise brief from the saved config, plan and local discovery. This disclosure is required even when execution is already authorized; reuse that authorization rather than adding a confirmation gate.

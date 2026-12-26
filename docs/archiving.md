@@ -121,7 +121,7 @@ archivebench recovery check "E:\Recovery\Shoot-A" "E:\Archived\Shoot-A"
 
 Read the JSON even when the command exits with code 1. Export and check report `ok: false` for missing or changed files or no matching archived output. Restore affected items from a trusted copy and recheck. A duplicate means two files in a group have the same content. Keep both paths if the project uses them.
 
-Even when `ok` is true, inspect `selection_known` and the file statuses. The check compares SHA-256 hashes for listed outputs and companions only. Keep originals for skipped, failed, pending or unarchived items. History searches immediate subfolders and shows settings, size differences and checks **at export**. A new check leaves that snapshot unchanged.
+Even when `ok` is true, inspect `complete`, `originals_needed` and the file statuses. The check compares SHA-256 hashes for listed outputs and companions only. A partial archive can pass these checks. The result reports `complete` only when the selection is known and every listed source has a matching archived output. Keep originals for skipped, failed, pending or unarchived items. History searches immediate subfolders and shows settings, size differences and checks **at export**. A new check leaves that snapshot unchanged.
 
 Use [a copy of the editing project](editor-acceptance.md#relink-a-project-copy) for relinking. The bundle carries no replacement acceptance or deletion approval.
 
