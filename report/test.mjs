@@ -53,6 +53,17 @@ test('holdouts, failures and exports stay with their effort and active floor',()
   assert.equal(archiveSettings(result,compact).validated,true);
 });
 
+test('partial scoring and invalidated coverage cannot support an offline recommendation',()=>{
+  const result = effortRun();
+  for (const change of [{subsample:4}, {scoring_backend:'xpsnr'}, {resolution:'720p'}]) {
+    const changed = structuredClone(result);
+    Object.assign(changed.trials[2], change);
+    assert.equal(archiveSettings(changed, changed.trials[0]).evidence_status, 'incomplete');
+  }
+  result.validation_shortlist[0].evidence_complete = false;
+  assert.equal(archiveSettings(result, result.trials[0]).validated, false);
+});
+
 test('exact distinct section IDs and finite scores are required',()=>{
   for(const index of [0,2]) {
     for(const change of [{sample:'wrong'},{vmaf:null},{vmaf:Infinity},{vmaf:NaN},'duplicate']) {

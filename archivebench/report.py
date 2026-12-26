@@ -61,6 +61,17 @@ def public_result(result: dict[str, Any]) -> dict[str, Any]:
     # Keep that detailed evidence in local canonical results, not portable reports.
     value.pop("capabilities", None)
     value.pop("source_fingerprints", None)
+    if value["config"].get("strategy") == "progressive":
+        from .progressive import _config_key, aggregate_configs, build_preset_pack, saved_floor
+
+        # Check intervals and resolved output properties before removing local paths.
+        rows = {_config_key(r): r for r in aggregate_configs(result)}
+        for candidate in value.get("validation_shortlist", []):
+            row = rows.get(_config_key(candidate))
+            candidate["evidence_complete"] = bool(row and row["evidence_status"] == "complete")
+        if value.get("preset_pack"):
+            value["preset_pack"] = build_preset_pack(result, quality_floor=saved_floor(result))
+            value["pareto_analysis"] = value["preset_pack"].get("pareto_analysis")
     for item in value.get("work", []):
         item.pop("capability", None)
         if "reason" in item:
@@ -249,6 +260,15 @@ def write_report(result: dict[str, Any], directory: Path) -> Path:
         if has_efforts
         else "|---|---|---|---:|---:|---:|---:|---:|",
     ]
+    if decision := result.get("discovery"):
+        lines = [
+            f"Single goal **{result['config']['goal']}** at VMAF {result['config']['quality_floor']:g} — {decision['status']}."
+        ]
+        if winner := decision.get("winner"):
+            lines.append(f"Tuning choice — {winner['encoder']} {winner['effort']} Q{winner['quality']}.")
+        if weakest := decision.get("weakest"):
+            lines.append(f"Weakest section — {weakest['sample']} at VMAF {weakest['vmaf']:g}.")
+        summary[3:3] = lines
     for row in result["trials"]:
         vmaf_text = (
             f"{row['vmaf']:.2f}"

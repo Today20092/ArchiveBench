@@ -51,7 +51,9 @@ function evidence(result, row, floor) {
   if (config.strategy !== 'fixed') {
     if (!progressive && !candidate) status = 'provisional';
     else if (failures.some(f => f.terminal)) status = 'failed';
-    else if (progressive && (!complete || failures.length)) status = 'incomplete';
+    else if (progressive && (!complete || failures.length || candidate?.evidence_complete === false ||
+      (candidate && matches.some(t => (t.subsample ?? 1) !== 1 || t.scoring_backend === 'xpsnr' ||
+        (t.resolution ?? 'original') !== (row.resolution ?? 'original'))))) status = 'incomplete';
     else if (!candidate) status = progressive && !expected && config.depth !== 'thorough' ? 'measured starting point' : 'provisional';
     else if (!complete || candidates.length !== 1 || !Number.isFinite(target) || !expected ||
       ids.size !== expected || validation.length !== expected || coverage !== expected ||

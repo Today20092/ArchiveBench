@@ -725,7 +725,8 @@ function selectedVariantsPayload() {
 function selectedSamplesPayload() {
   return state.scenes
     .filter((s) => s.enabled)
-    .map(({ path, label, start, seconds }) => ({ path, label, start, seconds }));
+    .map(({ path, label, start, seconds, group, reason, selection_method, untested_groups, untested_sources }) =>
+      ({ path, label, start, seconds, group, reason, selection_method, untested_groups, untested_sources }));
 }
 
 $('bench-budget').addEventListener('input', () => {
@@ -1288,10 +1289,16 @@ function renderGoal(result, slot) {
     summary = `No preset selected. ${reason}.`;
   }
   const phases = Object.entries(timing?.phase_seconds || {}).map(([name, seconds]) => `${name.replaceAll('_', ' ')} ${fmtDur(seconds)}`);
+  const alternative = discovery?.alternative;
+  const delta = alternative?.bytes_delta;
+  const flags = slot?.preset?.encoder_options;
   panel.innerHTML = `<h3>${esc(summary)}</h3>
     ${fresh.length ? `<p>Fresh footage · ${esc(describe(freshScores))}</p>` : ''}
     <p>Minimum VMAF ${esc(floor)}${config.max_gib_hour ? ' · up to ' + esc(config.max_gib_hour) + ' GiB/hour' : ''} · ${esc(chromaLabel(variant?.pixel_format))} · ${esc(variant?.resolution)} resolution</p>
     ${check ? '<p>Your library preset stays unchanged. Save a tested alternative separately.</p>' : ''}
+    ${discovery?.preferred_setting ? '<p>The first setting came from your matching camera and purpose profile. Scores use this project only.</p>' : ''}
+    ${alternative ? `<p>Nearest tested alternative · Q${esc(alternative.quality)} · ${esc(alternative.status)} · ${Number.isFinite(delta) ? esc(Math.abs(delta).toLocaleString()) + ' bytes ' + (delta < 0 ? 'smaller' : 'larger') : 'partial measurement'}</p>` : ''}
+    ${flags?.length ? `<details><summary>Encoder options</summary><code>${esc(flags.join(' '))}</code></details>` : ''}
     ${rows.length ? `<div class="table-wrap"><table aria-label="Tuning attempts"><thead><tr><th>Setting</th><th>Tuning scenes</th><th>Outcome</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>` : ''}
     ${timing ? `<details><summary>First score ${fmtDur(timing.first_score_seconds)} · pack ${fmtDur(timing.pack_seconds)} · qualified ${fmtDur(timing.qualified_seconds)}</summary><p class="note">${esc(phases.join(' · '))}</p></details>` : ''}`;
 }
