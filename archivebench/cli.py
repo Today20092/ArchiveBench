@@ -1573,6 +1573,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     scenes = suggest_scenes(
                         args.sources,
                         count=scene_count,
+                        reserve_validation=bool(goal),
                         sample_seconds=args.sample_seconds or depth_cfg["default_sample_seconds"],
                     )
                 variants = [dict(lanes[lane_id]) for lane_id in args.lanes or ["match-source"]]
@@ -1693,6 +1694,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 )
                 if discovery := value.get("discovery"):
                     print(f"Single goal {goal} — {discovery['status']}")
+                    if discovery.get("search_complete") is False:
+                        print("Search incomplete. Results only cover settings tested so far.")
                     if winner := discovery.get("winner"):
                         print(f"Tuning choice — {winner['encoder']} {winner['effort']} q{winner['quality']}")
                     if weakest := discovery.get("weakest"):

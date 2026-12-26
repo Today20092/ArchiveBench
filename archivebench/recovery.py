@@ -186,12 +186,13 @@ def _check(data: dict, root: Path, bundle: Path) -> dict[str, Any]:
                 hashes.setdefault(actual, name)
             results.append({"group": group, "output": name, "status": status})
     counts = Counter(row["status"] for row in results)
+    matched = not counts["missing"] and not counts["changed"] and counts["match"] > len(data["companions"])
     return {
         "project": data["project"],
         "checked_at": datetime.now(UTC).isoformat(),
-        "ok": not counts["missing"]
-        and not counts["changed"]
-        and counts["match"] > len(data["companions"]),
+        "ok": matched,
+        "complete": matched and data["selection_known"] and not any(counts[s] for s in UNARCHIVED),
+        "originals_needed": [r["source"] for r in results if r["status"] in UNARCHIVED],
         "selection_known": data["selection_known"],
         "counts": dict(counts),
         "duplicates": duplicates,
@@ -240,7 +241,7 @@ def export_inventory(
         row.get("group") == "companions" and row["status"] != "match" for row in result["results"]
     ):
         raise ValueError("Companion verification failed. Discard this incomplete recovery folder.")
-    data.update(checked_at=result["checked_at"], counts=result["counts"], ok=result["ok"])
+    data.update(checked_at=result["checked_at"], counts=result["counts"], ok=result["ok"], complete=result["complete"])
     for row, checked in zip(data["files"], result["results"]):
         if "output" in row:
             row["at_export"] = checked["status"]
@@ -291,6 +292,7 @@ def history(directory: Path, search: str = "") -> dict[str, Any]:
                 "checked_at",
                 "counts",
                 "ok",
+                "complete",
                 "selection_known",
             )
         }

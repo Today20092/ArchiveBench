@@ -454,7 +454,8 @@ async function loadSuggestedScenes() {
   if (!paths.length) return;
   setStatus('Suggesting distinct sample scenes…');
   try {
-    const data = await apiPost('/api/scenes', { paths, count: 3, sample_seconds: 5.0 });
+    const data = await apiPost('/api/scenes', { paths, count: 3, sample_seconds: 5.0,
+      reserve_validation: Boolean($('bench-goal').value) });
     state.scenes = data.scenes.map((scene, idx) => ({
       ...scene,
       enabled: idx === 0,
@@ -741,7 +742,7 @@ function upgradeBudget(depth) {
 function syncUpgrades() {
   if (!state.result) return;
   const current = DEPTH_ORDER.indexOf(state.result.config?.depth || 'quick');
-  const checks = {quick: 'target estimates', standard: 'effort and scene checks', thorough: 'fresh footage checks'};
+  const checks = {quick: 'target estimates', standard: 'effort checks on saved scenes', thorough: 'fresh footage checks'};
   for (const key of DEPTH_ORDER.slice(1)) {
     const btn = $(`upgrade-${key}-btn`);
     btn.hidden = DEPTH_ORDER.indexOf(key) <= current;
@@ -1293,6 +1294,7 @@ function renderGoal(result, slot) {
   const delta = alternative?.bytes_delta;
   const flags = slot?.preset?.encoder_options;
   panel.innerHTML = `<h3>${esc(summary)}</h3>
+    ${discovery?.search_complete === false ? '<p>Search incomplete. Some settings were not compared. A passing score applies only to the tested setting.</p>' : ''}
     ${fresh.length ? `<p>Fresh footage · ${esc(describe(freshScores))}</p>` : ''}
     <p>Minimum VMAF ${esc(floor)}${config.max_gib_hour ? ' · up to ' + esc(config.max_gib_hour) + ' GiB/hour' : ''} · ${esc(chromaLabel(variant?.pixel_format))} · ${esc(variant?.resolution)} resolution</p>
     ${check ? '<p>Your library preset stays unchanged. Save a tested alternative separately.</p>' : ''}

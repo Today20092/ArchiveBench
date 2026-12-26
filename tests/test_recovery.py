@@ -77,6 +77,8 @@ def test_export_and_recheck_another_copy_without_sources(archive, tmp_path):
     shutil.copytree(archive / "cam", copy / "cam")
     assert result["counts"] == {"match": 2, "keep_original": 1, "unarchived": 1}
     assert recheck(bundle, copy)["ok"]
+    assert not result["complete"] and len(result["originals_needed"]) == 2
+    assert "later.mov" in result["originals_needed"]
     first = copy / "cam/0.mov.archive.mkv"
     second = copy / "cam/1.mov.archive.mkv"
     first.write_bytes(second.read_bytes())

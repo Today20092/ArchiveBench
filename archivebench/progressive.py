@@ -593,6 +593,7 @@ def suggest_scenes(
     *,
     count: int = 3,
     sample_seconds: float = 5.0,
+    reserve_validation: bool = False,
     ffmpeg: str = "ffmpeg",
     ffprobe: str = "ffprobe",
 ) -> list[dict[str, Any]]:
@@ -619,6 +620,9 @@ def suggest_scenes(
         path = Path(clip["path"])
         duration = clip["duration"]
         seconds = min(sample_seconds, duration)
+        reserve = min(60, 2 * seconds)
+        if reserve_validation and duration >= seconds + reserve:
+            duration -= reserve
         windows = min(6, int(duration / seconds))
         starts = [round((duration - seconds) * i / max(1, windows - 1), 6) for i in range(windows)]
         demanding_first = index % 2 == 1
@@ -1825,6 +1829,20 @@ def run_progressive(
             encoders = sorted(dict.fromkeys(requested_encoders), key=_encoder_sort_key)
             variants = normalized_config["variants"]
 
+            proposals: list[dict[str, Any]] = []
+            if depth["validate_holdouts"]:
+                paths = dict.fromkeys(str(Path(s["path"]).resolve()) for s in sources_cfg)
+                durations = {
+                    path: float(core.probe(Path(path), ffprobe)["format"]["duration"])
+                    for path in paths
+                }
+                proposals = validation_sections(sources_cfg, durations)
+                if config.get("goal") and any("unavailable" in p for p in proposals):
+                    raise ValueError(
+                        "Insufficient non-overlapping footage for fresh checks. "
+                        "Use shorter tuning scenes or a longer clip for each source."
+                    )
+
             # Repeat the shortlist decision after tuning. Verified holdouts can return via the reference-keyed cache.
             normalized_config.pop("validation_samples", None)
             for field in ("trials", "samples", "skipped"):
@@ -2243,6 +2261,28 @@ def run_progressive(
                         if variant is not None:
                             attempt_trial(sample_id, variant, encoder, effort, quality)
 
+            # Upgrades can retain an earlier target prediction that is no longer probed.
+            # Re-score it before seeing any holdouts. A changed score can change the pack.
+            if depth["validate_holdouts"] and not config.get("goal"):
+                attempted: set[tuple[str, str, str, int]] = set()
+                while not stopped() and time.monotonic() < work_end:
+                    sparse = {
+                        _config_key(t) for t in result["trials"]
+                        if t.get("stage", "tuning") == "tuning" and t.get("subsample", 1) != 1
+                    } - attempted
+                    if not sparse:
+                        break
+                    pack = build_preset_pack(result, quality_floor=saved_floor(result))
+                    needed = sparse.intersection(_config_key(c) for c in _validation_candidates(pack))
+                    if not needed:
+                        break
+                    attempted.update(needed)
+                    for lane, enc, effort, q in sorted(needed):
+                        chosen_lane = next((v for v in variants if v["id"] == lane), None)
+                        if chosen_lane is not None:
+                            for sid in active_sample_ids:
+                                attempt_trial(sid, chosen_lane, enc, effort, q)
+
             # Phase E: Fresh holdout validation (thorough tier only).
             tuning_exhausted = time.monotonic() >= work_end
             work_end = validation_end
@@ -2251,17 +2291,8 @@ def run_progressive(
             if not has_candidate:
                 result["validation_status"] = "no tuning candidate to validate"
             if depth["validate_holdouts"] and has_candidate and not stopped() and time.monotonic() < work_end:
-                if config.get("goal"):
-                    result["discovery"]["frozen"] = True
                 publish("validation")
                 validation_start = time.monotonic()
-                durations = {
-                    str(Path(s["path"]).resolve()): float(
-                        core.probe(Path(s["path"]).resolve(), ffprobe)["format"]["duration"]
-                    )
-                    for s in sources_cfg
-                }
-                proposals = validation_sections(sources_cfg, durations)
                 if any("unavailable" in p for p in proposals):
                     result["validation_status"] = (
                         "unavailable: insufficient non-overlapping footage"
@@ -2343,6 +2374,9 @@ def run_progressive(
                     if shortlist:
                         timing.setdefault("first_provisional_seconds", time.monotonic() - started)
                     result["validation_shortlist"] = shortlist
+                    if config.get("goal") and shortlist and val_refs and not stopped() and time.monotonic() < work_end:
+                        result["discovery"]["frozen"] = True
+                        core.save(result_path, result)
                     for slot in shortlist:
                         variant = next((v for v in variants if v["id"] == slot["variant"]), None)
                         if variant is None:
@@ -2422,7 +2456,13 @@ def run_progressive(
                     f"Hardware throttling detected during encoding ({reasons_text}). "
                     "Longer archive jobs may encode slower than these short samples."
                 )
-            if result["status"] == "budget_exhausted":
+            decision = result.get("discovery", {})
+            if decision.get("search_complete") is False and decision.get("frozen"):
+                warnings.append(
+                    "Search incomplete. Fresh validation covers the frozen setting only. "
+                    "Use a new output folder to compare more settings. Matching trials can be reused."
+                )
+            elif result["status"] == "budget_exhausted":
                 warnings.append(
                     "Wall-clock budget exhausted before all planned trials finished; "
                     "rerun the same command with a larger --budget to continue from cache."

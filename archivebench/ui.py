@@ -590,6 +590,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 scenes = suggest_scenes(
                     raw_paths,
                     count=int(body.get("count", 3)),
+                    reserve_validation=bool(body.get("reserve_validation")),
                     sample_seconds=float(body.get("sample_seconds", 5.0)),
                 )
                 self._send_json(HTTPStatus.OK, {"scenes": scenes})

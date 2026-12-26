@@ -79,7 +79,7 @@ def search(
     required = [s["id"] for s in samples]
     total_seconds = sum(s["seconds"] for s in samples)
     if not required or len(set(required)) != len(config["samples"]) or len(required) != len(set(required)):
-        return {"attempts": [], "winner": None, "status": "incomplete"}
+        return {"attempts": [], "winner": None, "status": "incomplete", "search_complete": False}
 
     seed = preferred or {}
     for encoder in sorted(encoders, key=lambda e: e != seed.get("encoder")):
@@ -149,7 +149,9 @@ def search(
                 order.sort(key=lambda sid: record["scores"].get(sid, math.inf))
                 if record["status"] == "below floor":
                     failing = q
-                elif record["status"] != "larger":
+                else:
+                    # A byte-bound stop guides the next probe toward more compression.
+                    # It does not supply a quality score or make this setting eligible.
                     passing = q
                 if passing is not None and failing is not None:
                     if abs(passing - failing) <= 1:
@@ -159,13 +161,13 @@ def search(
                     direction = -step if failing is not None else step
                     q = min(high, max(low, q + direction * min(8, 2 ** (len(tried) - 1))))
 
+    complete = bool(attempts) and not expired() and all(a["status"] != "incomplete" for a in attempts)
     return {
         "attempts": attempts,
+        "search_complete": complete,
         "preferred_setting": preferred,
         "winner": winner,
-        "status": "shortlisted" if winner else "incomplete"
-        if expired() or any(a["status"] == "incomplete" for a in attempts) or not attempts
-        else "no passing setting",
+        "status": "shortlisted" if winner else "no passing setting" if complete else "incomplete",
         "unmeasured_sections": sum(len(required) - len(a["scores"]) for a in attempts),
     }
 
