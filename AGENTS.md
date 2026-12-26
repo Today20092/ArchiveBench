@@ -10,6 +10,7 @@ ArchiveBench compares local video encodes and produces offline reports and reusa
 - `scripts/`: public one-line installers.
 - `tests/`: Python tests and synthetic demo generators.
 - `docs/`: user, contributor and agent guides.
+- `brand/`: logo files, colours and their guide; `uv run brand/build.py` rebuilds `brand/svg/` and `brand/png/`.
 - `skills/archivebench/`: packaged agent skill.
 
 Change shared behaviour in its one home, not at call sites: `archive.encode_command()` builds every archive ffmpeg command (full encode and preflight); `core.sample_reference()` and `core.reference_sha()` own sample references and their hash check; `core.toolchain()` and `core.machine()` own the tool and machine facts in run identities (changing their output breaks resume of in-progress runs).
