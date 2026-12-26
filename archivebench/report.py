@@ -265,7 +265,9 @@ def write_report(result: dict[str, Any], directory: Path) -> Path:
             f"Single goal **{result['config']['goal']}** at VMAF {result['config']['quality_floor']:g} — {decision['status']}."
         ]
         if winner := decision.get("winner"):
-            lines.append(f"Tuning choice — {winner['encoder']} {winner['effort']} Q{winner['quality']}.")
+            lines.append(
+                f"Tuning choice — {winner['encoder']} {winner['effort']} Q{winner['quality']}."
+            )
         if weakest := decision.get("weakest"):
             lines.append(f"Weakest section — {weakest['sample']} at VMAF {weakest['vmaf']:g}.")
         summary[3:3] = lines

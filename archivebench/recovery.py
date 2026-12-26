@@ -186,7 +186,11 @@ def _check(data: dict, root: Path, bundle: Path) -> dict[str, Any]:
                 hashes.setdefault(actual, name)
             results.append({"group": group, "output": name, "status": status})
     counts = Counter(row["status"] for row in results)
-    matched = not counts["missing"] and not counts["changed"] and counts["match"] > len(data["companions"])
+    matched = (
+        not counts["missing"]
+        and not counts["changed"]
+        and counts["match"] > len(data["companions"])
+    )
     return {
         "project": data["project"],
         "checked_at": datetime.now(UTC).isoformat(),
@@ -241,7 +245,12 @@ def export_inventory(
         row.get("group") == "companions" and row["status"] != "match" for row in result["results"]
     ):
         raise ValueError("Companion verification failed. Discard this incomplete recovery folder.")
-    data.update(checked_at=result["checked_at"], counts=result["counts"], ok=result["ok"], complete=result["complete"])
+    data.update(
+        checked_at=result["checked_at"],
+        counts=result["counts"],
+        ok=result["ok"],
+        complete=result["complete"],
+    )
     for row, checked in zip(data["files"], result["results"]):
         if "output" in row:
             row["at_export"] = checked["status"]

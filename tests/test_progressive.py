@@ -559,7 +559,9 @@ def test_thorough_resume_rechecks_each_target(tmp_path, monkeypatch, synthetic_t
     assert not any(s["met_tier"] for s in resumed["preset_pack"]["slots"])
 
 
-@pytest.mark.parametrize("fresh, verdict", [(95, "validated"), (92, "failed"), (None, "incomplete")])
+@pytest.mark.parametrize(
+    "fresh, verdict", [(95, "validated"), (92, "failed"), (None, "incomplete")]
+)
 def test_single_goal_cli_freezes_and_checks_coverage(
     tmp_path, synthetic_thorough, monkeypatch, capsys, fresh, verdict
 ):
@@ -577,9 +579,15 @@ def test_single_goal_cli_freezes_and_checks_coverage(
         if stage == "validation" and fresh is None:
             raise subprocess.TimeoutExpired("score", 1)
         trial = {
-            "variant": variant["id"], "sample": sample_id, "stage": stage, "quality": quality,
-            "encoder": encoder, "effort": kw["effort"], "subsample": kw["subsample"],
-            "bytes": 100 - quality, "encode_seconds": 1,
+            "variant": variant["id"],
+            "sample": sample_id,
+            "stage": stage,
+            "quality": quality,
+            "encoder": encoder,
+            "effort": kw["effort"],
+            "subsample": kw["subsample"],
+            "bytes": 100 - quality,
+            "encode_seconds": 1,
             "vmaf": fresh if stage == "validation" else 92 if quality == starting_q else 95,
         }
         if trial not in result["trials"]:
@@ -587,25 +595,51 @@ def test_single_goal_cli_freezes_and_checks_coverage(
         return trial
 
     monkeypatch.setattr(progressive, "_measure_trial", measure)
-    monkeypatch.setattr(progressive, "suggest_scenes", lambda *a, **kw: [
-        {**cfg["samples"][0], "label": "Scene one"}
-    ])
-    monkeypatch.setattr(sys, "argv", [
-        "archivebench", "--json", "bench", clip, "--preset", str(preset),
-        "--floor", "93.5", "--budget", "2", "--output", str(output), "--scenes", "1",
-    ])
+    monkeypatch.setattr(
+        progressive,
+        "suggest_scenes",
+        lambda *a, **kw: [{**cfg["samples"][0], "label": "Scene one"}],
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "archivebench",
+            "--json",
+            "bench",
+            clip,
+            "--preset",
+            str(preset),
+            "--floor",
+            "93.5",
+            "--budget",
+            "2",
+            "--output",
+            str(output),
+            "--scenes",
+            "1",
+        ],
+    )
     main()
     summary = json.loads(capsys.readouterr().out)
-    assert calls == [("tuning", starting_q), ("tuning", starting_q - 1), ("validation", starting_q - 1)]
+    assert calls == [
+        ("tuning", starting_q),
+        ("tuning", starting_q - 1),
+        ("validation", starting_q - 1),
+    ]
     decision = summary["discovery"]
     assert decision["preset_misses"] == ["sample-1"] and decision["proposed_change"]
     assert decision["alternative"]["bytes_delta"] == -1
     assert decision["frozen"] and decision["status"] == verdict
     assert bool(summary["next"]) == (verdict == "validated")
-    slot, = summary["preset_pack"]["slots"]
+    (slot,) = summary["preset_pack"]["slots"]
     assert slot["target_vmaf"] == 93.5 and slot["evidence_status"] == verdict
     timing = summary["session_timing"]
-    assert timing["first_score_seconds"] <= timing["first_provisional_seconds"] <= timing["pack_seconds"]
+    assert (
+        timing["first_score_seconds"]
+        <= timing["first_provisional_seconds"]
+        <= timing["pack_seconds"]
+    )
     assert (timing["qualified_seconds"] is not None) == (verdict == "validated")
     assert "report" in timing["phase_seconds"]
     assert 0 < timing["validation_reserve_seconds"] < 120
@@ -619,7 +653,9 @@ def test_single_goal_cli_freezes_and_checks_coverage(
     assert calls[-1] == ("validation", starting_q - 1)
 
 
-@pytest.mark.parametrize("change", [{"subsample": 4}, {"resolution": "720p"}, {"pixel_format": "yuv420p"}])
+@pytest.mark.parametrize(
+    "change", [{"subsample": 4}, {"resolution": "720p"}, {"pixel_format": "yuv420p"}]
+)
 def test_sparse_or_wrong_output_never_qualifies(measured, change):
     measured["config"]["variants"] = [
         {"id": "legacy", "label": "Original", "pixel_format": "source", "resolution": "original"}
@@ -635,10 +671,13 @@ def test_sparse_or_wrong_output_never_qualifies(measured, change):
 
 def test_goal_requires_fresh_room_before_any_trial(synthetic_thorough, tmp_path, monkeypatch):
     from archivebench.discovery import configure
+
     cfg = synthetic_thorough
     cfg["samples"][0]["seconds"] = 11
     configure(cfg, goal="smallest", floor=93)
-    monkeypatch.setattr(progressive, "_measure_trial", lambda **kw: pytest.fail("Unexpected encode"))
+    monkeypatch.setattr(
+        progressive, "_measure_trial", lambda **kw: pytest.fail("Unexpected encode")
+    )
     with pytest.raises(ValueError, match="shorter tuning"):
         run_progressive(cfg, tmp_path / "too-short")
 
@@ -655,9 +694,15 @@ def test_thorough_rescores_previous_prediction_before_fresh_check(
         trials = result["trials"]
         trials[:] = [t for t in trials if (t["sample"], t["quality"]) != (sample_id, quality)]
         trial = {
-            "variant": variant["id"], "sample": sample_id, "stage": stage, "quality": quality,
-            "encoder": encoder, "subsample": subsample, "vmaf": 93.2 if quality == 27 else 89,
-            "bytes": 100 - quality, "encode_seconds": 1,
+            "variant": variant["id"],
+            "sample": sample_id,
+            "stage": stage,
+            "quality": quality,
+            "encoder": encoder,
+            "subsample": subsample,
+            "vmaf": 93.2 if quality == 27 else 89,
+            "bytes": 100 - quality,
+            "encode_seconds": 1,
         }
         trials.append(trial)
         return trial

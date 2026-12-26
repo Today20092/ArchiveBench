@@ -757,11 +757,27 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("scout", "quick", "standard", "thorough"),
         help="Defaults to quick, or thorough with a goal. Use the same --output to go deeper",
     )
-    pbench.add_argument("--goal", choices=("check", "smallest", "fastest"), help="Search one goal with full scoring and fresh validation")
-    pbench.add_argument("--preset", type=Path, help="Use this preset's encoder, effort and format. Defaults to --goal check")
-    pbench.add_argument("--floor", type=float, help="Minimum VMAF on every section for a single goal (default 93)")
-    pbench.add_argument("--max-gib-hour", type=float, help="Maximum measured video GiB per hour on tuning samples")
-    pbench.add_argument("--purpose", choices=("keep", "edit", "client"), help="Start from compatible local calibration history")
+    pbench.add_argument(
+        "--goal",
+        choices=("check", "smallest", "fastest"),
+        help="Search one goal with full scoring and fresh validation",
+    )
+    pbench.add_argument(
+        "--preset",
+        type=Path,
+        help="Use this preset's encoder, effort and format. Defaults to --goal check",
+    )
+    pbench.add_argument(
+        "--floor", type=float, help="Minimum VMAF on every section for a single goal (default 93)"
+    )
+    pbench.add_argument(
+        "--max-gib-hour", type=float, help="Maximum measured video GiB per hour on tuning samples"
+    )
+    pbench.add_argument(
+        "--purpose",
+        choices=("keep", "edit", "client"),
+        help="Start from compatible local calibration history",
+    )
     pbench.add_argument("--budget", type=float, help="Wall-clock allowance in minutes")
     pbench.add_argument(
         "--lane",
@@ -788,7 +804,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Encoder speed profile, repeatable",
     )
     pbench.add_argument("--sample-seconds", type=float, default=5.0, help="Length of each scene")
-    pbench.add_argument("--scenes", type=int, help="Tuning sections (default one, up to three for a single goal)")
+    pbench.add_argument(
+        "--scenes", type=int, help="Tuning sections (default one, up to three for a single goal)"
+    )
     pbench.add_argument(
         "--scoring",
         choices=("auto", "vmaf", "fast"),
@@ -1501,10 +1519,16 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
 
             selected_encoders: list[str] = []
             goal = args.goal or ("check" if args.preset else None)
-            if not goal and any(v is not None for v in (args.floor, args.max_gib_hour, args.purpose)):
+            if not goal and any(
+                v is not None for v in (args.floor, args.max_gib_hour, args.purpose)
+            ):
                 raise ValueError("Use --goal or --preset with --floor, --max-gib-hour or --purpose")
-            if goal and (args.refine or args.depth not in (None, "thorough") or args.scoring == "fast"):
-                raise ValueError("A single goal uses Thorough scoring and cannot be combined with --refine or fast scoring")
+            if goal and (
+                args.refine or args.depth not in (None, "thorough") or args.scoring == "fast"
+            ):
+                raise ValueError(
+                    "A single goal uses Thorough scoring and cannot be combined with --refine or fast scoring"
+                )
             if args.preset and (args.encoders or args.all_encoders or args.efforts or args.lanes):
                 raise ValueError("A saved preset already selects the encoder, effort and format")
             if goal == "check" and not args.preset:
@@ -1588,7 +1612,9 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     "strategy": "progressive",
                     "depth": args.depth,
                     "scoring": args.scoring,
-                    "budget_minutes": args.budget if args.budget is not None else depth_cfg["budget_minutes"],
+                    "budget_minutes": args.budget
+                    if args.budget is not None
+                    else depth_cfg["budget_minutes"],
                     "variants": variants,
                     "samples": [
                         {
@@ -1596,7 +1622,17 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                             "label": s["label"],
                             "start": s["start"],
                             "seconds": s["seconds"],
-                            **{key: s[key] for key in ("group", "reason", "selection_method", "untested_groups", "untested_sources") if key in s},
+                            **{
+                                key: s[key]
+                                for key in (
+                                    "group",
+                                    "reason",
+                                    "selection_method",
+                                    "untested_groups",
+                                    "untested_sources",
+                                )
+                                if key in s
+                            },
                         }
                         for s in scenes
                     ],
@@ -1612,7 +1648,9 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         bench_config,
                         goal=goal,
                         floor=args.floor if args.floor is not None else 93.0,
-                        preset=json.loads(args.preset.read_text(encoding="utf-8")) if args.preset else None,
+                        preset=json.loads(args.preset.read_text(encoding="utf-8"))
+                        if args.preset
+                        else None,
                         max_gib_hour=args.max_gib_hour,
                     )
                     selected_encoders = bench_config.get("encoders", [])
@@ -1697,12 +1735,18 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     if discovery.get("search_complete") is False:
                         print("Search incomplete. Results only cover settings tested so far.")
                     if winner := discovery.get("winner"):
-                        print(f"Tuning choice — {winner['encoder']} {winner['effort']} q{winner['quality']}")
+                        print(
+                            f"Tuning choice — {winner['encoder']} {winner['effort']} q{winner['quality']}"
+                        )
                     if weakest := discovery.get("weakest"):
                         print(f"Weakest section — {weakest['sample']} at VMAF {weakest['vmaf']:g}")
                     for attempt in discovery["attempts"]:
-                        scores = ", ".join(f"{sid} {value:g}" for sid, value in attempt["scores"].items())
-                        print(f"  {attempt['encoder']} {attempt['effort']} q{attempt['quality']} — {attempt['status']} ({scores})")
+                        scores = ", ".join(
+                            f"{sid} {value:g}" for sid, value in attempt["scores"].items()
+                        )
+                        print(
+                            f"  {attempt['encoder']} {attempt['effort']} q{attempt['quality']} — {attempt['status']} ({scores})"
+                        )
                 print(args.output / "report.html")
         elif args.command == "pack":
             from .progressive import build_preset_pack, saved_floor, save_pack_to_library

@@ -60,7 +60,8 @@ def configure(
             **retention(settings),
         )
         config["saved_policy"] = {
-            k: settings[k] for k in ("container", "data_mode", "timecode_mode", "minimum_saving")
+            k: settings[k]
+            for k in ("container", "data_mode", "timecode_mode", "minimum_saving")
             if k in settings
         }
     if len(format_variants(config)) != 1:
@@ -94,7 +95,11 @@ def search(
     comparable = len({(s["source_id"], s["seconds"]) for s in samples}) == 1
     required = [s["id"] for s in samples]
     total_seconds = sum(s["seconds"] for s in samples)
-    if not required or len(set(required)) != len(config["samples"]) or len(required) != len(set(required)):
+    if (
+        not required
+        or len(set(required)) != len(config["samples"])
+        or len(required) != len(set(required))
+    ):
         return {"attempts": [], "winner": None, "status": "incomplete", "search_complete": False}
 
     seed = preferred or {}
@@ -118,8 +123,12 @@ def search(
                     break
                 tried.add(q)
                 record: dict[str, Any] = {
-                    "encoder": encoder, "effort": effort, "quality": q,
-                    "scores": {}, "bytes": 0, "encode_seconds": 0.0,
+                    "encoder": encoder,
+                    "effort": effort,
+                    "quality": q,
+                    "scores": {},
+                    "bytes": 0,
+                    "encode_seconds": 0.0,
                     "status": "incomplete",
                 }
                 attempts.append(record)
@@ -139,8 +148,13 @@ def search(
                     if score < floor and not (goal == "check" and len(tried) == 1):
                         record["status"] = "below floor"
                         break
-                    if (goal == "smallest" and comparable and winner
-                            and record["bytes"] >= winner["bytes"] and sid != order[-1]):
+                    if (
+                        goal == "smallest"
+                        and comparable
+                        and winner
+                        and record["bytes"] >= winner["bytes"]
+                        and sid != order[-1]
+                    ):
                         record["status"] = "larger"
                         break
                 else:
@@ -153,8 +167,14 @@ def search(
                         record["status"] = "passed tuning"
                         if winner is None and first_pass is not None:
                             first_pass()
-                        rank = ("encode_seconds", "bytes") if goal == "fastest" else ("bytes", "encode_seconds")
-                        if not winner or tuple(record[k] for k in rank) < tuple(winner[k] for k in rank):
+                        rank = (
+                            ("encode_seconds", "bytes")
+                            if goal == "fastest"
+                            else ("bytes", "encode_seconds")
+                        )
+                        if not winner or tuple(record[k] for k in rank) < tuple(
+                            winner[k] for k in rank
+                        ):
                             winner = record
                         if goal == "check":
                             break
@@ -177,15 +197,23 @@ def search(
                     # Fit just one section's curve. A prediction always needs a real trial.
                     points = observations[order[0]]
                     candidate = predict_quality_curve(points, floor, low, high, inverted=step < 0)
-                    if candidate is not None and min(passing, failing) < candidate < max(passing, failing) and candidate not in tried:
+                    if (
+                        candidate is not None
+                        and min(passing, failing) < candidate < max(passing, failing)
+                        and candidate not in tried
+                    ):
                         q = candidate
                     elif record["status"] == "below floor" and floor - points[-1][1] <= 0.5:
                         q = failing - step
                     else:
                         q = (passing + failing) // 2
                 elif (
-                    goal == "smallest" and len(tried) == 1 and q == default and not use_seed
-                    and "seed_quality" not in config and record["status"] == "passed tuning"
+                    goal == "smallest"
+                    and len(tried) == 1
+                    and q == default
+                    and not use_seed
+                    and "seed_quality" not in config
+                    and record["status"] == "passed tuning"
                     and min(record["scores"].values()) > floor + 1.5
                 ):
                     # When there is headroom, bracket with the same spaced anchor as a pack.
@@ -194,7 +222,9 @@ def search(
                     direction = -step if failing is not None else step
                     q = min(high, max(low, q + direction * min(8, 2 ** (len(tried) - 1))))
 
-    complete = bool(attempts) and not expired() and all(a["status"] != "incomplete" for a in attempts)
+    complete = (
+        bool(attempts) and not expired() and all(a["status"] != "incomplete" for a in attempts)
+    )
     return {
         "attempts": attempts,
         "search_complete": complete,
@@ -221,29 +251,45 @@ def describe_choice(result: dict[str, Any]) -> None:
         ]
         decision["proposed_change"] = previous["quality"] != winner["quality"]
     alternatives = [
-        a for a in attempts if a["encoder"] == winner["encoder"]
-        and a["effort"] == winner["effort"] and a["quality"] != winner["quality"]
+        a
+        for a in attempts
+        if a["encoder"] == winner["encoder"]
+        and a["effort"] == winner["effort"]
+        and a["quality"] != winner["quality"]
     ]
     if alternatives:
         near = min(alternatives, key=lambda a: abs(a["quality"] - winner["quality"]))
         decision["alternative"] = {
-            "quality": near["quality"], "status": near["status"],
-            "bytes_delta": near["bytes"] - winner["bytes"] if near["scores"].keys() == winner["scores"].keys() else None,
+            "quality": near["quality"],
+            "status": near["status"],
+            "bytes_delta": near["bytes"] - winner["bytes"]
+            if near["scores"].keys() == winner["scores"].keys()
+            else None,
         }
     evidence = [
-        t for t in result["trials"] if t.get("variant") == config["variants"][0]["id"]
-        and t.get("encoder") == winner["encoder"] and t.get("quality") == winner["quality"]
+        t
+        for t in result["trials"]
+        if t.get("variant") == config["variants"][0]["id"]
+        and t.get("encoder") == winner["encoder"]
+        and t.get("quality") == winner["quality"]
         and t.get("effort", "balanced") == winner["effort"]
-        and t.get("vmaf") is not None and math.isfinite(t["vmaf"])
+        and t.get("vmaf") is not None
+        and math.isfinite(t["vmaf"])
     ]
     if evidence:
         weakest = min(evidence, key=lambda t: t["vmaf"])
-        decision["weakest"] = {k: weakest.get(k) for k in ("id", "sample", "stage", "vmaf", "vmaf_p5")}
-    decision["fresh_scores"] = {t["sample"]: t["vmaf"] for t in evidence if t.get("stage") == "validation"}
+        decision["weakest"] = {
+            k: weakest.get(k) for k in ("id", "sample", "stage", "vmaf", "vmaf_p5")
+        }
+    decision["fresh_scores"] = {
+        t["sample"]: t["vmaf"] for t in evidence if t.get("stage") == "validation"
+    }
     slots = result["preset_pack"]["slots"]
     if slots:
         decision["status"] = slots[0]["evidence_status"]
     else:
         # A strict Smallest slot is omitted on a miss. Keep the actual verdict visible.
         candidates = result.get("validation_shortlist", [])
-        decision["status"] = candidates[0]["evidence_status"] if len(candidates) == 1 else "incomplete"
+        decision["status"] = (
+            candidates[0]["evidence_status"] if len(candidates) == 1 else "incomplete"
+        )

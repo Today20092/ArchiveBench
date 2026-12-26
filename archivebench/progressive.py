@@ -697,9 +697,14 @@ def _matches_plan(trial: dict, sample: dict, variants: dict[str, dict]) -> bool:
         target = output_video(video, {**variant, "encoder": trial["encoder"]})
     except ValueError:
         return False
-    return all(trial.get(field) == target[k] for field, k in (
-        ("pixel_format", "pix_fmt"), ("width", "width"), ("height", "height"),
-    ))
+    return all(
+        trial.get(field) == target[k]
+        for field, k in (
+            ("pixel_format", "pix_fmt"),
+            ("width", "width"),
+            ("height", "height"),
+        )
+    )
 
 
 def aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
@@ -769,10 +774,15 @@ def aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
         ]
         if any(f.get("terminal") for f in failures):
             status = "failed"
-        elif not complete or failures or (
-            shortlisted and any(
-                not _matches_plan(t, sections.get(t["sample"], {}), variants)
-                for t in [*tuned, *validation]
+        elif (
+            not complete
+            or failures
+            or (
+                shortlisted
+                and any(
+                    not _matches_plan(t, sections.get(t["sample"], {}), variants)
+                    for t in [*tuned, *validation]
+                )
             )
         ):
             status = "incomplete"
@@ -1000,7 +1010,8 @@ def _select_pack_slots(
         floor = quality_floor if quality_floor is not None else result["config"]["quality_floor"]
         goals = tuple(
             {**s, "target_vmaf": floor, "description": f"At least VMAF {floor:g} on every section."}
-            for s in goals if s["id"] == slot_id
+            for s in goals
+            if s["id"] == slot_id
         )
     for slot in goals:
         target = float(slot["target_vmaf"])
@@ -1100,8 +1111,10 @@ def build_preset_pack(
     if result.get("config", {}).get("goal"):
         chosen = result.get("discovery", {}).get("winner")
         rows = [
-            row for row in rows
-            if chosen and row["complete"]
+            row
+            for row in rows
+            if chosen
+            and row["complete"]
             and all(row[k] == chosen[k] for k in ("encoder", "effort", "quality"))
         ]
     by_variant: dict[str, list[dict[str, Any]]] = {}
@@ -1196,7 +1209,9 @@ def _refresh_validation(result: dict[str, Any]) -> None:
 
 def saved_floor(result: dict[str, Any]) -> float | None:
     """The personal quality floor chosen for this run, kept when a deeper pass rebuilds the pack."""
-    return (result.get("preset_pack") or {}).get("quality_floor") or result.get("config", {}).get("quality_floor")
+    return (result.get("preset_pack") or {}).get("quality_floor") or result.get("config", {}).get(
+        "quality_floor"
+    )
 
 
 def _slug(value: str) -> str:
@@ -1585,7 +1600,11 @@ def run_progressive(
     changed_at = started
     phases: dict[str, float] = {}
     reuse: dict[str, int] = {}
-    timing: dict[str, Any] = {"phase_seconds": phases, "first_score_seconds": None, "trial_counts": reuse}
+    timing: dict[str, Any] = {
+        "phase_seconds": phases,
+        "first_score_seconds": None,
+        "trial_counts": reuse,
+    }
 
     def transition(stage: str) -> None:
         nonlocal last_stage, changed_at
@@ -1652,9 +1671,25 @@ def run_progressive(
             existing_result = json.loads(result_path.read_text(encoding="utf-8"))
             previous = existing_result.get("config", {})
             if previous.get("goal") or config.get("goal"):
-                keys = ("goal", "quality_floor", "seed_quality", "saved_policy", "max_gib_hour",
-                        "efforts", "encoders", "variants", "samples", "depth", "purpose",
-                        "audio_mode", "drop_audio_tracks", "audio_kbps_per_channel", "subtitles", "metadata", "attachments")
+                keys = (
+                    "goal",
+                    "quality_floor",
+                    "seed_quality",
+                    "saved_policy",
+                    "max_gib_hour",
+                    "efforts",
+                    "encoders",
+                    "variants",
+                    "samples",
+                    "depth",
+                    "purpose",
+                    "audio_mode",
+                    "drop_audio_tracks",
+                    "audio_kbps_per_channel",
+                    "subtitles",
+                    "metadata",
+                    "attachments",
+                )
                 if any(previous.get(k) != normalized_config.get(k) for k in keys):
                     raise ValueError("A changed search needs a new output folder")
             if existing_result.get("strategy") != "progressive":
@@ -1994,7 +2029,10 @@ def run_progressive(
                         emit=emit,
                         scoring_mode=effective_mode,
                     )
-                    if measured_trial.get("vmaf") is not None and timing["first_score_seconds"] is None:
+                    if (
+                        measured_trial.get("vmaf") is not None
+                        and timing["first_score_seconds"] is None
+                    ):
                         timing["first_score_seconds"] = time.monotonic() - started
                     transition("recording")
                     result["skipped"] = [
@@ -2072,7 +2110,9 @@ def run_progressive(
                     if not attempt_trial(sid, search_variant, enc, profile, q):
                         return None
                     return next(
-                        t for t in result["trials"] if t["sample"] == sid
+                        t
+                        for t in result["trials"]
+                        if t["sample"] == sid
                         and _config_key(t) == (search_variant["id"], enc, profile, q)
                         and t.get("stage", "tuning") == "tuning"
                     )
@@ -2092,7 +2132,9 @@ def run_progressive(
                     result["discovery"] = search(
                         normalized_config,
                         [s for s in result["samples"] if s["id"] in contexts],
-                        encoders, measure, lambda: stopped() or time.monotonic() >= work_end,
+                        encoders,
+                        measure,
+                        lambda: stopped() or time.monotonic() >= work_end,
                         preferred=preferred_setting(result, encoders),
                         first_pass=first_pass,
                     )
@@ -2252,13 +2294,16 @@ def run_progressive(
                 attempted: set[tuple[str, str, str, int]] = set()
                 while not stopped() and time.monotonic() < work_end:
                     sparse = {
-                        _config_key(t) for t in result["trials"]
+                        _config_key(t)
+                        for t in result["trials"]
                         if t.get("stage", "tuning") == "tuning" and t.get("subsample", 1) != 1
                     } - attempted
                     if not sparse:
                         break
                     pack = build_preset_pack(result, quality_floor=saved_floor(result))
-                    needed = sparse.intersection(_config_key(c) for c in _validation_candidates(pack))
+                    needed = sparse.intersection(
+                        _config_key(c) for c in _validation_candidates(pack)
+                    )
                     if not needed:
                         break
                     attempted.update(needed)
@@ -2275,7 +2320,12 @@ def run_progressive(
             has_candidate = not config.get("goal") or result["discovery"]["winner"] is not None
             if not has_candidate:
                 result["validation_status"] = "no tuning candidate to validate"
-            if depth["validate_holdouts"] and has_candidate and not stopped() and time.monotonic() < work_end:
+            if (
+                depth["validate_holdouts"]
+                and has_candidate
+                and not stopped()
+                and time.monotonic() < work_end
+            ):
                 publish("validation")
                 validation_start = time.monotonic()
                 if any("unavailable" in p for p in proposals):
@@ -2359,7 +2409,13 @@ def run_progressive(
                     if shortlist:
                         timing.setdefault("first_provisional_seconds", time.monotonic() - started)
                     result["validation_shortlist"] = shortlist
-                    if config.get("goal") and shortlist and val_refs and not stopped() and time.monotonic() < work_end:
+                    if (
+                        config.get("goal")
+                        and shortlist
+                        and val_refs
+                        and not stopped()
+                        and time.monotonic() < work_end
+                    ):
                         result["discovery"]["frozen"] = True
                         core.save(result_path, result)
                     for slot in shortlist:
@@ -2434,7 +2490,9 @@ def run_progressive(
             uncovered = max((s.get("untested_groups", 0) for s in sources_cfg), default=0)
             untested = max((s.get("untested_sources", 0) for s in sources_cfg), default=0)
             if uncovered or untested:
-                warnings.append(f"Scene selection left {untested} source(s) and {uncovered} recording mode(s) untested. Results cover selected sections only.")
+                warnings.append(
+                    f"Scene selection left {untested} source(s) and {uncovered} recording mode(s) untested. Results cover selected sections only."
+                )
             if result["telemetry"].get("throttled"):
                 reasons_text = ", ".join(result["telemetry"].get("throttle_reasons", []))
                 warnings.append(
@@ -2482,10 +2540,14 @@ def run_progressive(
             if config.get("goal"):
                 describe_choice(result)
             timing["pack_seconds"] = time.monotonic() - started
-            timing["qualified_seconds"] = (timing["pack_seconds"] if any(
-                s["evidence_status"] == "validated" and s["met_tier"]
-                for s in result["preset_pack"]["slots"]
-            ) else None)
+            timing["qualified_seconds"] = (
+                timing["pack_seconds"]
+                if any(
+                    s["evidence_status"] == "validated" and s["met_tier"]
+                    for s in result["preset_pack"]["slots"]
+                )
+                else None
+            )
             result["session_seconds"] = time.monotonic() - started
             result["budget_overrun_seconds"] = max(0.0, result["session_seconds"] - budget_seconds)
             emit({"type": "pack", "preset_pack": result["preset_pack"]})
@@ -2541,7 +2603,9 @@ def refine_progressive(
         result = json.loads(result_path.read_text(encoding="utf-8"))
         config = result["config"]
         if config.get("goal"):
-            raise ValueError("A single-goal shortlist is frozen. Use a new folder for another search.")
+            raise ValueError(
+                "A single-goal shortlist is frozen. Use a new folder for another search."
+            )
         variants = format_variants(config)
         variant = next((v for v in variants if v["id"] == variant_id), None)
         if variant is None:

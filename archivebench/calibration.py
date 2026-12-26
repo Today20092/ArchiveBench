@@ -67,7 +67,9 @@ def save_eye_profile(
         history = {}
     if preference:
         history[core.fingerprint(preference["scope"])] = {
-            **preference, "floor": clamped, "updated_at": datetime.now(timezone.utc).isoformat(),
+            **preference,
+            "floor": clamped,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
         }
     record = {
         "version": 1,
@@ -111,22 +113,36 @@ def preference_scope(result: dict, purpose: str, variant_id: str) -> dict | None
         video = sample.get("video", {})
         if not all(video.get(k) for k in ("codec_name", "width", "height", "pix_fmt", "fps")):
             return None
-        mode = {k: video.get(k) for k in (
-            "codec_name", "width", "height", "pix_fmt", "fps", "color_transfer",
-            "color_range", "color_primaries", "color_space",
-        )}
+        mode = {
+            k: video.get(k)
+            for k in (
+                "codec_name",
+                "width",
+                "height",
+                "pix_fmt",
+                "fps",
+                "color_transfer",
+                "color_range",
+                "color_primaries",
+                "color_space",
+            )
+        }
         tags = video.get("tags", {})
         mode["model"] = tags.get("model") or tags.get("com.apple.quicktime.model")
         modes[core.fingerprint(mode)] = mode
     if not modes:
         return None
     return {
-        "purpose": purpose, "modes": [modes[k] for k in sorted(modes)],
-        "pixel_format": variant["pixel_format"], "resolution": variant.get("resolution", "original"),
+        "purpose": purpose,
+        "modes": [modes[k] for k in sorted(modes)],
+        "pixel_format": variant["pixel_format"],
+        "resolution": variant.get("resolution", "original"),
     }
 
 
-def preferred_setting(result: dict, encoders: list[str], profile_path: Path | None = None) -> dict | None:
+def preferred_setting(
+    result: dict, encoders: list[str], profile_path: Path | None = None
+) -> dict | None:
     config = result["config"]
     if not config.get("purpose") or "seed_quality" in config:
         return None
@@ -138,8 +154,13 @@ def preferred_setting(result: dict, encoders: list[str], profile_path: Path | No
     if not isinstance(entry, dict) or entry.get("scope") != scope:
         return None
     encoder, effort, q = entry.get("encoder"), entry.get("effort"), entry.get("quality")
-    if (encoder not in encoders or effort not in config["efforts"] or effort not in available_efforts(encoder)
-            or type(q) is not int or not SPECS[encoder][2] <= q <= SPECS[encoder][3]):
+    if (
+        encoder not in encoders
+        or effort not in config["efforts"]
+        or effort not in available_efforts(encoder)
+        or type(q) is not int
+        or not SPECS[encoder][2] <= q <= SPECS[encoder][3]
+    ):
         return None
     return {"encoder": encoder, "effort": effort, "quality": q}
 
@@ -371,11 +392,15 @@ def submit_eye_calibration(
     if save_profile:
         scope = preference_scope(result, purpose, row["variant"])
         save_eye_profile(
-            floor, source_run=str(root), note=preset["name"], profile_path=profile_path,
+            floor,
+            source_run=str(root),
+            note=preset["name"],
+            profile_path=profile_path,
             preference=(
                 {"scope": scope, **{k: row[k] for k in ("encoder", "effort", "quality")}}
-                if scope and row["complete"] else None
-            )
+                if scope and row["complete"]
+                else None
+            ),
         )
     return {**summary, "saved": saved[0], "preset_pack": pack}
 

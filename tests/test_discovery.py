@@ -52,7 +52,8 @@ def test_preset_check_preserves_its_controls_without_reusing_evidence():
 def test_check_reports_every_failed_section_and_inverted_direction():
     result = search(
         plan("check", seed_quality=70),
-        SAMPLES, ["hevc_videotoolbox"],
+        SAMPLES,
+        ["hevc_videotoolbox"],
         lambda s, e, f, q: row(93 if s == "a" or q >= 71 else 92.8),
         lambda: False,
     )
@@ -89,15 +90,21 @@ def test_no_pass_and_fastest_under_space_limit():
     assert all(len(t["scores"]) == 1 for t in result["attempts"])
     assert len(result["attempts"]) <= 7
     result = search(
-        plan("fastest", max_gib_hour=1), SAMPLES, ["libx264", "libx265"],
-        lambda s, e, f, q: row(94, 10**8 if e == "libx264" else 1000), lambda: False,
+        plan("fastest", max_gib_hour=1),
+        SAMPLES,
+        ["libx264", "libx265"],
+        lambda s, e, f, q: row(94, 10**8 if e == "libx264" else 1000),
+        lambda: False,
     )
     assert result["winner"]["encoder"] == "libx265"
 
 
 def test_local_history_orders_only_matching_purpose_and_mode(tmp_path):
     from archivebench.calibration import (
-        clear_eye_profile, preference_scope, preferred_setting, save_eye_profile,
+        clear_eye_profile,
+        preference_scope,
+        preferred_setting,
+        save_eye_profile,
     )
 
     profile = tmp_path / "profile.json"
@@ -110,7 +117,9 @@ def test_local_history_orders_only_matching_purpose_and_mode(tmp_path):
     setting = dict(encoder="libx264", effort="balanced", quality=19)
     for purpose, quality in [("edit", 19), ("client", 22)]:
         scope = preference_scope(result, purpose, "source")
-        save_eye_profile(92, profile_path=profile, preference={**setting, "quality": quality, "scope": scope})
+        save_eye_profile(
+            92, profile_path=profile, preference={**setting, "quality": quality, "scope": scope}
+        )
     choice = preferred_setting(result, choices, profile)
     assert choice == setting
     failed = search(config, SAMPLES, choices, lambda *_: row(90), lambda: False, choice)
