@@ -490,7 +490,8 @@ def test_prefer_passing_candidate(measured):
     assert all(s["quality"] == 19 and s["met_tier"] for s in slots if s["id"] != "max_quality")
 
 
-def test_thorough_resume_rechecks_each_target(tmp_path, monkeypatch):
+@pytest.fixture
+def synthetic_thorough(tmp_path, monkeypatch):
     source = tmp_path / "source"
     source.write_bytes(b"fixture")
     config = {
@@ -516,6 +517,11 @@ def test_thorough_resume_rechecks_each_target(tmp_path, monkeypatch):
         progressive.core, "inspect_source", lambda *a: {"duration": 30, "frames": 120, "fps": "24"}
     )
     monkeypatch.setattr("archivebench.report.write_report", lambda *a: None)
+    return config
+
+
+def test_thorough_resume_rechecks_each_target(tmp_path, monkeypatch, synthetic_thorough):
+    config = synthetic_thorough
     attempts = []
 
     def measure(result, stage, sample_id, variant, encoder, quality, **kw):
@@ -551,3 +557,63 @@ def test_thorough_resume_rechecks_each_target(tmp_path, monkeypatch):
     assert len(attempts) == 2
     assert resumed["validation_shortlist"][0]["evidence_status"] == "incomplete"
     assert not any(s["met_tier"] for s in resumed["preset_pack"]["slots"])
+
+
+@pytest.mark.parametrize("fresh, verdict", [(95, "validated"), (92, "failed"), (None, "incomplete")])
+def test_single_goal_cli_freezes_and_checks_coverage(
+    tmp_path, synthetic_thorough, monkeypatch, capsys, fresh, verdict
+):
+    from archivebench.presets import starter_paths
+
+    cfg = synthetic_thorough
+    clip = cfg["samples"][0]["path"]
+    output = tmp_path / "decision"
+    preset = starter_paths()[0]
+    starting_q = json.loads(preset.read_text())["settings"]["quality"]
+    calls = []
+
+    def measure(result, stage, sample_id, variant, encoder, quality, **kw):
+        calls.append((stage, quality))
+        if stage == "validation" and fresh is None:
+            raise subprocess.TimeoutExpired("score", 1)
+        trial = {
+            "variant": variant["id"], "sample": sample_id, "stage": stage, "quality": quality,
+            "encoder": encoder, "effort": kw["effort"], "subsample": kw["subsample"],
+            "bytes": 100 - quality, "encode_seconds": 1,
+            "vmaf": fresh if stage == "validation" else 92 if quality == starting_q else 95,
+        }
+        if trial not in result["trials"]:
+            result["trials"].append(trial)
+        return trial
+
+    monkeypatch.setattr(progressive, "_measure_trial", measure)
+    monkeypatch.setattr(progressive, "suggest_scenes", lambda *a, **kw: [
+        {**cfg["samples"][0], "label": "Scene one"}
+    ])
+    monkeypatch.setattr(sys, "argv", [
+        "archivebench", "--json", "bench", clip, "--preset", str(preset),
+        "--floor", "93.5", "--budget", "2", "--output", str(output), "--scenes", "1",
+    ])
+    main()
+    summary = json.loads(capsys.readouterr().out)
+    assert calls == [("tuning", starting_q), ("tuning", starting_q - 1), ("validation", starting_q - 1)]
+    decision = summary["discovery"]
+    assert decision["preset_misses"] == ["sample-1"] and decision["proposed_change"]
+    assert decision["alternative"]["bytes_delta"] == -1
+    assert decision["frozen"] and decision["status"] == verdict
+    assert bool(summary["next"]) == (verdict == "validated")
+    slot, = summary["preset_pack"]["slots"]
+    assert slot["target_vmaf"] == 93.5 and slot["evidence_status"] == verdict
+    timing = summary["session_timing"]
+    assert timing["first_score_seconds"] <= timing["pack_seconds"]
+    assert (timing["qualified_seconds"] is not None) == (verdict == "validated")
+    assert "report" in timing["phase_seconds"]
+    assert 0 < timing["validation_reserve_seconds"] < 120
+    stored = json.loads((output / "results.json").read_text())
+    with pytest.raises(ValueError, match="changed search"):
+        run_progressive({**stored["config"], "quality_floor": 90}, output)
+    main()
+    again = json.loads(capsys.readouterr().out)
+    assert again["discovery"]["status"] == verdict
+    assert all(q == starting_q - 1 for _, q in calls[2:])
+    assert calls[-1] == ("validation", starting_q - 1)

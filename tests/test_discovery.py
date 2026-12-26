@@ -117,7 +117,8 @@ def test_local_history_orders_only_matching_purpose_and_mode(tmp_path):
     assert failed["winner"] is None
     assert all(failed["attempts"][0][k] == v for k, v in setting.items())
     config["purpose"] = "client"
-    assert preferred_setting(result, choices, profile)["quality"] == 22
+    client = preferred_setting(result, choices, profile)
+    assert client and client["quality"] == 22
     assert preferred_setting(result, ["libx265"], profile) is None
     video["fps"] = "60"
     assert preferred_setting(result, choices, profile) is None

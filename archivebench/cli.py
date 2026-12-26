@@ -1582,7 +1582,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     mx = hardware_matrix(args.sources, probe=False)
                     hw_full = inventory()
                     selected_encoders = default_progressive_encoders(hw_full, mx["clips"], variants)
-                bench_config = {
+                bench_config: dict[str, Any] = {
                     "version": 1,
                     "strategy": "progressive",
                     "depth": args.depth,
@@ -1595,6 +1595,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                             "label": s["label"],
                             "start": s["start"],
                             "seconds": s["seconds"],
+                            **{key: s[key] for key in ("group", "reason", "selection_method", "untested_groups", "untested_sources") if key in s},
                         }
                         for s in scenes
                     ],
@@ -1630,7 +1631,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         ]
                     )
                 ]
-                if goal and not (value.get("preset_pack") or {}).get("slots"):
+                if goal and value.get("discovery", {}).get("status") != "validated":
                     next_cmds = []
                 cur_depth = args.depth if not args.refine and not goal else None
                 if cur_depth in DEPTH_ORDER and DEPTH_ORDER.index(cur_depth) + 1 < len(DEPTH_ORDER):
@@ -1692,6 +1693,10 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 )
                 if discovery := value.get("discovery"):
                     print(f"Single goal {goal} — {discovery['status']}")
+                    if winner := discovery.get("winner"):
+                        print(f"Tuning choice — {winner['encoder']} {winner['effort']} q{winner['quality']}")
+                    if weakest := discovery.get("weakest"):
+                        print(f"Weakest section — {weakest['sample']} at VMAF {weakest['vmaf']:g}")
                     for attempt in discovery["attempts"]:
                         scores = ", ".join(f"{sid} {value:g}" for sid, value in attempt["scores"].items())
                         print(f"  {attempt['encoder']} {attempt['effort']} q{attempt['quality']} — {attempt['status']} ({scores})")

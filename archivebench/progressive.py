@@ -23,7 +23,7 @@ from . import core
 from .advisories import clip_summary, collect_advisories
 from .archive import candidates, safe
 from .budget import deadline
-from .discovery import search
+from .discovery import describe_choice, search
 from .encoders import EFFORTS, SPECS, available_efforts, is_hardware_encoder, options
 from .formats import VARIANT_PRESETS, format_variants, output_video
 from .hardware import availability, inventory, probe_encode
@@ -986,7 +986,7 @@ def _select_pack_slots(
             for s in goals if s["id"] == slot_id
         )
     for slot in goals:
-        target = slot["target_vmaf"]
+        target = float(slot["target_vmaf"])
         validated = [r for r in pool if _target_status(r, target) == "validated"]
         qualifying = validated or [
             r
@@ -1594,7 +1594,6 @@ def run_progressive(
         reserve = min(45.0, budget_seconds * 0.12)
         validation_end = end - reserve
         work_end = validation_end
-        token = deadline.set(work_end)
         result_path = output / "results.json"
         progress_path = output / "progress.json"
         ffmpeg = config.get("ffmpeg", "ffmpeg")
@@ -1744,6 +1743,7 @@ def run_progressive(
             core.save(result_path, result)
             emit({"type": "progress", **payload})
 
+        token = deadline.set(work_end)
         try:
             versions = core.toolchain(ffmpeg, ffprobe)
             source_fps: dict[str, str] = {}
@@ -2035,14 +2035,14 @@ def run_progressive(
 
             if normalized_config.get("goal"):
                 publish("search")
-                variant = variants[0]
+                search_variant = variants[0]
 
                 def measure(sid: str, enc: str, profile: str, q: int) -> dict[str, Any] | None:
-                    if not attempt_trial(sid, variant, enc, profile, q):
+                    if not attempt_trial(sid, search_variant, enc, profile, q):
                         return None
                     return next(
                         t for t in result["trials"] if t["sample"] == sid
-                        and _config_key(t) == (variant["id"], enc, profile, q)
+                        and _config_key(t) == (search_variant["id"], enc, profile, q)
                         and t.get("stage", "tuning") == "tuning"
                     )
 
@@ -2372,6 +2372,10 @@ def run_progressive(
                 [t["telemetry"] for t in result["trials"] if t.get("telemetry")]
             )
             warnings: list[str] = []
+            uncovered = max((s.get("untested_groups", 0) for s in sources_cfg), default=0)
+            untested = max((s.get("untested_sources", 0) for s in sources_cfg), default=0)
+            if uncovered or untested:
+                warnings.append(f"Scene selection left {untested} source(s) and {uncovered} recording mode(s) untested. Results cover selected sections only.")
             if result["telemetry"].get("throttled"):
                 reasons_text = ", ".join(result["telemetry"].get("throttle_reasons", []))
                 warnings.append(
@@ -2410,9 +2414,8 @@ def run_progressive(
             )
             result["preset_pack"] = build_preset_pack(result, quality_floor=saved_floor(result))
             result["pareto_analysis"] = result["preset_pack"].get("pareto_analysis")
-            if config.get("goal") and has_candidate:
-                slots = result["preset_pack"]["slots"]
-                result["discovery"]["status"] = slots[0]["evidence_status"] if slots else "incomplete"
+            if config.get("goal"):
+                describe_choice(result)
             timing["pack_seconds"] = time.monotonic() - started
             timing["qualified_seconds"] = (timing["pack_seconds"] if any(
                 s["evidence_status"] == "validated" and s["met_tier"]
@@ -2472,6 +2475,8 @@ def refine_progressive(
     with locked(output):
         result = json.loads(result_path.read_text(encoding="utf-8"))
         config = result["config"]
+        if config.get("goal"):
+            raise ValueError("A single-goal shortlist is frozen. Use a new folder for another search.")
         variants = format_variants(config)
         variant = next((v for v in variants if v["id"] == variant_id), None)
         if variant is None:

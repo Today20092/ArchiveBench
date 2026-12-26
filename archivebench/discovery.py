@@ -28,6 +28,8 @@ def configure(
         raise ValueError("Select a saved preset to check")
     if preset is not None:
         settings = resolve_settings(preset)
+        if type(settings["quality"]) is not int:
+            raise ValueError("The saved quality control must be an integer")
         variant = {
             "id": settings.get("variant", "saved"),
             "label": settings.get("variant_label", "Saved format"),
@@ -110,7 +112,7 @@ def search(
                     if trial is None or trial.get("subsample") != 1:
                         break
                     score = trial.get("vmaf")
-                    if score is None or not math.isfinite(score):
+                    if type(score) not in (float, int) or not math.isfinite(score):
                         break
                     record["scores"][sid] = score
                     record["bytes"] += trial["bytes"]
@@ -136,7 +138,9 @@ def search(
                         if goal == "check":
                             break
 
-                if record["status"] == "incomplete":
+                if record["status"] == "incomplete" or (
+                    goal == "check" and record["status"] == "over size limit"
+                ):
                     break
                 # Start the next setting on the hardest observed tuning section.
                 order.sort(key=lambda sid: record["scores"].get(sid, math.inf))
@@ -161,3 +165,47 @@ def search(
         else "no passing setting",
         "unmeasured_sections": sum(len(required) - len(a["scores"]) for a in attempts),
     }
+
+
+def describe_choice(result: dict[str, Any]) -> None:
+    """Present the frozen decision separately from the original preset's tuning misses."""
+    decision = result["discovery"]
+    config = result["config"]
+    floor = config["quality_floor"]
+    winner = decision["winner"]
+    if not winner:
+        return
+    attempts = decision["attempts"]
+    previous = attempts[0] if config["goal"] == "check" else None
+    if previous:
+        decision["preset_misses"] = [
+            sid for sid, score in previous["scores"].items() if score < floor
+        ]
+        decision["proposed_change"] = previous["quality"] != winner["quality"]
+    alternatives = [
+        a for a in attempts if a["encoder"] == winner["encoder"]
+        and a["effort"] == winner["effort"] and a["quality"] != winner["quality"]
+    ]
+    if alternatives:
+        near = min(alternatives, key=lambda a: abs(a["quality"] - winner["quality"]))
+        decision["alternative"] = {
+            "quality": near["quality"], "status": near["status"],
+            "bytes_delta": near["bytes"] - winner["bytes"] if near["scores"].keys() == winner["scores"].keys() else None,
+        }
+    evidence = [
+        t for t in result["trials"] if t.get("variant") == config["variants"][0]["id"]
+        and t.get("encoder") == winner["encoder"] and t.get("quality") == winner["quality"]
+        and t.get("effort", "balanced") == winner["effort"]
+        and t.get("vmaf") is not None and math.isfinite(t["vmaf"])
+    ]
+    if evidence:
+        weakest = min(evidence, key=lambda t: t["vmaf"])
+        decision["weakest"] = {k: weakest.get(k) for k in ("id", "sample", "stage", "vmaf", "vmaf_p5")}
+    decision["fresh_scores"] = {t["sample"]: t["vmaf"] for t in evidence if t.get("stage") == "validation"}
+    slots = result["preset_pack"]["slots"]
+    if slots:
+        decision["status"] = slots[0]["evidence_status"]
+    else:
+        # A strict Smallest slot is omitted on a miss. Keep the actual verdict visible.
+        candidates = result.get("validation_shortlist", [])
+        decision["status"] = candidates[0]["evidence_status"] if len(candidates) == 1 else "incomplete"
