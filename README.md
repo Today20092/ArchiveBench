@@ -31,7 +31,7 @@ Camera footage is large. Compressing it again saves space, but every encoder and
 
 - **Tests your hardware.** It finds which CPU and GPU encoders (H.264, H.265, AV1, VP9) can handle your clip's color format and bit depth.
 - **Gives you four presets.** You get one each for best quality, everyday use, smallest files and fastest encoding, when a tested setting reaches that goal.
-- **Lets your eyes decide.** A blind test hides the scores and asks whether you can see a difference. It saves the lowest quality you accept.
+- **Lets your eyes decide.** Slide between moving clips of your own footage, from the original down to the smallest file, and stop at the smallest one you are okay with. ArchiveBench saves that setting as a preset.
 - **Warns you early.** It flags 10-bit files that free DaVinci Resolve may not open, slow hard disks, low disk space, timecode, extra audio tracks and laptop heat.
 - **Makes verified copies.** Archive jobs encode a project folder, check every output and resume after an interruption.
 - **Keeps originals.** Nothing is deleted until you accept the copies and approve the exact list of files to delete.
@@ -72,7 +72,7 @@ This opens a page in your browser that runs on your own computer. No footage is 
 
 1. **Choose footage.** Pick a clip you would normally archive. Motion, fine detail and dark scenes make the best test.
 2. **Run a Scout.** It takes about three minutes and tests two settings for each encoder on a five-second section.
-3. **Review the presets.** Compare the charts and stills, take the blind test, then save the presets you want.
+3. **Review the presets.** Compare the charts and stills, choose with your eyes on the slider, then save the presets you want.
 4. **Archive a project.** Open **Archive & Cleanup**, choose a folder and a saved preset, and run the preflight before you encode.
 
 Do steps 1 to 3 once for each camera or type of footage. After that, reuse the presets. The [Web UI guide](docs/web-ui.md) covers every screen.

@@ -57,7 +57,7 @@ ArchiveBench ICM workspace: plain Markdown folders hold camera profiles, presets
 - Run Scout benchmark (SSD): `archivebench --json bench <clip> --output 03_benchmarks/<name> --depth scout`
 - Record benchmark + presets: `archivebench --json workspace record-bench . --results 03_benchmarks/<name>/results.json --camera <slug>`
 - Record archive job status: `archivebench --json workspace record-job . --job <job.json> --shoot <slug>`
-- Launch visual UI / blind test: `archivebench ui --preset-directory 02_presets`
+- Launch visual UI / quality slider: `archivebench ui --preset-directory 02_presets`
 
 ## Safety rules
 
@@ -117,7 +117,7 @@ personal_vmaf_floor: null
 ---
 # Personal Eye Profile
 
-Not calibrated yet. Run `archivebench ui` and take the 30-second Blind Eye Test, or run:
+Not calibrated yet. Run `archivebench ui` and select **Choose with my eyes** on a finished benchmark, or run:
 
 `archivebench calibrate apply <results.json> --floor 90 --save-profile`
 """
@@ -228,7 +228,7 @@ def init_workspace(root: Path, *, name: str = "ArchiveBench Workspace") -> dict[
             "- Working: benchmark summaries from `../03_benchmarks/`\n- Reference: `../_shared/eye-profile.md`, `../_templates/camera-profile.md`",
             "Store one Markdown profile per camera format linking to its best presets and eye calibration floor.",
             "- `<camera-slug>.md` with YAML frontmatter and relative links to presets and reports.",
-            "Status line is `calibrated` (eye test saved) or `measured` (metrics only); links resolve.",
+            "Status line is `calibrated` (quality slider choice saved) or `measured` (metrics only); links resolve.",
         ),
         "02_presets/CONTEXT.md": _stage_context(
             "02 Presets",

@@ -352,6 +352,7 @@ function renderDepthGrid() {
 function syncBench() {
   const ready = Boolean(state.matrix);
   const hasPack = Boolean(state.result?.preset_pack?.slots?.length);
+  $('open-calibrate-btn').disabled = state.benchRunning;
   setPrimary('bench-load-btn', !ready && !hasPack);
   setPrimary('bench-start-btn', ready && !hasPack);
   setPrimary('save-pack-btn', hasPack && !state.packSaved);
@@ -400,8 +401,7 @@ async function inspectFootage(probe = false) {
     const matrix = await apiPost('/api/matrix', { paths, probe });
     state.matrix = matrix;
     if (!state.selectedEncoders.size) {
-      const hwFirst = matrix.encoders.map((e) => e.encoder);
-      for (const enc of hwFirst.slice(0, 4)) state.selectedEncoders.add(enc);
+      for (const enc of matrix.default_encoders) state.selectedEncoders.add(enc);
     }
     renderMatrix();
     renderClipsSummary();
@@ -1241,7 +1241,7 @@ function renderResults() {
       $('floor-savings-note').textContent = `Custom floor active: VMAF ${shownFloor.toFixed(1)}.${extraNote}`;
     } else {
       $('floor-savings-note').textContent =
-        'Default target is VMAF 93. Lower it to save more space, or calibrate blindly with your eyes.';
+        'Default target is VMAF 93. Lower it to save more space, or choose with your eyes.';
     }
   } else {
     floorBar.hidden = true;
@@ -1355,17 +1355,7 @@ async function openReviewDialog(trialId) {
 
 $('review-close-btn').addEventListener('click', () => $('review-dialog').close());
 
-// Quality floor slider & 30-second Blind A/B Eye Calibration.
-const calState = {
-  session: null,
-  index: 0,
-  verdicts: {},
-  view: 'crop',
-  grade: 'normal',
-  wipe: 50,
-  showOriginal: false,
-};
-
+// Quality floor slider.
 $('quality-floor-range').addEventListener('input', (e) => {
   $('quality-floor-value').textContent = Number(e.target.value).toFixed(1);
   // Preview only: the line and the cards follow the slider, Apply re-picks the pack.
@@ -1400,167 +1390,223 @@ $('quality-floor-apply-btn').addEventListener('click', () => {
 });
 $('quality-floor-reset-btn').addEventListener('click', () => applyFloorValue(null, false));
 
-function calAssetKey() {
-  if (calState.grade === 'push') return 'push';
-  return calState.view === 'full' ? 'full' : 'crop';
+// Quality slider: every tested setting plays in step, tiled inside one looping video.
+const PURPOSES = [
+  ['keep', 'Footage I just want to keep'],
+  ['edit', 'Footage I might edit again'],
+  ['client', 'Client work'],
+];
+const eye = { session: null, stop: 0, view: 'normal', clips: {}, opened: 0 };
+
+const gbPerHour = (stop) => {
+  const gb = (stop.bytes_per_second * 3600) / 1e9;
+  return gb >= 10 ? gb.toFixed(0) : gb >= 0.1 ? gb.toFixed(1) : gb.toPrecision(1);
+};
+const eyeOriginal = () => eye.session.stops.at(-1);
+function eyeName(stop) {
+  if (stop.id === 'original') return 'Original';
+  const rate = eyeOriginal().bytes_per_second;
+  if (!rate) return `Size ${eye.session.stops.indexOf(stop) + 1} of ${eye.session.stops.length - 1}`;
+  const times = rate / stop.bytes_per_second;
+  return `${times.toFixed(times >= 10 ? 0 : 1)}× smaller`;
 }
 
-function renderCalibrationStep() {
-  const session = calState.session;
-  if (!session?.items?.length) return;
-  const item = session.items[calState.index];
-  const key = calAssetKey();
-  $('calibrate-dialog-meta').textContent =
-    `${item.blind_label} (${calState.index + 1} of ${session.items.length}) · metrics hidden · frame ${item.frame_index}`;
+// The whole clip is fetched first: looping needs seeking, which the local server does not offer.
+async function loadEyeClip(view) {
+  if (!eye.clips[view]) {
+    const res = await fetch(eye.session.views[view].url);
+    if (!res.ok) throw new Error('The clip could not be loaded. Close this and try again.');
+    eye.clips[view] = URL.createObjectURL(await res.blob());
+  }
+  return eye.clips[view];
+}
+
+function forgetEyeClips() {
+  eye.opened += 1;
+  Object.values(eye.clips).forEach((url) => URL.revokeObjectURL(url));
+  eye.clips = {};
+  eye.session = null;
+  $('calibrate-body').innerHTML = '';
+}
+
+function showEyeStop(holdOriginal = false) {
+  const { stops, columns, rows } = eye.session;
+  const chosen = stops[eye.stop];
+  const index = holdOriginal ? stops.length - 1 : eye.stop;
+  const column = index % columns;
+  const row = Math.floor(index / columns);
+  $('eye-video').style.transform = `translate(${(-100 * column) / columns}%, ${(-100 * row) / rows}%)`;
+  $('eye-tag').textContent = eyeName(stops[index]);
+  const size = chosen.bytes_per_second ? `${gbPerHour(chosen)} GB` : '';
+  $('eye-size').textContent = size || 'Original';
+  $('eye-size-unit').textContent = size ? 'per hour of video' : '';
+  $('eye-range').setAttribute('aria-valuetext', [eyeName(chosen), size && `${size} per hour`].filter(Boolean).join(', '));
+  $('eye-hold-btn').classList.toggle('held', holdOriginal);
+}
+
+async function showEyeView(view) {
+  const opened = eye.opened;
+  const button = $('eye-zoom-btn');
+  button.disabled = true;
+  try {
+    const url = await loadEyeClip(view);
+    const video = $('eye-video');
+    if (opened !== eye.opened || !video) return;
+    const at = video.currentTime;
+    const playing = video.src ? !video.paused : !matchMedia('(prefers-reduced-motion: reduce)').matches;
+    video.src = url;
+    video.currentTime = at;
+    eye.view = view;
+    button.setAttribute('aria-pressed', String(view === 'zoom'));
+    if (playing) await video.play().catch(() => {});
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function renderEyeSlider() {
+  const { stops, columns, rows, views } = eye.session;
+  $('calibrate-dialog-title').textContent = 'Slide left until it bothers you. Then go back one.';
+  $('calibrate-dialog-meta').textContent = 'You may see a difference. The question is whether you mind it.';
   $('calibrate-body').innerHTML = `
-    <div id="cal-stage" class="wipe-wrap ${calState.showOriginal ? 'show-orig' : ''}">
-      <img src="${esc(item.candidate[key])}" alt="Mystery encoded frame">
-      <img class="wipe-orig" id="cal-wipe-orig" style="clip-path:inset(0 ${100 - calState.wipe}% 0 0)" src="${esc(item.original[key])}" alt="Original reference frame">
+    <div class="eye-stage" style="aspect-ratio:${views.normal.width} / ${views.normal.height};width:min(100%, 56vh * ${views.normal.width / views.normal.height})">
+      <video id="eye-video" muted loop playsinline aria-label="Moving sample of your footage" style="width:${columns * 100}%;height:${rows * 100}%"></video>
+      <span id="eye-tag" class="eye-tag"></span>
     </div>
-    <label class="field">Drag to wipe between Original (left) and ${esc(item.blind_label)} (right)
-      <input id="cal-wipe-range" type="range" min="0" max="100" value="${calState.wipe}">
-    </label>
-    <div class="cal-controls">
-      <div class="segmented" role="group" aria-label="Zoom mode">
-        <button type="button" data-cal-view="crop" aria-pressed="${calState.view === 'crop' && calState.grade !== 'push'}">1:1 detail crop</button>
-        <button type="button" data-cal-view="full" aria-pressed="${calState.view === 'full' && calState.grade !== 'push'}">Full frame</button>
-      </div>
-      <div class="segmented" role="group" aria-label="Grading latitude check">
-        <button type="button" data-cal-grade="normal" aria-pressed="${calState.grade === 'normal'}">Normal</button>
-        <button type="button" data-cal-grade="push" aria-pressed="${calState.grade === 'push'}">Shadow lift (+grading)</button>
-      </div>
-      <button type="button" id="cal-blink-btn" class="small" aria-pressed="${calState.showOriginal}">${calState.showOriginal ? 'Showing Original (Space)' : 'Peek Original (Space)'}</button>
+    <div class="eye-tools">
+      <button type="button" id="eye-hold-btn">Hold for original</button>
+      <button type="button" id="eye-zoom-btn" aria-pressed="false">Zoom in</button>
+      <button type="button" id="eye-play-btn">Play</button>
     </div>
-    <div class="cal-verdicts">
-      <button type="button" id="cal-bad-btn">I see quality loss</button>
-      <button type="button" id="cal-ok-btn" class="primary">Looks good enough</button>
-    </div>`;
-  $('cal-wipe-range').addEventListener('input', (e) => {
-    calState.wipe = Number(e.target.value);
-    calState.showOriginal = false;
-    $('cal-stage').classList.remove('show-orig');
-    $('cal-wipe-orig').style.clipPath = `inset(0 ${100 - calState.wipe}% 0 0)`;
+    <div class="eye-pick">
+      <p class="eye-price"><strong id="eye-size"></strong> <span id="eye-size-unit" class="note"></span></p>
+      <input id="eye-range" type="range" min="0" max="${stops.length - 1}" step="1" value="${eye.stop}" aria-label="Picture quality, from smallest file to original">
+      <div class="eye-ends" aria-hidden="true"><span>◀ Smaller file</span><span>Better picture ▶</span></div>
+    </div>
+    <button type="button" id="eye-ok-btn" class="primary eye-ok">I’m okay with this one</button>`;
+
+  const video = $('eye-video');
+  const play = $('eye-play-btn');
+  video.addEventListener('play', () => { play.textContent = 'Pause'; });
+  video.addEventListener('pause', () => { play.textContent = 'Play'; });
+  play.addEventListener('click', () => (video.paused ? video.play().catch(() => {}) : video.pause()));
+  $('eye-range').addEventListener('input', (e) => {
+    eye.stop = Number(e.target.value);
+    showEyeStop();
   });
-  $('calibrate-body').querySelectorAll('[data-cal-view]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      calState.view = btn.dataset.calView;
-      calState.grade = 'normal';
-      renderCalibrationStep();
-    });
+  $('eye-zoom-btn').addEventListener('click', () => {
+    showEyeView(eye.view === 'zoom' ? 'normal' : 'zoom').catch((err) => showToast(err.message));
   });
-  $('calibrate-body').querySelectorAll('[data-cal-grade]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      calState.grade = btn.dataset.calGrade;
-      renderCalibrationStep();
-    });
-  });
-  $('cal-blink-btn').addEventListener('click', () => {
-    calState.showOriginal = !calState.showOriginal;
-    renderCalibrationStep();
-  });
-  const choose = async (verdict) => {
-    calState.verdicts[item.token] = verdict;
-    if (calState.index + 1 < session.items.length) {
-      calState.index += 1;
-      renderCalibrationStep();
-    } else {
-      await submitCalibration();
+
+  const hold = $('eye-hold-btn');
+  const release = () => showEyeStop();
+  hold.addEventListener('pointerdown', () => showEyeStop(true));
+  for (const type of ['pointerup', 'pointerleave', 'pointercancel', 'keyup', 'blur']) hold.addEventListener(type, release);
+  hold.addEventListener('keydown', (e) => {
+    if (e.key === ' ' || e.key === 'Enter') {
+      e.preventDefault();
+      showEyeStop(true);
     }
-  };
-  $('cal-bad-btn').addEventListener('click', () => choose('too_soft'));
-  $('cal-ok-btn').addEventListener('click', () => choose('acceptable'));
+  });
+  hold.addEventListener('contextmenu', (e) => e.preventDefault());
+  $('eye-ok-btn').addEventListener('click', renderEyePurpose);
+
+  showEyeStop();
+  showEyeView(eye.view).catch((err) => {
+    $('calibrate-body').innerHTML = `<p class="danger-text">${esc(err.message)}</p>`;
+  });
 }
 
-async function submitCalibration() {
-  $('calibrate-dialog-meta').textContent = 'Computing your personal quality floor…';
-  $('calibrate-body').innerHTML = '<p class="note">Please wait…</p>';
+function renderEyePurpose() {
+  const stop = eye.session.stops[eye.stop];
+  const original = eyeOriginal();
+  if (stop.id === 'original') {
+    $('calibrate-dialog-title').textContent = 'Keep the originals for this footage.';
+    $('calibrate-dialog-meta').textContent = 'Nothing was changed or saved.';
+    $('calibrate-body').innerHTML = `
+      <div class="dialog-actions">
+        <button type="button" id="eye-back-btn">Back to the slider</button>
+        <button type="button" id="eye-done-btn" class="primary">Done</button>
+      </div>`;
+  } else {
+    $('calibrate-dialog-title').textContent = 'What is this choice for?';
+    $('calibrate-dialog-meta').textContent = original.bytes_per_second
+      ? `One hour goes from ${gbPerHour(original)} GB to about ${gbPerHour(stop)} GB.`
+      : `One hour takes about ${gbPerHour(stop)} GB.`;
+    $('calibrate-body').innerHTML = `
+      <div class="eye-purposes">
+        ${PURPOSES.map(([id, label]) => `<button type="button" data-eye-purpose="${id}">${label}</button>`).join('')}
+      </div>
+      <p id="eye-saved" class="note" role="status">Saves this exact setting as a preset. Pick more than one if it fits.</p>
+      <div class="dialog-actions">
+        <button type="button" id="eye-back-btn">Back to the slider</button>
+        <button type="button" id="eye-done-btn" class="primary" hidden>Done</button>
+      </div>`;
+    $('calibrate-body').querySelectorAll('[data-eye-purpose]').forEach((btn) => {
+      btn.addEventListener('click', () => saveEyeChoice(btn, stop));
+    });
+  }
+  $('eye-back-btn').addEventListener('click', renderEyeSlider);
+  $('eye-done-btn').addEventListener('click', () => $('calibrate-dialog').close());
+  ($('calibrate-body').querySelector('[data-eye-purpose]') || $('eye-done-btn')).focus();
+}
+
+async function saveEyeChoice(btn, stop) {
+  const buttons = [...$('calibrate-body').querySelectorAll('[data-eye-purpose]')];
+  const status = $('eye-saved');
+  const done = $('eye-done-btn');
+  buttons.forEach((b) => { b.disabled = true; });
+  status.textContent = 'Saving…';
   try {
     const res = await apiPost('/api/bench/calibrate-submit', {
       run_dir: state.activeRunDir,
-      session_id: calState.session.session_id,
-      verdicts: calState.verdicts,
-      save_profile: true,
+      session_id: eye.session.session_id,
+      stop: stop.id,
+      purpose: btn.dataset.eyePurpose,
     });
     state.activeRunId = res.run_id;
     state.result = res.result;
+    state.library = res.library;
     state.packSaved = false;
     renderResults();
-    const extra = res.extra_saving_vs_default_pct;
-    const extraLine =
-      extra != null && extra > 0
-        ? `Balanced preset saves ${extra.toFixed(1)}% extra space vs. default VMAF 93.`
-        : extra != null && extra < 0
-          ? `Balanced preset uses ${Math.abs(extra).toFixed(1)}% more space than default VMAF 93.`
-          : 'Matches the default VMAF 93 Balanced preset size.';
-    $('calibrate-dialog-meta').textContent = 'Calibration complete — saved to your profile and Preset Pack updated.';
-    $('calibrate-body').innerHTML = `
-      <div class="cal-floor-box">
-        <div>
-          <span class="note" style="display:block">Personal VMAF floor</span>
-          <strong>VMAF ${esc(Number(res.personal_vmaf_floor).toFixed(1))}</strong>
-        </div>
-        <span class="note">${esc(extraLine)}</span>
-      </div>
-      <p class="note">${esc(res.note)}</p>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Sample</th><th>Encoder</th><th class="num">Quality</th><th class="num">VMAF</th><th class="num">Saved</th><th>Verdict</th></tr></thead>
-          <tbody>
-            ${res.revealed
-              .map(
-                (r) => `<tr>
-                  <td>${esc(r.blind_label)}</td>
-                  <td><code>${esc(r.encoder)}</code></td>
-                  <td class="num">Q${esc(r.quality)}</td>
-                  <td class="num">${esc(Number(r.vmaf).toFixed(2))}</td>
-                  <td class="num">${r.estimated_saving_percent != null ? `${esc(r.estimated_saving_percent)}%` : '—'}</td>
-                  <td><span class="chip ${r.verdict === 'acceptable' ? 'ok' : 'warn'}">${r.verdict === 'acceptable' ? '✓ Acceptable' : '! Loss seen'}</span></td>
-                </tr>`,
-              )
-              .join('')}
-          </tbody>
-        </table>
-      </div>
-      <div class="dialog-actions">
-        <button type="button" id="cal-retake-btn">Retake blind test</button>
-        <button type="button" id="cal-done-btn" class="primary">Use updated Preset Pack</button>
-      </div>`;
-    $('cal-retake-btn').addEventListener('click', openCalibrationDialog);
-    $('cal-done-btn').addEventListener('click', () => $('calibrate-dialog').close());
-    showToast(`Personal floor set to VMAF ${Number(res.personal_vmaf_floor).toFixed(1)}.`);
+    renderLibrary();
+    btn.dataset.saved = 'true';
+    btn.textContent = `✓ ${btn.textContent}`;
+    status.textContent = `Saved to your presets as “${res.saved.name}”. Your preset cards now aim for this quality (VMAF ${fmtNum(res.personal_vmaf_floor, 1)}).`;
+    done.hidden = false;
+    done.focus();
   } catch (err) {
-    $('calibrate-body').innerHTML = `<p class="danger-text">${esc(err.message)}</p>`;
+    status.textContent = err.message;
+  } finally {
+    buttons.forEach((b) => { b.disabled = b.dataset.saved === 'true'; });
   }
 }
 
-async function openCalibrationDialog() {
-  $('calibrate-dialog-meta').textContent = 'Extracting native 1:1 crop and shadow-lift frames…';
-  $('calibrate-body').innerHTML = '<p class="note">Please wait…</p>';
-  if (!$('calibrate-dialog').open) $('calibrate-dialog').showModal();
+async function openEyeSlider() {
+  forgetEyeClips();
+  const { opened } = eye;
+  $('calibrate-dialog-title').textContent = 'Getting your clips ready';
+  $('calibrate-dialog-meta').textContent = '';
+  $('calibrate-body').innerHTML = '<p role="status">Lining up the same few seconds at each tested size. 4K footage can take half a minute.</p>';
+  $('calibrate-dialog').showModal();
   try {
-    const prep = await apiPost('/api/bench/calibrate-prepare', { run_dir: state.activeRunDir });
-    calState.session = prep;
-    calState.index = 0;
-    calState.verdicts = {};
-    calState.view = 'crop';
-    calState.grade = 'normal';
-    calState.wipe = 50;
-    calState.showOriginal = false;
-    renderCalibrationStep();
+    const session = await apiPost('/api/bench/calibrate-prepare', { run_dir: state.activeRunDir });
+    if (opened !== eye.opened) return;
+    eye.session = session;
+    eye.stop = session.stops.length - 1;
+    eye.view = 'normal';
+    renderEyeSlider();
+    $('eye-range').focus();
   } catch (err) {
+    if (opened !== eye.opened) return;
+    $('calibrate-dialog-title').textContent = 'The clips could not be made';
     $('calibrate-body').innerHTML = `<p class="danger-text">${esc(err.message)}</p>`;
   }
 }
 
-$('open-calibrate-btn').addEventListener('click', openCalibrationDialog);
+$('open-calibrate-btn').addEventListener('click', openEyeSlider);
 $('calibrate-close-btn').addEventListener('click', () => $('calibrate-dialog').close());
-$('calibrate-dialog').addEventListener('keydown', (e) => {
-  if (e.code === 'Space' && calState.session && $('cal-stage') && e.target.tagName !== 'BUTTON') {
-    e.preventDefault();
-    calState.showOriginal = !calState.showOriginal;
-    renderCalibrationStep();
-  }
-});
+$('calibrate-dialog').addEventListener('close', forgetEyeClips);
 
 // Workspace 2: Preset Library.
 async function refreshLibrary() {

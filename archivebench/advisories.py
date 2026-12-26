@@ -272,7 +272,7 @@ def color_and_vfr_advisories(clips: list[dict[str, Any]]) -> list[dict[str, str]
                 "color",
                 "HDR or Log footage detected",
                 "Browser comparison stills are 8-bit sRGB previews and cannot show full Log/HDR highlight or shadow grading latitude.",
-                "Use the Shadow-Lift toggle during Blind Eye Calibration and grade one archived clip with your real LUT before deleting originals.",
+                "Grade one archived clip with your real LUT before deleting originals.",
             )
         )
     if has_vfr:

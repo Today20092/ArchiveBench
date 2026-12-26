@@ -237,6 +237,35 @@ def test_default_progressive_encoders_skips_slow_research_codecs():
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        (
+            ["hevc_nvenc", "av1_nvenc", "h264_nvenc", "hevc_qsv"],
+            ["hevc_nvenc", "libx265", "libsvtav1", "libx264"],
+        ),
+        # Nothing on the GPU can encode it: only the CPU encoders are left.
+        (["av1_nvenc", "h264_nvenc", "hevc_qsv"], ["libx265", "libsvtav1", "libx264"]),
+    ],
+)
+def test_hardware_matrix_defaults_to_encoders_that_support_match_source(
+    tmp_path, monkeypatch, configured, expected
+):
+    hardware = {
+        "platform": "test",
+        "cpu": "AMD Ryzen",
+        "logical_cpus": 16,
+        "libvmaf": True,
+        "configured": [*configured, "libx264", "libsvtav1", "libx265"],
+        "devices": [{"name": "NVIDIA GeForce RTX 3070 Ti", "vendor": "NVIDIA"}],
+        "inventory_errors": [],
+    }
+    monkeypatch.setattr("archivebench.progressive.inventory", lambda *_: hardware)
+    clip = _make_clip(tmp_path / "cam420.mkv", pix_fmt="yuv420p10le", seconds=1.0)
+    assert hardware_matrix([clip])["default_encoders"] == expected
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
 def test_progressive_upgrade_preserves_existing_sample_starts(tmp_path, monkeypatch, capsys):
     clip = _make_clip(tmp_path / "source.mkv", pix_fmt="yuv420p", seconds=3.0)
     run_dir = tmp_path / "upgrade-run"

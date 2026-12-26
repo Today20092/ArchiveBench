@@ -547,7 +547,7 @@ def main() -> None:
     pack.add_argument("--overwrite", action="store_true")
     cal = commands.add_parser(
         "calibrate",
-        help="Prepare Blind Eye Calibration stills or apply a personal VMAF floor",
+        help="Prepare the quality slider's moving clips or apply a personal VMAF floor",
         epilog="example: archivebench --json calibrate apply runs/quick/results.json --floor 90 --save-profile",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

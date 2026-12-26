@@ -105,6 +105,17 @@ try {
   await page.evaluate(() => window.scrollTo(0, 0));
   await shot('desktop-dark-matrix.png');
 
+  // Only encoders that can encode the Match source lane start ticked.
+  const tickedStatuses = await page.locator('[data-enc-toggle]:checked').evaluateAll((inputs) =>
+    inputs.map((input) => {
+      const enc = input.dataset.encToggle;
+      const cell = document.querySelector(`[data-cell-lane="match-source"][data-cell-enc="${enc}"]`);
+      return `${enc}: ${cell.dataset.cellStatus}`;
+    }),
+  );
+  assert.ok(tickedStatuses.length > 0, 'Some encoders start ticked');
+  assert.deepEqual(tickedStatuses.filter((s) => !/: (verified|candidate)$/.test(s)), []);
+
   // Verify matrix filter toggles cleanly (show all -> hide unsupported/unprobed), then keep only libx264 checked.
   await page.locator('#matrix-filter-btn').click();
   await page.locator('#matrix-filter-btn').click();
@@ -149,7 +160,7 @@ try {
   await page.click('#save-pack-btn');
   await page.waitForFunction(() => document.getElementById('toast')?.textContent.includes('Saved '));
 
-  // Verify Pareto knee callout, quality floor slider, and Blind A/B Eye Calibration dialog.
+  // Verify Pareto knee callout, quality floor slider, and the slider with moving clips.
   await page.waitForSelector('#pareto-knee-callout:not([hidden])');
   await page.waitForSelector('#floor-bar:not([hidden])');
   await page.locator('#quality-floor-range').fill('90');
@@ -160,30 +171,33 @@ try {
 
   await page.click('#open-calibrate-btn');
   await page.waitForSelector('#calibrate-dialog[open]');
-  await page.waitForSelector('#cal-stage img', { timeout: 30000 });
-  await page.waitForFunction(() => {
-    const imgs = [...document.querySelectorAll('#cal-stage img')];
-    return imgs.length === 2 && imgs.every((img) => img.complete && img.naturalWidth > 0);
-  });
-  const blindText = await page.locator('#calibrate-body').textContent();
-  assert.equal(/VMAF/i.test(blindText || ''), false, 'Blind stage must not leak VMAF scores');
-  await page.click('[data-cal-grade="push"]');
-  await page.click('[data-cal-view="full"]');
-  await page.click('[data-cal-view="crop"]');
-  await page.click('#cal-blink-btn');
-  await page.click('#cal-blink-btn');
-  // Complete verdicts until reveal table appears.
-  for (let i = 0; i < 6; i += 1) {
-    const okBtn = page.locator('#cal-ok-btn');
-    if (await okBtn.count()) {
-      await okBtn.click();
-      await page.waitForTimeout(150);
-    } else {
-      break;
-    }
-  }
-  await page.waitForSelector('.cal-floor-box', { timeout: 30000 });
-  await page.click('#cal-done-btn');
+  await page.waitForFunction(() => document.getElementById('eye-video')?.readyState >= 3, null, { timeout: 30000 });
+  assert.equal(await page.locator('#eye-tag').textContent(), 'Original', 'The slider starts on the original');
+  const lastStop = Number(await page.locator('#eye-range').getAttribute('max'));
+  assert.ok(lastStop >= 1, 'The slider offers at least one tested setting');
+  const eyePlace = () => page.locator('#eye-video').evaluate((video) => video.style.transform);
+  const originalPlace = await eyePlace();
+  await page.keyboard.press('ArrowLeft');
+  const testedName = await page.locator('#eye-tag').textContent();
+  assert.match(testedName, /smaller$|^Size \d of \d$/);
+  assert.match(await page.locator('#eye-range').getAttribute('aria-valuetext'), /GB per hour$/);
+  assert.notEqual(await eyePlace(), originalPlace, 'Moving the slider shows another picture');
+  await page.locator('#eye-hold-btn').focus();
+  await page.keyboard.down('Space');
+  assert.equal(await page.locator('#eye-tag').textContent(), 'Original');
+  assert.equal(await eyePlace(), originalPlace);
+  await page.keyboard.up('Space');
+  assert.equal(await page.locator('#eye-tag').textContent(), testedName);
+  await page.click('#eye-zoom-btn');
+  await page.waitForSelector('#eye-zoom-btn[aria-pressed="true"]:not([disabled])');
+  await page.waitForFunction(() => document.getElementById('eye-play-btn').textContent === 'Pause');
+  await page.click('#eye-play-btn');
+  await page.waitForFunction(() => document.getElementById('eye-video').paused);
+  await page.click('#eye-ok-btn');
+  await page.click('[data-eye-purpose="keep"]');
+  await page.waitForSelector('#eye-done-btn:not([hidden])', { timeout: 30000 });
+  assert.match(await page.locator('#eye-saved').textContent(), /Footage to keep/);
+  await page.click('#eye-done-btn');
   await page.waitForFunction(() => !document.getElementById('calibrate-dialog').open);
 
   // Light theme check + screenshot.

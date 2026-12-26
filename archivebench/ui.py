@@ -283,9 +283,7 @@ def _allowed_run_asset(run_dir: Path, rel: str) -> Path:
         or rel in ("report.html", "trials.csv", "summary.md")
         or bool(re.fullmatch(r"sample-\d+/original\.jpg", rel))
         or bool(re.fullmatch(r"[a-z0-9-]+/sample-\d+/[a-z0-9_.-]+/preview\.jpg", rel))
-        or bool(
-            re.fullmatch(r"calibration/[0-9a-f]{12}/(?:original|t\d+)-(?:full|crop|push)\.png", rel)
-        )
+        or bool(re.fullmatch(r"calibration/[0-9a-f]{12}/(?:normal|zoom)\.mp4", rel))
     )
     if not allowed:
         raise ValueError("Asset path not permitted")
@@ -698,38 +696,11 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
 
             if path == "/api/bench/calibrate-prepare":
                 run_dir = self._run_dir(body)
-                seed = int(body["seed"]) if body.get("seed") is not None else None
-                prep = prepare_eye_calibration(run_dir, seed=seed)
+                prep = prepare_eye_calibration(run_dir)
                 run_id = state.register_run(run_dir)
-                items = []
-                for item in prep["items"]:
-                    items.append(
-                        {
-                            "token": item["token"],
-                            "blind_label": item["blind_label"],
-                            "frame_index": item["frame_index"],
-                            "seconds": item["seconds"],
-                            "original": {
-                                k: f"/api/run-asset?run={run_id}&path={v}"
-                                for k, v in item["original"].items()
-                            },
-                            "candidate": {
-                                k: f"/api/run-asset?run={run_id}&path={v}"
-                                for k, v in item["candidate"].items()
-                            },
-                        }
-                    )
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "run_id": run_id,
-                        "session_id": prep["session_id"],
-                        "frame_index": prep["frame_index"],
-                        "seconds": prep["seconds"],
-                        "items": items,
-                        "note": prep["note"],
-                    },
-                )
+                for view in prep["views"].values():
+                    view["url"] = f"/api/run-asset?run={run_id}&path={view['path']}"
+                self._send_json(HTTPStatus.OK, {**prep, "run_id": run_id})
                 return
 
             if path == "/api/bench/calibrate-submit":
@@ -737,7 +708,9 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 cal = submit_eye_calibration(
                     run_dir,
                     str(body["session_id"]),
-                    dict(body.get("verdicts") or {}),
+                    str(body["stop"]),
+                    str(body["purpose"]),
+                    state.preset_dir,
                     save_profile=bool(body.get("save_profile", True)),
                 )
                 updated = json.loads(
@@ -750,7 +723,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     {
                         "type": "bench_updated",
                         "run_id": run_id,
-                        "preset_pack": cal.get("preset_pack"),
+                        "preset_pack": cal["preset_pack"],
                     }
                 )
                 self._send_json(
@@ -759,6 +732,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         **cal,
                         "run_id": run_id,
                         "result": _sanitize_result_for_ui(updated, run_id),
+                        "library": _list_presets(state),
                     },
                 )
                 return
