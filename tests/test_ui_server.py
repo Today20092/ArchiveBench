@@ -180,7 +180,7 @@ def test_end_to_end_bench_save_archive_and_cleanup_gates(live_server, monkeypatc
     assert status == 200 and len(save_resp["saved"]) == 1
     preset_path = save_resp["saved"][0]["path"]
 
-    # Test /api/bench/pack-floor, calibrate-prepare (blind), and calibrate-submit.
+    # Test /api/bench/pack-floor, calibrate-prepare, and calibrate-submit.
     status, floor_resp = _req(
         f"{base}/api/bench/pack-floor",
         method="POST",
@@ -189,32 +189,35 @@ def test_end_to_end_bench_save_archive_and_cleanup_gates(live_server, monkeypatc
     )
     assert status == 200 and floor_resp["quality_floor"] == 90.0
     status, cal_prep = _req(
-        f"{base}/api/bench/calibrate-prepare",
+        f"{base}/api/bench/calibrate-prepare", method="POST", body={}, token=tok
+    )
+    assert status == 200 and cal_prep["stops"][-1]["id"] == "original"
+    # The clips are served; the session file beside them is not.
+    for view in cal_prep["views"].values():
+        with urllib.request.urlopen(f"{base}{view['url']}", timeout=10) as clip_resp:
+            assert clip_resp.headers["Content-Type"] == "video/mp4"
+            assert clip_resp.read(8)[4:] == b"ftyp"
+    blocked, _ = _req(
+        f"{base}/api/run-asset?run={cal_prep['run_id']}&path=calibration/{cal_prep['session_id']}/stops.json"
+    )
+    assert blocked == 400
+    choice = {"session_id": cal_prep["session_id"], "stop": "s1", "save_profile": False}
+    status, _ = _req(
+        f"{base}/api/bench/calibrate-submit",
         method="POST",
-        body={"seed": 7},
+        body={**choice, "purpose": "../keep"},
         token=tok,
     )
-    assert status == 200 and len(cal_prep["items"]) == 2
-    assert "vmaf" not in json.dumps(cal_prep).lower()
-    # Verify blind calibration PNG serves 200 while hidden key.json stays blocked (400).
-    sample_img_url = f"{base}{cal_prep['items'][0]['candidate']['crop']}"
-    with urllib.request.urlopen(sample_img_url, timeout=10) as img_resp:
-        assert img_resp.status == 200 and img_resp.read(8) == b"\x89PNG\r\n\x1a\n"
-    key_status, _ = _req(
-        f"{base}/api/run-asset?run={cal_prep['run_id']}&path=calibration/{cal_prep['session_id']}/key.json"
-    )
-    assert key_status == 400
-    verdicts = {
-        cal_prep["items"][0]["token"]: "too_soft",
-        cal_prep["items"][1]["token"]: "acceptable",
-    }
+    assert status == 400
     status, cal_sub = _req(
         f"{base}/api/bench/calibrate-submit",
         method="POST",
-        body={"session_id": cal_prep["session_id"], "verdicts": verdicts, "save_profile": False},
+        body={**choice, "purpose": "keep"},
         token=tok,
     )
     assert status == 200 and cal_sub["personal_vmaf_floor"] >= 75.0
+    assert Path(cal_sub["saved"]["path"]).parent == state.preset_dir
+    assert cal_sub["saved"]["name"] in json.dumps(cal_sub["library"])
 
     # Scan & preflight archive job.
     status, scan = _req(

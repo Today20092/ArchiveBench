@@ -709,7 +709,7 @@ def _frontier_keys(rows: list[dict[str, Any]]) -> set[tuple[str, str, str, int]]
     }
 
 
-def _aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
+def aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
     tuning_samples = [s for s in result.get("samples", []) if s.get("stage", "tuning") == "tuning"]
     sample_map = {s["id"]: s for s in tuning_samples}
     groups: dict[tuple[str, str, str, int], dict[str, dict[str, Any]]] = {}
@@ -794,7 +794,7 @@ def _aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
-def _make_slot_preset(
+def make_slot_preset(
     result: dict[str, Any], row: dict[str, Any], slot: dict[str, Any], met_tier: bool
 ) -> dict[str, Any]:
     config = result["config"]
@@ -966,7 +966,7 @@ def _select_pack_slots(
                 candidates_pool, key=lambda r: (r["encode_seconds"], r["bytes"], -r["vmaf"])
             )
 
-        preset = _make_slot_preset(result, chosen, slot, met_tier)
+        preset = make_slot_preset(result, chosen, slot, met_tier)
         orig_bps = statistics.mean(
             [s["original_bps"] for s in result.get("samples", []) if s.get("original_bps", 0) > 0]
             or [0.0]
@@ -1022,7 +1022,7 @@ def build_preset_pack(
         if quality_floor is not None
         else None
     )
-    rows = _aggregate_configs(result)
+    rows = aggregate_configs(result)
     by_variant: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         by_variant.setdefault(row["variant"], []).append(row)

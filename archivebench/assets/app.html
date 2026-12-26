@@ -430,7 +430,6 @@ dialog::backdrop { background: var(--scrim); }
 .wipe-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; background: var(--bg); overflow: hidden; border-radius: var(--radius-chip); }
 .wipe-wrap img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .wipe-wrap .wipe-orig { clip-path: inset(0 50% 0 0); }
-.wipe-wrap.show-orig .wipe-orig { clip-path: inset(0 0 0 0) !important; }
 .insight-strip {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px;
   padding: 12px 16px; border-radius: var(--radius); background: var(--surface);
@@ -444,11 +443,31 @@ dialog::backdrop { background: var(--scrim); }
 .floor-slider-row { display: flex; align-items: center; gap: 12px; }
 .floor-slider-row input[type="range"] { flex: 1 1 auto; min-width: 120px; accent-color: var(--accent); padding: 0; border: 0; background: transparent; }
 .floor-val { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-weight: 650; font-size: 14px; font-variant-numeric: tabular-nums; min-width: 64px; text-align: right; }
-.cal-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
-.cal-verdicts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.cal-verdicts button { min-height: 48px; font-size: 14px; }
-.cal-floor-box { padding: 16px; border-radius: var(--radius); background: var(--accent-soft); display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px; }
-.cal-floor-box strong { font-size: 24px; line-height: 28px; font-variant-numeric: tabular-nums; }
+.eye-stage { position: relative; overflow: hidden; margin-inline: auto; border-radius: var(--radius-chip); background: #000; }
+.eye-stage video { position: absolute; inset: 0 auto auto 0; max-width: none; object-fit: fill; }
+.eye-tag { position: absolute; top: 12px; left: 12px; padding: 4px 12px; border-radius: var(--radius-chip); background: rgb(0 0 0 / .8); color: #fff; font-size: 14px; line-height: 20px; font-weight: 600; }
+.eye-tools { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 8px; }
+.eye-tools button, .eye-purposes button, .eye-ok { min-height: 48px; font-size: 14px; }
+.eye-tools button.held, .eye-tools button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+#eye-hold-btn { touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+.eye-price { display: flex; max-width: none; align-items: baseline; justify-content: center; gap: 8px; }
+.eye-price strong { font-size: 32px; line-height: 40px; font-variant-numeric: tabular-nums; }
+#eye-range { width: 100%; min-height: 44px; }
+.eye-ends { display: flex; justify-content: space-between; font-size: 13px; line-height: 20px; color: var(--muted); }
+.eye-ok { width: 100%; font-size: 16px; }
+.eye-purposes { display: grid; gap: 8px; }
+#calibrate-dialog .subhead { flex-wrap: nowrap; align-items: flex-start; }
+@media (max-width: 480px) {
+  .eye-tools { grid-template-columns: 1fr 1fr; }
+  #eye-hold-btn { grid-column: 1 / -1; }
+}
+/* A phone on its side: keep the picture beside the slider instead of above it. */
+@media (max-height: 500px) and (min-width: 640px) {
+  #calibrate-body:has(.eye-stage) { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; align-items: start; }
+  #calibrate-body .eye-stage { grid-row: 1 / span 3; }
+  .eye-tools { grid-template-columns: 1fr 1fr; }
+  #eye-hold-btn { grid-column: 1 / -1; }
+}
 .advisory-panel {
   border-radius: var(--radius); background: var(--surface);
   outline: 1px solid var(--line); outline-offset: -1px;
@@ -647,9 +666,9 @@ dialog::backdrop { background: var(--scrim); }
                   <button id="quality-floor-apply-btn" type="button" class="small">Apply</button>
                   <button id="quality-floor-reset-btn" type="button" class="quiet small" hidden>Reset</button>
                 </div>
-                <span id="floor-savings-note" class="note">Default target is VMAF 93. Lower it to save more space, or calibrate blindly with your eyes.</span>
+                <span id="floor-savings-note" class="note">Default target is VMAF 93. Lower it to save more space, or choose with your eyes.</span>
               </div>
-              <button id="open-calibrate-btn" type="button" class="tonal">Calibrate with my eyes (30s)</button>
+              <button id="open-calibrate-btn" type="button" class="tonal">Choose with my eyes</button>
             </div>
             <div class="stack">
               <div class="subhead">
@@ -1013,13 +1032,13 @@ dialog::backdrop { background: var(--scrim); }
   </div>
 </dialog>
 
-<!-- Blind A/B Eye Calibration dialog -->
+<!-- Quality slider dialog -->
 <dialog id="calibrate-dialog" aria-labelledby="calibrate-dialog-title">
   <div class="dialog-body">
     <div class="subhead">
       <div style="min-width:0">
-        <h2 id="calibrate-dialog-title">Blind eye calibration</h2>
-        <p id="calibrate-dialog-meta" class="note">Metrics are hidden until you finish.</p>
+        <h2 id="calibrate-dialog-title">Choose with my eyes</h2>
+        <p id="calibrate-dialog-meta" class="note"></p>
       </div>
       <button id="calibrate-close-btn" type="button" class="quiet">Close</button>
     </div>

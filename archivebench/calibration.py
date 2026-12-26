@@ -1,19 +1,26 @@
-"""Blind A/B Eye Calibration, shadow-lift crop review, and personal VMAF floor profiles."""
+"""The quality slider with moving clips, and personal VMAF floor profiles."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
-import random
+import re
 import secrets
+import statistics
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 from . import core
-from .progressive import build_preset_pack
+from .progressive import (
+    aggregate_configs,
+    build_preset_pack,
+    make_slot_preset,
+    save_pack_to_library,
+)
 
 
 def _profile_file(profile_path: Path | None = None) -> Path:
@@ -71,340 +78,241 @@ def clear_eye_profile(profile_path: Path | None = None) -> bool:
     return False
 
 
-def _select_calibration_trials(
-    result: dict[str, Any],
-    tiers: tuple[float, ...],
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    tuning_samples = [s for s in result.get("samples", []) if s.get("stage", "tuning") == "tuning"]
-    if not tuning_samples:
-        raise ValueError("No tuning samples available for Eye Calibration")
-    sample = tuning_samples[0]
-    scored = [
-        t
-        for t in result.get("trials", [])
-        if t.get("stage", "tuning") == "tuning"
-        and t.get("sample") == sample["id"]
-        and t.get("vmaf") is not None
-        and math.isfinite(float(t["vmaf"]))
-        and Path(t["output"]).is_file()
+# Purposes a chosen setting can be saved for: id -> preset label.
+PURPOSES = {
+    "keep": "Footage to keep",
+    "edit": "Footage to edit again",
+    "client": "Client work",
+}
+MAX_STOPS = 5
+CLIP_SECONDS = 6
+COLUMNS = 2
+
+
+def _slider_stops(result: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """The hardest scene, and up to five tested settings on it from smallest to best picture."""
+    samples = {
+        s["id"]: s for s in result.get("samples", []) if s.get("stage", "tuning") == "tuning"
+    }
+    originals = [s["original_bps"] for s in samples.values() if s.get("original_bps", 0) > 0]
+    original_rate = statistics.mean(originals) / 8 if originals else None
+    rows = [
+        row
+        for row in aggregate_configs(result)
+        if row["complete"]
+        and row["video_bytes_per_second"]
+        and (original_rate is None or row["video_bytes_per_second"] < original_rate)
+        and all(Path(t["output"]).is_file() for t in row["trials"])
     ]
-    if len(scored) < 2:
-        raise ValueError("Need at least two VMAF-scored trials with intact files to calibrate")
-
-    chosen: list[dict[str, Any]] = []
-    used_keys: set[tuple[str, str, int]] = set()
-    used_vmafs: list[float] = []
-    for target in tiers:
-        candidates = [
-            t
-            for t in scored
-            if (t["encoder"], t.get("effort", "balanced"), int(t["quality"])) not in used_keys
+    if not rows:
+        raise ValueError("No tested setting with intact files makes this footage smaller")
+    # One output format only, so the slider changes the compression and nothing else.
+    variants = [row["variant"] for row in rows]
+    variant = "match-source" if "match-source" in variants else statistics.mode(variants)
+    frontier: list[dict[str, Any]] = []
+    for row in sorted(
+        (r for r in rows if r["variant"] == variant),
+        key=lambda r: (r["video_bytes_per_second"], -r["vmaf"]),
+    ):
+        if not frontier or row["vmaf"] > frontier[-1]["vmaf"]:
+            frontier.append(row)
+    if len(frontier) > MAX_STOPS:
+        # Spread the stops over both size and quality.
+        sizes = [math.log(r["video_bytes_per_second"]) for r in frontier]
+        scores = [r["vmaf"] for r in frontier]
+        places = [
+            (size - sizes[0]) / (sizes[-1] - sizes[0])
+            + (score - scores[0]) / (scores[-1] - scores[0])
+            for size, score in zip(sizes, scores, strict=True)
         ]
-        if not candidates:
-            break
-        # Prefer distinct VMAF points when available.
-        distinct = [
-            t for t in candidates if all(abs(float(t["vmaf"]) - v) >= 1.0 for v in used_vmafs)
+        picked = {0, len(places) - 1}
+        for i in range(1, MAX_STOPS - 1):
+            wanted = 2 * i / (MAX_STOPS - 1)
+            rest = set(range(len(places))) - picked
+            picked.add(min(rest, key=lambda place: abs(places[place] - wanted)))
+        frontier = [frontier[i] for i in sorted(picked)]
+    hardest = min(
+        samples,
+        key=lambda sid: statistics.mean(
+            t["vmaf"] for row in frontier for t in row["trials"] if t["sample"] == sid
+        ),
+    )
+    return samples[hardest], frontier
+
+
+def _even(value: float) -> int:
+    return max(2, int(value) // 2 * 2)
+
+
+def _render_stops(
+    ffmpeg: str, clips: list[Path], video: dict[str, Any], session_dir: Path, timeout: float
+) -> dict[str, dict[str, int]]:
+    """Put every stop side by side in one video, so they always play in step."""
+    width, height = int(video["width"]), int(video["height"])
+    scale = min(1.0, 1280 / width, 1280 / height, math.sqrt(1.1e6 / (width * height)))
+    tile = _even(width * scale), _even(height * scale)
+    # Zoom shows real pixels, and always at least twice as close as the normal view.
+    crop = _even(min(tile[0], width / 2)), _even(min(tile[1], height / 2))
+    fps = Fraction(video["fps"])
+    step = math.ceil(fps / 60)
+    color = "out_range=tv:out_color_matrix=bt709,format=yuv420p,setsar=1"
+    layout = "|".join(
+        f"{'w0' if i % COLUMNS else '0'}_{'+'.join(['h0'] * (i // COLUMNS)) or '0'}"
+        for i in range(len(clips))
+    )
+    stack = f"xstack=inputs={len(clips)}:layout={layout}:fill=black"
+    graph = []
+    for i in range(len(clips)):
+        graph += [
+            f"[{i}:v:0]select=not(mod(n\\,{step})),setpts=N/({fps / step}*TB),split[a{i}][b{i}]",
+            f"[a{i}]scale={tile[0]}:{tile[1]}:{color}[n{i}]",
+            f"[b{i}]scale={width}:{height},crop={crop[0]}:{crop[1]},scale={color}[z{i}]",
         ]
-        pool = distinct if distinct else candidates
-        pick = min(pool, key=lambda t: (abs(float(t["vmaf"]) - target), int(t["bytes"])))
-        chosen.append(pick)
-        used_keys.add((pick["encoder"], pick.get("effort", "balanced"), int(pick["quality"])))
-        used_vmafs.append(float(pick["vmaf"]))
-    chosen.sort(key=lambda t: float(t["vmaf"]))
-    return sample, chosen
+    for name in ("n", "z"):
+        graph.append("".join(f"[{name}{i}]" for i in range(len(clips))) + f"{stack}[{name}]")
+
+    views = {"normal": ("n", tile), "zoom": ("z", crop)}
+    partial = {view: session_dir / f"{view}-{secrets.token_hex(4)}.part.mp4" for view in views}
+    args = [ffmpeg, "-v", "error", "-nostdin", "-y"]
+    for clip in clips:
+        args += ["-i", str(clip)]
+    args += ["-filter_complex", ";".join(graph)]
+    for view, (name, _) in views.items():
+        args += ["-map", f"[{name}]", "-r", str(fps / step), "-t", str(CLIP_SECONDS)]
+        args += ["-c:v", "libx264", "-preset", "fast", "-crf", "14", "-pix_fmt", "yuv420p"]
+        args += ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709"]
+        args += ["-color_trc", "bt709", "-movflags", "+faststart", str(partial[view])]
+    try:
+        core.run(args, timeout=timeout)
+        for view, path in partial.items():
+            path.replace(session_dir / f"{view}.mp4")
+    finally:
+        for path in partial.values():
+            path.unlink(missing_ok=True)
+    return {view: {"width": size[0], "height": size[1]} for view, (_, size) in views.items()}
 
 
-def _pick_common_worst_frame(chosen: list[dict[str, Any]]) -> int:
-    common: set[int] | None = None
-    for trial in chosen:
-        idxs = {
-            int(f["frame_index"])
-            for f in trial.get("vmaf_frames", [])
-            if isinstance(f.get("frame_index"), int) and math.isfinite(f["vmaf"])
-        }
-        if idxs:
-            common = idxs if common is None else (common & idxs)
-    if not common:
-        return 0
-    lowest = chosen[0]
-    scored_common = [
-        f
-        for f in lowest.get("vmaf_frames", [])
-        if isinstance(f.get("frame_index"), int)
-        and int(f["frame_index"]) in common
-        and math.isfinite(f["vmaf"])
-    ]
-    if not scored_common:
-        return min(common)
-    return int(
-        min(scored_common, key=lambda f: (float(f["vmaf"]), int(f["frame_index"])))["frame_index"]
-    )
-
-
-def _extract_trio(
-    ffmpeg: str,
-    source: Path,
-    frame_index: int,
-    out_dir: Path,
-    prefix: str,
-    timeout: float,
-) -> dict[str, Path]:
-    full_path = out_dir / f"{prefix}-full.png"
-    crop_path = out_dir / f"{prefix}-crop.png"
-    push_path = out_dir / f"{prefix}-push.png"
-    crop_expr = "crop=min(iw\\,960):min(ih\\,540):(iw-min(iw\\,960))/2:(ih-min(ih\\,540))/2"
-    graph = (
-        f"[0:v]select=eq(n\\,{frame_index}),split=3[a][b][c];"
-        f"[b]{crop_expr}[bc];"
-        f"[c]{crop_expr},eq=gamma=1.8:contrast=1.25:saturation=1.35[cp]"
-    )
-    core.run(
-        [
-            ffmpeg,
-            "-v",
-            "error",
-            "-nostdin",
-            "-y",
-            "-i",
-            str(source),
-            "-filter_complex",
-            graph,
-            "-map",
-            "[a]",
-            "-frames:v",
-            "1",
-            "-fps_mode",
-            "passthrough",
-            str(full_path),
-            "-map",
-            "[bc]",
-            "-frames:v",
-            "1",
-            "-fps_mode",
-            "passthrough",
-            str(crop_path),
-            "-map",
-            "[cp]",
-            "-frames:v",
-            "1",
-            "-fps_mode",
-            "passthrough",
-            str(push_path),
-        ],
-        timeout=max(5.0, timeout),
-    )
-    return {"full": full_path, "crop": crop_path, "push": push_path}
-
-
-def prepare_eye_calibration(
-    run_dir: Path,
-    *,
-    seed: int | None = None,
-    tiers: tuple[float, ...] = (86.0, 90.0, 94.0, 97.0),
-    seconds: float = 60.0,
-) -> dict[str, Any]:
-    """Generate a blind A/B Eye Calibration set (zero VMAF/encoder details in the returned items)."""
+def prepare_eye_calibration(run_dir: Path, *, seconds: float = 300.0) -> dict[str, Any]:
+    """Make the moving clips for the quality slider; an unchanged run reuses its earlier clips."""
     root = run_dir.resolve()
     result_path = root / "results.json"
     if not result_path.is_file():
         raise ValueError("No results.json found in run directory")
     result = json.loads(result_path.read_text(encoding="utf-8"))
-    ffmpeg = result.get("config", {}).get("ffmpeg", "ffmpeg")
-    sample, chosen = _select_calibration_trials(result, tiers)
-    ref_path = root / sample["id"] / "reference.mkv"
-    if not ref_path.is_file() or core.reference_sha(ref_path) is None:
+    config = result.get("config", {})
+    sample, rows = _slider_stops(result)
+    reference = root / sample["id"] / "reference.mkv"
+    reference_sha = core.reference_sha(reference)
+    if reference_sha is None:
         raise ValueError("Sample reference clip missing or modified")
+    trials = [next(t for t in row["trials"] if t["sample"] == sample["id"]) for row in rows]
 
-    frame_index = _pick_common_worst_frame(chosen)
-    fps = Fraction(sample["video"]["fps"])
-    frame_seconds = round(float(Fraction(frame_index, 1) / fps), 2)
-
-    session_id = secrets.token_hex(6)
+    identity = json.dumps(["slider-1", reference_sha, *(t["sha256"] for t in trials)])
+    session_id = hashlib.sha256(identity.encode()).hexdigest()[:12]
     session_dir = root / "calibration" / session_id
+    session_path = session_dir / "stops.json"
+    if session_path.is_file():
+        session = json.loads(session_path.read_text(encoding="utf-8"))
+        if all((root / view["path"]).is_file() for view in session["views"].values()):
+            return session
+
     session_dir.mkdir(parents=True, exist_ok=True)
-    orig_assets = _extract_trio(ffmpeg, ref_path, frame_index, session_dir, "original", seconds)
-
-    rng = random.Random(seed)
-    order = list(chosen)
-    rng.shuffle(order)
-
-    orig_bps = float(sample.get("original_bps") or 0.0)
-    sample_sec = float(sample.get("seconds") or 0.0)
-    key_entries: list[dict[str, Any]] = []
-    blind_items: list[dict[str, Any]] = []
-
-    for idx, trial in enumerate(order):
-        label = f"Sample {chr(ord('A') + idx)}"
-        token = f"t{idx + 1}"
-        cand_assets = _extract_trio(
-            ffmpeg,
-            Path(trial["output"]),
-            frame_index,
-            session_dir,
-            token,
-            seconds,
-        )
-        saving_pct = None
-        if orig_bps > 0 and sample_sec > 0:
-            saving_pct = round(
-                (1.0 - (float(trial["bytes"]) * 8.0 / sample_sec) / orig_bps) * 100.0,
-                1,
-            )
-        key_entries.append(
-            {
-                "token": token,
-                "blind_label": label,
-                "trial_id": trial["id"],
-                "encoder": trial["encoder"],
-                "effort": trial.get("effort", "balanced"),
-                "quality": int(trial["quality"]),
-                "vmaf": round(float(trial["vmaf"]), 2),
-                "bytes": int(trial["bytes"]),
-                "estimated_saving_percent": saving_pct,
-            }
-        )
-        # Strict blind contract: NEVER include encoder, quality, VMAF, bitrate, or trial_id here.
-        blind_items.append(
-            {
-                "token": token,
-                "blind_label": label,
-                "frame_index": frame_index,
-                "seconds": frame_seconds,
-                "original": {k: v.relative_to(root).as_posix() for k, v in orig_assets.items()},
-                "candidate": {k: v.relative_to(root).as_posix() for k, v in cand_assets.items()},
-            }
-        )
-
-    core.save(
-        session_dir / "key.json",
-        {
-            "session_id": session_id,
-            "frame_index": frame_index,
-            "seconds": frame_seconds,
-            "items": key_entries,
-        },
+    stored = core.primary(core.probe(reference, config.get("ffprobe", "ffprobe")))
+    video = {"width": stored["width"], "height": stored["height"], "fps": sample["video"]["fps"]}
+    sizes = _render_stops(
+        config.get("ffmpeg", "ffmpeg"),
+        [*(Path(t["output"]) for t in trials), reference],
+        video,
+        session_dir,
+        seconds,
     )
-    return {
+    original_rate = float(sample.get("original_bps") or 0) / 8
+    stops = [
+        {
+            "id": f"s{i + 1}",
+            "variant": row["variant"],
+            "encoder": row["encoder"],
+            "effort": row["effort"],
+            "quality": row["quality"],
+            "vmaf": round(row["vmaf"], 2),
+            "bytes_per_second": row["video_bytes_per_second"],
+        }
+        for i, row in enumerate(rows)
+    ]
+    session = {
         "session_id": session_id,
-        "frame_index": frame_index,
-        "seconds": frame_seconds,
-        "items": blind_items,
-        "note": (
-            "Metrics are hidden during calibration. Compare the 1:1 native detail crop "
-            "and shadow-lift view, then mark whether each sample looks good enough for archiving."
-        ),
+        "scene": sample.get("label", sample["id"]),
+        "columns": COLUMNS,
+        "rows": math.ceil((len(stops) + 1) / COLUMNS),
+        "views": {
+            view: {"path": f"calibration/{session_id}/{view}.mp4", **size}
+            for view, size in sizes.items()
+        },
+        "stops": [*stops, {"id": "original", "bytes_per_second": original_rate or None}],
     }
+    core.save(session_path, session)
+    return session
 
 
 def submit_eye_calibration(
     run_dir: Path,
     session_id: str,
-    verdicts: dict[str, str],
+    stop_id: str,
+    purpose: str,
+    library_dir: Path,
     *,
     save_profile: bool = True,
     profile_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Score blind verdicts, compute a personal VMAF floor, and rebuild the Preset Pack."""
+    """Save the chosen setting as a preset and aim the Preset Pack at its quality."""
     root = run_dir.resolve()
     result_path = root / "results.json"
-    if not result_path.is_file():
-        raise ValueError("No results.json found in run directory")
-    if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
+    if not re.fullmatch(r"[0-9a-f]{12}", session_id):
         raise ValueError("Invalid calibration session id")
-    key_path = root / "calibration" / session_id / "key.json"
-    if not key_path.is_file():
+    if purpose not in PURPOSES:
+        raise ValueError(f"Purpose must be one of: {', '.join(PURPOSES)}")
+    session_path = root / "calibration" / session_id / "stops.json"
+    if not session_path.is_file():
         raise ValueError("Calibration session not found")
-
-    key_data = json.loads(key_path.read_text(encoding="utf-8"))
-    items = list(key_data["items"])
-    normalized: dict[str, str] = {}
-    for item in items:
-        tok = item["token"]
-        raw = str(verdicts.get(tok, "")).strip().lower()
-        if raw == "reject":
-            raw = "too_soft"
-        if raw not in ("acceptable", "too_soft"):
-            raise ValueError(f"Verdict for {item['blind_label']} must be acceptable or too_soft")
-        normalized[tok] = raw
-
-    revealed = sorted(
-        [{**item, "verdict": normalized[item["token"]]} for item in items],
-        key=lambda x: float(x["vmaf"]),
-    )
-    acceptable = [r for r in revealed if r["verdict"] == "acceptable"]
-    too_soft = [r for r in revealed if r["verdict"] == "too_soft"]
-
-    if acceptable and not too_soft:
-        raw_floor = float(min(r["vmaf"] for r in acceptable))
-        floor_note = "Every shown sample looked acceptable; your floor was anchored at the lowest tested quality."
-    elif too_soft and not acceptable:
-        raw_floor = min(98.5, float(max(r["vmaf"] for r in too_soft)) + 1.5)
-        floor_note = "Every shown sample showed visible loss; consider higher quality or keeping camera originals."
-    else:
-        highest_bad = max(float(r["vmaf"]) for r in too_soft)
-        above_bad = [float(r["vmaf"]) for r in acceptable if float(r["vmaf"]) > highest_bad]
-        raw_floor = min(above_bad) if above_bad else min(98.5, highest_bad + 1.5)
-        floor_note = (
-            "Set to the lowest acceptable sample above every sample where you spotted visible loss."
-        )
-
-    personal_floor = round(max(75.0, min(99.0, raw_floor)) * 2.0) / 2.0
+    stops = json.loads(session_path.read_text(encoding="utf-8"))["stops"]
+    stop = next((s for s in stops if s["id"] == stop_id and s["id"] != "original"), None)
+    if stop is None:
+        raise ValueError("Choose one of the tested settings")
 
     with core.locked(root):
         result = json.loads(result_path.read_text(encoding="utf-8"))
-        default_pack = build_preset_pack(result, quality_floor=None)
-        personal_pack = build_preset_pack(result, quality_floor=personal_floor)
-        default_bal = next(
-            (s for s in default_pack.get("slots", []) if s["id"] == "balanced"), None
+        keys = ("variant", "encoder", "effort", "quality")
+        row = next(
+            (r for r in aggregate_configs(result) if all(r[k] == stop[k] for k in keys)), None
         )
-        personal_bal = next(
-            (s for s in personal_pack.get("slots", []) if s["id"] == "balanced"), None
-        )
-        extra_saving_pct = None
-        if (
-            default_bal
-            and personal_bal
-            and default_bal.get("bytes", 0) > 0
-            and personal_bal.get("bytes", 0) > 0
-        ):
-            extra_saving_pct = round(
-                (1.0 - float(personal_bal["bytes"]) / float(default_bal["bytes"])) * 100.0,
-                1,
-            )
+        if row is None:
+            raise ValueError("That setting is no longer in this run; open the slider again")
+        # Round down, so the floor never excludes the setting that was just accepted.
+        floor = max(75.0, min(99.0, math.floor(row["vmaf"] * 2) / 2))
+        slot = {"id": purpose, "label": PURPOSES[purpose], "target_vmaf": floor}
+        preset = make_slot_preset(result, row, slot, row["vmaf"] >= floor)
+        saved = save_pack_to_library({"slots": [{**row, **slot, "preset": preset}]}, library_dir)
+        pack = build_preset_pack(result, quality_floor=floor)
         summary = {
             "session_id": session_id,
-            "personal_vmaf_floor": personal_floor,
-            "default_vmaf_floor": 93.0,
-            "extra_saving_vs_default_pct": extra_saving_pct,
-            "note": floor_note,
-            "revealed": revealed,
+            "personal_vmaf_floor": floor,
+            "purpose": purpose,
+            "choice": stop,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         result["eye_calibration"] = summary
-        result["preset_pack"] = personal_pack
-        result["pareto_analysis"] = personal_pack.get("pareto_analysis")
+        result["preset_pack"] = pack
+        result["pareto_analysis"] = pack.get("pareto_analysis")
         core.save(result_path, result)
         from .report import write_report
 
         write_report(result, root)
 
-    profile = (
+    if save_profile:
         save_eye_profile(
-            personal_floor,
-            source_run=str(root),
-            note=floor_note,
-            profile_path=profile_path,
+            floor, source_run=str(root), note=preset["name"], profile_path=profile_path
         )
-        if save_profile
-        else load_eye_profile(profile_path)
-    )
-    return {
-        **summary,
-        "profile": profile,
-        "preset_pack": personal_pack,
-        "pareto_analysis": personal_pack.get("pareto_analysis"),
-    }
+    return {**summary, "saved": saved[0], "preset_pack": pack}
 
 
 def apply_quality_floor(
