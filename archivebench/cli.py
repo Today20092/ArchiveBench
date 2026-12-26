@@ -27,6 +27,7 @@ from .jobs import create_job, discover_job, plan_report, resume_destination, run
 from .selection import selected_job
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
+from . import recovery as archive_recovery
 from .hardware_limits import check_capability, LAYOUTS
 
 
@@ -251,6 +252,7 @@ EXAMPLES = {
     "preset": "archivebench preset list",
     "job": "archivebench --json job inspect D:/Jobs/project.json",
     "review": "archivebench review inspect --results runs/my-test/results.json",
+    "recovery": "archivebench --json recovery history D:/Recovery",
     "acceptance": "archivebench acceptance inspect --output E:/Archive",
     "matrix": "archivebench --json matrix D:/Footage/clip.mov",
     "scenes": "archivebench --json scenes D:/Footage/clip.mov --count 3",
@@ -661,6 +663,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     review.add_argument("--objections", default="", help="Comma-separated sample-relative seconds")
     review.add_argument("--note", default="", help="record: the user's reason")
+    recover = commands.add_parser("recovery", help="Export, recheck or search portable inventories")
+    actions = recover.add_subparsers(dest="operation", required=True, help="Inventory action")
+    export = actions.add_parser("export", help="Create a new recovery folder beside your archives")
+    export.add_argument("archive", type=Path)
+    export.add_argument("bundle", type=Path)
+    export.add_argument("--project", required=True)
+    export.add_argument("--assets-from", type=Path, help="Root for explicitly listed companions")
+    export.add_argument(
+        "--asset", action="append", default=[], help="One relative file, repeatable"
+    )
+    check = actions.add_parser("check", help="Check inventoried files on this or another drive")
+    check.add_argument("bundle", type=Path)
+    check.add_argument("archive", type=Path)
+    history = actions.add_parser(
+        "history", help="Search recovery folders directly under a directory"
+    )
+    history.add_argument("directory", type=Path)
+    history.add_argument("--search", default="")
     acceptance = commands.add_parser(
         "acceptance", help="Inspect job mapping or record review/quality-tradeoff acceptance"
     )
@@ -1006,7 +1026,19 @@ def main() -> None:
 
 def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
     try:
-        if args.command == "acceptance":
+        if args.command == "recovery":
+            if args.operation == "export":
+                result = archive_recovery.export_inventory(
+                    args.archive, args.bundle, args.project, args.assets_from, args.asset
+                )
+            elif args.operation == "check":
+                result = archive_recovery.recheck(args.bundle, args.archive)
+            else:
+                result = archive_recovery.history(args.directory, args.search)
+            emit(result)
+            if result.get("ok") is False:
+                raise SystemExit(1)
+        elif args.command == "acceptance":
             value = (
                 inspect_acceptance(args.output)
                 if args.operation == "inspect"
