@@ -10,6 +10,51 @@ test('fixed comparison exports starting presets without invented validation',()=
  assert.equal(settings.evidence_status,'measured starting point');
  assert.deepEqual(recommendations([row],0),[]);
 });
+
+function effortRun() {
+  const key = {variant:'source',encoder:'libx265',quality:24};
+  const trial = {...key,bytes:100,encode_seconds:1,sample:'sample-1',vmaf:96};
+  const validation = {...trial,stage:'validation',sample:'validation-1'};
+  return {
+    config:{strategy:'progressive',samples:[{}],validation_samples:[{}]},
+    samples:[{id:'sample-1',seconds:1},{id:'validation-1',stage:'validation',seconds:1}],
+    trials:[{...trial,effort:'compact'},{...trial,effort:'fast'},
+      {...validation,effort:'compact',vmaf:88.5},{...validation,effort:'fast',vmaf:89}],
+    validation_required:1,
+    validation_shortlist:[{...key,effort:'compact',targets:[88]},{...key,effort:'fast',targets:[90]}],
+  };
+}
+
+test('holdouts, failures and exports stay with their effort and active floor',()=>{
+  const result=effortRun();
+  const [compact,fast]=configurations(result);
+  assert.deepEqual(recommendations([compact,fast],88),[compact]);
+  assert.equal(fast.validation_vmaf,89);
+  assert.equal(fast.validation_coverage,1);
+  assert.equal(archiveSettings(result,fast).validation_target,90);
+  assert.equal(archiveSettings(result,fast).validated,false);
+  assert.equal(archivePreset(result,compact,90).settings.validated,false);
+  assert.equal(archiveSettings(result,compact,90).validation_target,90);
+  assert.equal(configurations(result,null,'',90)[0].evidence_status,'failed');
+  result.samples[1].id = 'wrong';
+  assert.equal(archiveSettings(result,compact).validated,false);
+  result.samples[1].id = 'validation-1';
+  result.skipped=[{...result.trials[3],terminal:true}];
+  assert.equal(archiveSettings(result,compact).validated,true);
+});
+
+test('exact distinct section IDs and finite scores are required',()=>{
+  for(const index of [0,2]) {
+    for(const change of [{sample:'wrong'},{vmaf:null},{vmaf:Infinity},{vmaf:NaN},'duplicate']) {
+      const result=effortRun();
+      if(change==='duplicate') result.trials.push({...result.trials[index]});
+      else Object.assign(result.trials[index],change);
+      assert.equal(archiveSettings(result,result.trials[0]).validated,false);
+      assert.deepEqual(recommendations(configurations(result),88),[]);
+    }
+  }
+});
+
 test('portable preset exports historical scope without private paths or new validation',()=>{
  const result=collection();result.environment={cpu:'test CPU',private_path:'C:/private'};result.trials[0].preset_encoder_options=['-c:v','libx265','-preset','medium','-crf','24','-pix_fmt','yuv420p'];
  result.samples[0].video={width:1920,height:1080,pix_fmt:'yuv420p',fps:'30/1',path:'C:/private/clip.mov'};

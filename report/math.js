@@ -3,8 +3,8 @@ export function project(trial, sampleSeconds, minutes) {
   return { ...trial, gib: trial.bytes * factor / 1073741824, minutes: trial.encode_seconds * factor / 60 };
 }
 export function eligible(rows, target, lowTarget = null, maxMinutes = null) {
-  return rows.filter(row => row.complete !== false && row.vmaf >= target &&
-    (row.validation_vmaf == null || row.validation_vmaf >= target) &&
+  return rows.filter(row => row.complete !== false && Number.isFinite(row.vmaf) && row.vmaf >= target &&
+    (row.validation_vmaf == null || (Number.isFinite(row.validation_vmaf) && row.validation_vmaf >= target)) &&
     (lowTarget === null || (Number.isFinite(row.vmaf_p5) && row.vmaf_p5 >= lowTarget)) &&
     (lowTarget === null || row.validation_vmaf == null || (Number.isFinite(row.validation_vmaf_p5) && row.validation_vmaf_p5 >= lowTarget)) &&
     (maxMinutes === null || row.minutes <= maxMinutes));
@@ -21,33 +21,52 @@ export const configurationKey = row => JSON.stringify(
     : [row.variant ?? 'legacy', row.encoder, row.quality, row.resolution ?? 'original'],
 );
 export const qualityTargets = result => result.config.target_vmafs ?? [result.config.target_vmaf ?? 95];
-export function validationTarget(result, row) {
-  const candidate = result.validation_shortlist?.find(candidate => candidate.variant === (row.variant ?? 'legacy') && candidate.encoder === row.encoder && candidate.quality === row.quality);
-  return candidate?.targets?.length ? Math.min(...candidate.targets) : result.validation_target;
+const sameSetting = (a, b) => (a.variant ?? 'legacy') === (b.variant ?? 'legacy') &&
+  a.encoder === b.encoder && (a.effort ?? 'balanced') === (b.effort ?? 'balanced') && a.quality === b.quality;
+
+function evidence(result, row, floor) {
+  const config = result.config;
+  const candidates = result.validation_shortlist?.filter(item => sameSetting(item, row)) ?? [];
+  const [candidate] = candidates;
+  const frozen = candidate?.targets?.length ? Math.min(...candidate.targets) : result.validation_target;
+  const target = candidate && Number.isFinite(frozen) ? Math.max(frozen, floor ?? frozen) : null;
+  const matches = (result.trials ?? []).filter(trial => sameSetting(trial, row));
+  const tuning = matches.filter(trial => (trial.stage ?? 'tuning') === 'tuning');
+  const validation = matches.filter(trial => trial.stage === 'validation');
+  const required = config.validation_samples ?? [];
+  const ids = new Set(required.map((_, i) => `validation-${i + 1}`));
+  const scored = validation.filter(t => ids.has(t.sample) && Number.isFinite(t.vmaf));
+  const coverage = new Set(scored.map(t => t.sample)).size;
+  const expected = result.validation_required ?? 0;
+  const progressive = config.strategy === 'progressive';
+  const failures = (result.skipped ?? []).filter(f => ['tuning','validation'].includes(f.stage) && sameSetting(f, row));
+  const samples = (result.samples ?? []).filter(s => (s.stage ?? 'tuning') === 'tuning');
+  const fresh = (result.samples ?? []).filter(s => s.stage === 'validation');
+  const complete = config.samples?.length > 0 && tuning.length === config.samples.length &&
+    config.samples.every((_, i) => tuning.some(t => t.sample === `sample-${i + 1}` && Number.isFinite(t.vmaf))) &&
+    samples.length === tuning.length && tuning.every(t => samples.some(s => s.id === t.sample)) &&
+    !failures.some(f => f.stage === 'tuning');
+  let status = 'measured starting point';
+  if (config.strategy !== 'fixed') {
+    if (!progressive && !candidate) status = 'provisional';
+    else if (failures.some(f => f.terminal)) status = 'failed';
+    else if (progressive && (!complete || failures.length)) status = 'incomplete';
+    else if (!candidate) status = progressive && !expected && config.depth !== 'thorough' ? 'measured starting point' : 'provisional';
+    else if (!complete || candidates.length !== 1 || !Number.isFinite(target) || !expected ||
+      ids.size !== expected || validation.length !== expected || coverage !== expected ||
+      (progressive && (fresh.length !== expected || ![...ids].every(id => fresh.some(s => s.id === id))))) status = 'incomplete';
+    else status = [...tuning, ...validation].some(t => t.vmaf < target) ? 'failed' : 'validated';
+  }
+  return {
+    tuning_complete: complete, evidence_status: status,
+    validation_target: progressive ? target : candidate ? frozen ?? null : null,
+    validation_coverage: coverage, validation_expected: expected,
+    validation_vmaf: scored.length ? Math.min(...scored.map(t => t.vmaf)) : null,
+    validation_vmaf_p5: scored.length && scored.every(t => Number.isFinite(t.vmaf_p5)) ? Math.min(...scored.map(t => t.vmaf_p5)) : null,
+  };
 }
 
-export function evidenceStatus(result, row) {
-  if (result.config.strategy === 'fixed') return 'measured starting point';
-  const effort = row.effort ?? 'balanced';
-  const selected = result.validation_shortlist?.some(candidate =>
-    candidate.variant === (row.variant ?? 'legacy') &&
-    candidate.encoder === row.encoder &&
-    (candidate.effort ?? 'balanced') === effort &&
-    candidate.quality === row.quality,
-  );
-  if (!selected) return result.config.strategy === 'progressive' ? 'measured starting point' : 'provisional';
-  const required = result.config.validation_samples ?? [];
-  const tuning = result.trials.filter(trial => (trial.stage ?? 'tuning') === 'tuning' && (trial.variant ?? 'legacy') === (row.variant ?? 'legacy') && trial.encoder === row.encoder && (trial.effort ?? 'balanced') === effort && trial.quality === row.quality);
-  const evidence = result.trials.filter(trial => trial.stage === 'validation' && trial.variant === row.variant && trial.encoder === row.encoder && (trial.effort ?? 'balanced') === effort && trial.quality === row.quality);
-  if (result.skipped?.some(failure => failure.stage === 'validation' && failure.variant === row.variant && failure.encoder === row.encoder && failure.quality === row.quality && failure.terminal)) return 'failed';
-  const target = validationTarget(result, row);
-  if (evidence.some(trial => trial.vmaf < target)) return 'failed';
-  if (tuning.some(trial => trial.vmaf < target)) return 'failed';
-  if (!result.config.samples.every((_, i) => tuning.some(trial => trial.sample === `sample-${i + 1}`)) || required.length !== result.validation_required || required.length === 0 || !required.every((_, i) => evidence.some(trial => trial.sample === `validation-${i + 1}`))) return 'incomplete';
-  return 'validated';
-}
-
-export function configurations(result, minutes = null, sampleId = '') {
+export function configurations(result, minutes = null, sampleId = '', floor = null) {
   const tuningSamples = result.samples.filter(sample => (sample.stage ?? 'tuning') === 'tuning');
   const samples = sampleId ? tuningSamples.filter(sample => sample.id === sampleId) : tuningSamples;
   const groups = new Map();
@@ -63,19 +82,15 @@ export function configurations(result, minutes = null, sampleId = '') {
     const trials = [...group.values()];
     const seconds = samples.filter(sample => group.has(sample.id)).reduce((sum, sample) => sum + sample.seconds, 0);
     const weakest = [...trials].sort((a,b) => a.vmaf - b.vmaf)[0];
-    const total = {...trials[0], id, trials, complete: trials.length === expected, coverage: trials.length, expected,
+    const total = {...trials[0], id, trials, complete: trials.length === expected && trials.every(t => Number.isFinite(t.vmaf)), coverage: trials.length, expected,
       weakest_sample: weakest.sample, evidence_status:'provisional',
       bytes: trials.reduce((sum, trial) => sum + trial.bytes, 0),
       encode_seconds: trials.reduce((sum, trial) => sum + trial.encode_seconds, 0),
-      vmaf: Math.min(...trials.map(trial => trial.vmaf)),
+      vmaf: trials.every(t => Number.isFinite(t.vmaf)) ? Math.min(...trials.map(t => t.vmaf)) : null,
       vmaf_p5: trials.every(trial => Number.isFinite(trial.vmaf_p5)) ? Math.min(...trials.map(trial => trial.vmaf_p5)) : null,
       ssim: trials.every(trial => Number.isFinite(trial.ssim)) ? Math.min(...trials.map(trial => trial.ssim)) : null};
-    total.evidence_status = evidenceStatus(result, total);
-    const validation = result.trials.filter(trial => trial.stage === 'validation' && trial.variant === total.variant && trial.encoder === total.encoder && trial.quality === total.quality);
-    total.validation_coverage = validation.length;
-    total.validation_expected = result.validation_required ?? 0;
-    total.validation_vmaf = validation.length ? Math.min(...validation.map(trial => trial.vmaf)) : null;
-    total.validation_vmaf_p5 = validation.length && validation.every(trial => Number.isFinite(trial.vmaf_p5)) ? Math.min(...validation.map(trial => trial.vmaf_p5)) : null;
+    Object.assign(total, evidence(result, total, floor));
+    if (!sampleId && result.config.strategy === 'progressive') total.complete = total.tuning_complete;
     const sources = new Map();
     for (const sample of samples) {
       if (!group.has(sample.id)) continue;
@@ -115,10 +130,10 @@ export function pareto(rows, dimensions) {
     dimensions.every(([key, direction]) => direction * other[key] <= direction * row[key]) &&
     dimensions.some(([key, direction]) => direction * other[key] < direction * row[key])));
 }
-export function archiveSettings(result, trial) {
+export function archiveSettings(result, trial, floor = null) {
   const config = result.config;
   const variant = config.variants?.find(variant => variant.id === trial.variant) ?? config;
-  const validation = (result.trials ?? []).filter(row => row.stage === 'validation' && row.variant === trial.variant && row.encoder === trial.encoder && row.quality === trial.quality);
+  const checks = evidence(result, trial, floor);
   return {version:2,type:'archive-settings',encoder:trial.encoder,quality:trial.quality,
     ...(trial.effort && trial.effort !== 'balanced' ? {effort: trial.effort} : {}),
     pixel_format:variant.pixel_format === 'source' ? 'source' : trial.pixel_format,
@@ -129,13 +144,14 @@ export function archiveSettings(result, trial) {
     drop_audio_tracks:config.drop_audio_tracks ?? [],audio_kbps_per_channel:config.audio_kbps_per_channel ?? 192,
     subtitles:config.subtitles ?? 'copy',attachments:config.attachments ?? 'copy',metadata:config.metadata ?? 'copy',
     benchmark_identity:result.identity,source_sample:trial.sample,vmaf:trial.vmaf,
-    evidence_status:evidenceStatus(result, trial),evidence_scope:validation.length ? 'tuning and validation' : 'tuning',validated:evidenceStatus(result, trial) === 'validated',
-    validation_target:validationTarget(result, trial) ?? null,validation_coverage:validation.length,validation_expected:result.validation_required ?? 0,
-    validation_vmaf:validation.length ? Math.min(...validation.map(row => row.vmaf)) : null};
+    evidence_status: checks.evidence_status, evidence_scope: checks.validation_coverage ? 'tuning and validation' : 'tuning',
+    validated: checks.evidence_status === 'validated', validation_target: checks.validation_target,
+    validation_coverage: checks.validation_coverage, validation_expected: checks.validation_expected,
+    validation_vmaf: checks.validation_vmaf};
 }
 
-export function archivePreset(result, trial) {
-  const settings = archiveSettings(result, trial);
+export function archivePreset(result, trial, floor = null) {
+  const settings = archiveSettings(result, trial, floor);
   const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
   const samples = result.samples.filter(sample => (sample.stage ?? 'tuning') === 'tuning');
   const hardware = trial.encoder.startsWith('lib') ? 'CPU' : trial.encoder.split('_').at(-1).toUpperCase();

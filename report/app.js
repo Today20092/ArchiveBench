@@ -3,7 +3,7 @@ import { tooltip } from '@tanstack/charts/tooltip';
 import { portal } from '@tanstack/charts/tooltip/portal';
 import { scaleLinear } from '@tanstack/charts/scales/linear';
 import { scaleBand } from '@tanstack/charts/scales/band';
-import { configurations, eligible, recommendations, durationText, pareto, archiveSettings, archivePreset, tradeoff, qualityTargets, validationTarget } from './math.js';
+import { configurations, eligible, recommendations, durationText, pareto, archiveSettings, archivePreset, tradeoff, qualityTargets } from './math.js';
 import { evidenceTrials, renderStills } from './stills.js';
 import { pairedPlayback, safeAssetPath } from './playback.js';
 
@@ -21,11 +21,11 @@ const category = name => $('color-mode').value === 'hardware' ? hardware(name) :
 const seriesColor = category => getComputedStyle(document.documentElement).getPropertyValue(`--series-${category.toLowerCase().replace('.', '')}`).trim();
 const color = name => seriesColor(category(name));
 const codecColor = name => seriesColor(codec(name));
-const qualityLabel = row => `${row.encoder.endsWith('_nvenc') ? 'CQ' : row.encoder === 'librav1e' || /_(amf|vaapi)$/.test(row.encoder) ? 'QP' : row.encoder.endsWith('_qsv') ? 'ICQ' : row.encoder.endsWith('_videotoolbox') ? 'q:v' : 'CRF'} ${row.quality}`;
+const qualityLabel = row => `${row.encoder.endsWith('_nvenc') ? 'CQ' : row.encoder === 'librav1e' || /_(amf|vaapi)$/.test(row.encoder) ? 'QP' : row.encoder.endsWith('_qsv') ? 'ICQ' : row.encoder.endsWith('_videotoolbox') ? 'q:v' : 'CRF'} ${row.quality}${row.effort ? ` · ${row.effort}` : ''}`;
 const qualityName = row => qualityLabel(row).replace(/^CRF /, 'constant rate factor ').replace(/^CQ /, 'constant quality ').replace(/^QP /, 'quantizer ').replace(/^ICQ /, 'intelligent constant quality ').replace(/^q:v /, 'quality setting ');
 const variant = row => result.config.variants?.find(variant => variant.id === row.variant);
 const label = row => `${codec(row.encoder)} · ${qualityLabel(row)}${result.config.variants?.length > 1 ? ` · ${variant(row)?.label ?? row.variant}` : ''}`;
-const evidenceText = row => ({'measured starting point':'Measured starting point · visual review required', validated:'Passed fresh-footage checks', provisional:'Not yet checked on fresh footage', failed:'Failed saved quality checks', incomplete:'Required checks are incomplete'}[row.evidence_status]);
+const evidenceText = row => ({'measured starting point':'Measured starting point · visual review required', validated:'Passed fresh-footage checks', provisional:'Not yet checked on fresh footage', failed:'Failed quality checks', incomplete:'Required checks are incomplete'}[row.evidence_status]);
 const encoderNames = [...new Set(result.trials.map(row => row.encoder))];
 const hiddenEncoders = new Set(), reviewed = new Set(), hosts = {}, mediaURLs = {};
 let selectedId = null, pinnedId = null, inspectedTrialId = null;
@@ -67,7 +67,7 @@ function current() {
   const minutes = $('duration').value === 'source' ? sourceMinutes : Math.max(0.001, Number($('minutes').value) || sourceMinutes);
   const target = Math.min(100, Math.max(0, Number($('target').value) || 0));
   const lowTarget = optional('low-target', 0, 100), maxMinutes = optional('max-time', 0.1);
-  const rows = configurations(result, minutes, $('sample').value);
+  const rows = configurations(result, minutes, $('sample').value, target);
   return {minutes, target, lowTarget, maxMinutes, rows, qualifying:eligible(rows, target, lowTarget, maxMinutes), recommended:recommendations(rows, target, lowTarget, maxMinutes, $('sample').value)};
 }
 function checkText(row, state) {
@@ -166,8 +166,8 @@ function renderComparison(selected, baseline) {
     return;
   }
   // Different sample coverage is not a meaningful storage/time comparison.
-  if (selected.trials.map(t => t.sample).sort().join('|') !== baseline.trials.map(t => t.sample).sort().join('|')) {
-    details.textContent = 'These configurations cover different samples. Choose a shared sample scope before comparing size, time and quality.';
+  if (!selected.complete || !baseline.complete || selected.trials.map(t => t.sample).sort().join('|') !== baseline.trials.map(t => t.sample).sort().join('|')) {
+    details.textContent = 'These configurations cover different samples or lack complete measurements. Choose a shared sample scope before comparing size, time and quality.';
     return;
   }
   const delta = tradeoff(selected, baseline);
@@ -241,7 +241,7 @@ function render() {
   renderComparison(selected, baseline);
   $('result-count').textContent = `${rows.length} measured configurations. Select a result to inspect it. Use the two settings selectors above to compare. Size and time are estimates for ${footageLength(minutes)} of footage.`;
   $('rows').innerHTML = ordered(rows, $('sort-by').value).map(row => `<tr class="${row.id === selectedId ? 'selected' : ''} ${row.id === pinnedId ? 'pinned' : ''}"><td><button class="pick" data-id="${escape(row.id)}" aria-pressed="${row.id === selectedId}"><i class="swatch" style="background:${codecColor(row.encoder)}"></i>${escape(label(row))}</button><span class="configuration-meta">${escape(codec(row.encoder))} · ${hardware(row.encoder)} · ${escape(variant(row)?.pixel_format ?? result.config.pixel_format)} · ${escape(variant(row)?.resolution ?? row.resolution ?? 'original')}</span></td><td class="numeric">${number(row.vmaf)}</td><td class="numeric">${number(row.vmaf_p5)}</td><td class="numeric">${number(row.gib)} GiB</td><td class="numeric">${durationText(row.minutes)}</td><td><span class="score-status ${state.qualifying.includes(row) ? 'meets' : 'below'}">${escape(checkText(row, state))}</span><span class="cell-secondary">${row.coverage}/${row.expected} samples</span></td><td><button data-pin="${escape(row.id)}" aria-pressed="${row.id === pinnedId}" aria-label="Compare with ${escape(label(row))}">${row.id === pinnedId ? 'In comparison' : 'Compare'}</button></td></tr>`).join('');
-  const policy = archiveSettings(result, selected.trials[0]);
+  const policy = archiveSettings(result, selected.trials[0], target);
   $('retention-summary').textContent = `Archive export: audio ${policy.audio_mode}${policy.audio_mode === 'aac' ? ` at ${policy.audio_kbps_per_channel} kbps/channel` : ''}; omitted audio tracks: ${policy.drop_audio_tracks.join(', ') || 'none'}. Subtitles: ${policy.subtitles}; attachments: ${policy.attachments}; metadata and chapters: ${policy.metadata}. Audio retention is not benchmarked.`;
   renderEvidence(selected, baseline, state);
 }
@@ -279,13 +279,13 @@ function renderEvidence(selected, baseline, state) {
   $('baseline-preview-wrap').hidden = !pinnedTrial || pinnedTrial.id === trial.id;
   preview('baseline-preview', pinnedTrial?.preview);
   $('exact').textContent = JSON.stringify({...trial, preview:undefined, vmaf_frames:undefined}, null, 2);
-  const settings = archiveSettings(result, trial);
+  const settings = archiveSettings(result, trial, state.target);
   $('handoff-title').textContent = `${codec(trial.encoder)} with ${qualityName(trial)}`;
   $('handoff').style.setProperty('--codec-color', codecColor(trial.encoder));
   $('handoff-settings').textContent = JSON.stringify(settings, null, 2);
   $('handoff-status').textContent = `${evidenceText(selected)}. ${checkText(selected, state).split(' · ')[0]}. Review the footage before encoding.`;
   $('copy-status').textContent = '';
-  $('handoff-message').value = `I chose ${codec(trial.encoder)} with ${qualityName(trial)} in ArchiveBench.\n\nUse encoder ${settings.encoder}, quality ${settings.quality}, pixel format ${settings.pixel_format}, and resolution ${settings.resolution}. Use the attached archive-settings.json for the full format and stream-retention settings.\n\nFor ${footageLength(state.minutes)} of footage, the report estimates ${number(selected.gib)} GiB of video and ${durationText(selected.minutes)} of encoding. Measured quality score: ${number(selected.vmaf)} VMAF. Saved evidence: ${settings.evidence_status}; fresh checks: ${settings.validation_coverage}/${settings.validation_expected}. Active checks: ${checkText(selected, state)}.\n\nHelp me review these settings and prepare an archive script using the project's verification checks. Keep originals intact. Confirm footage paths and visual review before encoding.`;
+  $('handoff-message').value = `I chose ${codec(trial.encoder)} with ${qualityName(trial)} in ArchiveBench.\n\nUse encoder ${settings.encoder}, quality ${settings.quality}, pixel format ${settings.pixel_format}, and resolution ${settings.resolution}. Use the attached archive-settings.json for the full format and stream-retention settings.\n\nFor ${footageLength(state.minutes)} of footage, the report estimates ${number(selected.gib)} GiB of video and ${durationText(selected.minutes)} of encoding. Measured quality score: ${number(selected.vmaf)} VMAF. Evidence at the selected threshold: ${settings.evidence_status}; fresh checks: ${settings.validation_coverage}/${settings.validation_expected}. Active checks: ${checkText(selected, state)}.\n\nHelp me review these settings and prepare an archive script using the project's verification checks. Keep originals intact. Confirm footage paths and visual review before encoding.`;
   drawFrames(trial, pinnedTrial, state);
   showStill = renderStills(trial, seek);
 }
@@ -400,15 +400,15 @@ $('review-sample').addEventListener('change', render);
 $('sample-evidence').addEventListener('click', event => {const button = event.target.closest('[data-sample]'); if (button) {if ($('sample').value) $('sample').value = button.dataset.sample; render(); $('review-sample').value = button.dataset.sample; render();}});
 $('weak-moments').addEventListener('click', event => {const button = event.target.closest('[data-seek]'); if (button) seek(Number(button.dataset.seek));});
 $('reviewed').addEventListener('change', () => {if ($('reviewed').checked) reviewed.add(inspectedTrialId); else reviewed.delete(inspectedTrialId); render();});
-$('export').addEventListener('click', () => {const trial = result.trials.find(row => row.id === inspectedTrialId); if (trial) download('archive-settings.json', archiveSettings(result, trial));});
-$('export-preset').addEventListener('click', () => {const trial = result.trials.find(row => row.id === inspectedTrialId); if (trial) download('archive-preset.json', archivePreset(result, trial));});
+$('export').addEventListener('click', () => {const trial = result.trials.find(row => row.id === inspectedTrialId); if (trial) download('archive-settings.json', archiveSettings(result, trial, current().target));});
+$('export-preset').addEventListener('click', () => {const trial = result.trials.find(row => row.id === inspectedTrialId); if (trial) download('archive-preset.json', archivePreset(result, trial, current().target));});
 $('export-decision').addEventListener('click', () => {
   const state = current(), selected = state.rows.find(row => row.id === selectedId), baseline = state.rows.find(row => row.id === pinnedId);
   if (!selected) return;
-  const measurement = row => ({configuration:label(row), samples:row.trials.map(trial => ({id:trial.sample, trial_id:trial.id, bytes:trial.bytes, encode_seconds:trial.encode_seconds, timings:trial.timings, vmaf:trial.vmaf, vmaf_p5:trial.vmaf_p5, visually_reviewed:reviewed.has(trial.id)})), projected_video_gib:row.gib, projected_encode_minutes:row.minutes, coverage:`${row.coverage}/${row.expected}`, checks:checkText(row,state), evidence_status:row.evidence_status,validation_coverage:`${row.validation_coverage}/${row.validation_expected}`,validation_vmaf:row.validation_vmaf,validation_target:validationTarget(result,row) ?? null});
+  const measurement = row => ({configuration:label(row), samples:row.trials.map(trial => ({id:trial.sample, trial_id:trial.id, bytes:trial.bytes, encode_seconds:trial.encode_seconds, timings:trial.timings, vmaf:trial.vmaf, vmaf_p5:trial.vmaf_p5, visually_reviewed:reviewed.has(trial.id)})), projected_video_gib:row.gib, projected_encode_minutes:row.minutes, coverage:`${row.coverage}/${row.expected}`, checks:checkText(row,state), evidence_status:row.evidence_status,validation_coverage:`${row.validation_coverage}/${row.validation_expected}`,validation_vmaf:row.validation_vmaf,validation_target:row.validation_target});
   download('archive-decision.json', {type:'archive-decision', version:1, benchmark_identity:result.identity, experiment_status:result.status, saved_mean_target:result.config.target_vmaf, saved_quality_targets:qualityTargets(result),
     scope:$('sample').value || 'collection', footage_minutes:state.minutes, mean_floor:state.target, low_5_floor:state.lowTarget, max_encode_minutes:state.maxMinutes,
-    selected:measurement(selected), baseline:baseline ? measurement(baseline) : null, settings:archiveSettings(result, selected.trials.find(trial => trial.id === inspectedTrialId) ?? selected.trials[0]),
+    selected:measurement(selected), baseline:baseline ? measurement(baseline) : null, settings:archiveSettings(result, selected.trials.find(trial => trial.id === inspectedTrialId) ?? selected.trials[0], state.target),
     outstanding_review:[...result.samples.filter(sample => (sample.stage ?? 'tuning') === 'tuning').filter(sample => !$('sample').value || sample.id === $('sample').value).filter(sample => !selected.trials.some(trial => trial.sample === sample.id && reviewed.has(trial.id))).map(sample => sample.label),
       ...(!$('sample').value && result.samples.length < result.config.samples.length ? [`${result.config.samples.length-result.samples.length} planned samples have no validated data`] : [])],
     limits:['Size and time are video-only projections of the measured sample mix.', 'Review marks are self-reported in this session; they do not authorize cleanup.', 'Check chroma, resolution, stream retention and editor compatibility before archiving.']});

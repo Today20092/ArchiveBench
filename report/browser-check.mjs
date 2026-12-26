@@ -277,6 +277,7 @@ try {
   await page.locator('#target').fill('96');await page.locator('#target').dispatchEvent('input');
   assert.match(await page.locator('#recommendation').innerText(), /No validated project recommendation/);
   const heldoutSettings = await downloadJSON('#export');
+  assert.equal(heldoutSettings.data.validated,false);
   assert.equal(heldoutSettings.data.validation_target,93);
   assert.equal(heldoutSettings.data.validation_coverage,1);
   heldout.trials[1].vmaf = 92;

@@ -142,6 +142,22 @@ try {
     await page.locator('#bench-results-section').scrollIntoViewIfNeeded();
   }
 
+  // A deeper pass uses the saved run, never the editable setup form.
+  assert.match(await page.locator('#upgrade-quick-btn').innerText(), /10 min/);
+  assert.match(await page.locator('#upgrade-standard-btn').innerText(), /20 min/);
+  assert.match(await page.locator('#upgrade-thorough-btn').innerText(), /45 min/);
+  await page.fill('#bench-budget', '7');
+  assert.match(await page.locator('#upgrade-standard-btn').innerText(), /7 min/);
+  const upgradeRequest = page.waitForRequest('**/api/bench/upgrade');
+  await page.click('#upgrade-quick-btn');
+  const upgrade = (await upgradeRequest).postDataJSON();
+  assert.deepEqual(Object.keys(upgrade).sort(), ['budget_minutes', 'depth', 'run_dir']);
+  assert.equal(upgrade.budget_minutes, 7);
+  assert.equal(upgrade.depth, 'quick');
+  await page.waitForFunction(() => document.querySelector('#bench-results-meta').textContent.includes('quick depth') &&
+    !document.querySelector('#bench-start-btn').disabled, null, { timeout: 60000 });
+  assert.match(await page.locator('#bench-results-meta').innerText(), /7 min budget/);
+
   // TanStack Table: the filter narrows the trials and a heading click sorts them.
   const trialRows = page.locator('#bench-trials-body tr');
   const allTrials = await trialRows.count();

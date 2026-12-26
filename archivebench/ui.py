@@ -44,6 +44,7 @@ from .media import safe_asset_path
 from .presets import make_preset, resolve_settings, starter_paths
 from .progressive import (
     DEPTHS,
+    build_preset_pack,
     hardware_matrix,
     refine_progressive,
     run_progressive,
@@ -294,12 +295,22 @@ def _allowed_run_asset(run_dir: Path, rel: str) -> Path:
     return resolved
 
 
+def _current_pack(result: dict[str, Any]) -> dict[str, Any] | None:
+    pack = result.get("preset_pack")
+    if result.get("config", {}).get("strategy") == "progressive" and pack:
+        return build_preset_pack(result, quality_floor=pack.get("quality_floor"))
+    return None
+
+
 def _sanitize_result_for_ui(
     result: dict[str, Any] | None, run_id: str | None
 ) -> dict[str, Any] | None:
     if result is None:
         return None
     cleaned = json.loads(json.dumps(result))
+    if pack := _current_pack(result):
+        cleaned["preset_pack"] = pack
+        cleaned["pareto_analysis"] = pack.get("pareto_analysis")
     cleaned["run_id"] = run_id
     return cleaned
 
@@ -772,9 +783,15 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
 
             if path == "/api/presets/save-pack":
                 with state.lock:
-                    pack = body.get("preset_pack") or (
-                        state.last_result.get("preset_pack") if state.last_result else None
-                    )
+                    if state.bench_running:
+                        raise ValueError("Wait for the benchmark to finish before saving presets")
+                    if body.get("run_id") and body["run_id"] != state.active_run_id:
+                        raise ValueError("The active run changed. Reload before saving presets.")
+                    run_dir = state.active_run_dir
+                if not run_dir or not (run_dir / "results.json").is_file():
+                    raise ValueError("No benchmark run loaded")
+                result = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
+                pack = _current_pack(result)
                 if not pack:
                     raise ValueError("No Preset Pack available yet; run a benchmark first")
                 target_dir = (
@@ -1078,60 +1095,49 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 if state.bench_running:
                     self._send_json(HTTPStatus.CONFLICT, {"error": "Benchmark is already running"})
                     return
+                depth = str(body.get("depth", "quick"))
+                if depth not in DEPTHS:
+                    raise ValueError(f"Unsupported depth: {depth}")
+                budget = float(body.get("budget_minutes", DEPTHS[depth]["budget_minutes"]))
+                if not 0 < budget < float("inf"):
+                    raise ValueError("Set a positive finite time budget")
+                cfg: dict[str, Any] = {"version": 1, "strategy": "progressive", "scoring": "auto"}
                 if upgrade:
                     run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
                     if run_dir is None or not (run_dir / "results.json").is_file():
                         raise ValueError("No existing progressive run to upgrade")
                     prior = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
-                    cfg = dict(prior["config"])
-                    depth = str(body.get("depth", "quick"))
-                    if depth not in DEPTHS:
-                        raise ValueError(f"Unsupported depth: {depth}")
-                    cfg["depth"] = depth
-                    cfg["budget_minutes"] = float(
-                        body.get("budget_minutes", DEPTHS[depth]["budget_minutes"])
-                    )
-                    if body.get("samples"):
-                        cfg["samples"] = body["samples"]
-                    if body.get("variants"):
-                        cfg["variants"] = body["variants"]
-                    if body.get("encoders"):
-                        cfg["encoders"] = body["encoders"]
-                    if body.get("efforts"):
-                        cfg["efforts"] = body["efforts"]
-                    if body.get("scoring") in ("auto", "vmaf", "fast"):
-                        cfg["scoring"] = body["scoring"]
+                    cfg.update(prior["config"])
                 else:
-                    depth = str(body.get("depth", "quick"))
-                    if depth not in DEPTHS:
-                        raise ValueError(f"Unsupported depth: {depth}")
-                    samples = list(body.get("samples", []))
-                    if not samples:
+                    if not body.get("samples"):
                         raise ValueError("Select at least one scene sample")
-                    variants = list(body.get("variants", []))
-                    if not variants:
+                    if not body.get("variants"):
                         raise ValueError("Select at least one format lane")
-                    cfg = {
-                        "version": 1,
-                        "strategy": "progressive",
-                        "depth": depth,
-                        "scoring": str(body.get("scoring", "auto")),
-                        "budget_minutes": float(
-                            body.get("budget_minutes", DEPTHS[depth]["budget_minutes"])
-                        ),
-                        "variants": variants,
-                        "samples": samples,
-                    }
-                    if body.get("encoders"):
-                        cfg["encoders"] = list(body["encoders"])
-                    if body.get("efforts"):
-                        cfg["efforts"] = list(body["efforts"])
                     run_name = time.strftime("bench-%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6]
                     run_dir = (
                         Path(body["output_dir"])
                         if body.get("output_dir")
                         else (state.runs_root / run_name)
                     )
+                previous = DEPTHS.get(cfg.get("depth", ""), {})
+                # Older runs saved normalized defaults without marking explicit overrides.
+                overrides = list(cfg.get("depth_overrides", []))
+                for key in ("efforts", "predict_targets"):
+                    if key in body and (key != "efforts" or body[key]):
+                        cfg[key] = list(body[key])
+                        if key not in overrides:
+                            overrides.append(key)
+                    elif key not in overrides:
+                        if key not in cfg or cfg[key] == previous.get(key):
+                            cfg[key] = DEPTHS[depth][key]
+                        else:
+                            overrides.append(key)
+                cfg.update(depth=depth, budget_minutes=budget, depth_overrides=overrides)
+                for key in ("samples", "variants", "encoders"):
+                    if body.get(key):
+                        cfg[key] = list(body[key])
+                if body.get("scoring") in ("auto", "vmaf", "fast"):
+                    cfg["scoring"] = body["scoring"]
                 run_dir = safe(run_dir)
                 run_id = state.register_run(run_dir)
                 state.active_run_id = run_id

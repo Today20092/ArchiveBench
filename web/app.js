@@ -106,6 +106,7 @@ function setStepState(id, text) {
 const state = {
   depths: boot.depths || {},
   selectedDepth: 'scout',
+  customBudget: false,
   matrix: null,
   matrixHideUnsupported: true,
   selectedLanes: new Set(['match-source']),
@@ -332,7 +333,7 @@ function renderDepthGrid() {
       const meter = order.map((_, i) => `<i class="${i <= idx ? 'on' : ''}"></i>`).join('');
       return `<button type="button" class="depth-card" data-depth="${esc(key)}" aria-pressed="${state.selectedDepth === key}">
         <span class="depth-meter" aria-hidden="true">${meter}</span>
-        <span class="depth-title">${esc(cfg.label)} <span>~${esc(cfg.budget_minutes)} min</span></span>
+        <span class="depth-title">${esc(cfg.label)} <span>${esc(cfg.budget_minutes)} min default</span></span>
         <span class="depth-desc">${esc(descriptions[key] || '')}</span>
       </button>`;
     })
@@ -341,7 +342,7 @@ function renderDepthGrid() {
     btn.addEventListener('click', () => {
       state.selectedDepth = btn.dataset.depth;
       const cfg = state.depths[state.selectedDepth];
-      if (cfg) $('bench-budget').value = String(cfg.budget_minutes);
+      if (cfg && !state.customBudget) $('bench-budget').value = String(cfg.budget_minutes);
       renderDepthGrid();
       syncBench();
     });
@@ -353,6 +354,8 @@ function syncBench() {
   const ready = Boolean(state.matrix);
   const hasPack = Boolean(state.result?.preset_pack?.slots?.length);
   $('open-calibrate-btn').disabled = state.benchRunning;
+  $('save-pack-btn').disabled = state.benchRunning || !hasPack;
+  syncUpgrades();
   setPrimary('bench-load-btn', !ready && !hasPack);
   setPrimary('bench-start-btn', ready && !hasPack);
   setPrimary('save-pack-btn', hasPack && !state.packSaved);
@@ -368,7 +371,7 @@ function syncBench() {
   setStepState('bench-state-matrix', ready ? `✓ ${plural(lanes, 'lane')} × ${plural(encoders, 'encoder')}` : '');
   const depth = state.depths[state.selectedDepth]?.label || state.selectedDepth;
   $('bench-plan-note').textContent = ready
-    ? `Will run ${plural(scenes, 'scene')} × ${plural(lanes, 'lane')} × ${plural(encoders, 'encoder')} at ${depth} depth, and stop when the budget runs out.`
+    ? `Will run ${plural(scenes, 'scene')} × ${plural(lanes, 'lane')} × ${plural(encoders, 'encoder')} at ${depth} depth, with a ${$('bench-budget').value} min budget.`
     : 'Inspect footage first; the benchmark needs at least one scene, lane and encoder.';
   $('matrix-container').querySelectorAll('td[data-cell-lane]').forEach((td) => {
     td.classList.toggle(
@@ -689,23 +692,46 @@ function selectedSamplesPayload() {
     .map(({ path, label, start, seconds }) => ({ path, label, start, seconds }));
 }
 
+$('bench-budget').addEventListener('input', () => {
+  state.customBudget = true;
+  syncBench();
+});
+
+function upgradeBudget(depth) {
+  return state.customBudget ? $('bench-budget').valueAsNumber : state.depths[depth].budget_minutes;
+}
+
+function syncUpgrades() {
+  if (!state.result) return;
+  const current = DEPTH_ORDER.indexOf(state.result.config?.depth || 'quick');
+  const checks = {quick: 'target estimates', standard: 'effort and scene checks', thorough: 'fresh footage checks'};
+  for (const key of DEPTH_ORDER.slice(1)) {
+    const btn = $(`upgrade-${key}-btn`);
+    btn.hidden = DEPTH_ORDER.indexOf(key) <= current;
+    btn.disabled = state.benchRunning || (state.customBudget && !$('bench-budget').checkValidity());
+    btn.textContent = `${state.depths[key].label} · ${checks[key]} · ${upgradeBudget(key) || '—'} min`;
+  }
+  $('upgrade-note').textContent = current >= DEPTH_ORDER.length - 1
+    ? 'This run is already at the deepest level.'
+    : 'Each level includes earlier checks and reuses matching encodes. Saved scenes, formats and encoders stay selected. The time shown is a new budget. Edit Time budget to change it. Some checks may remain unfinished.';
+}
+
 async function startBenchmark(depthOverride = null, upgrade = false) {
   const depth = depthOverride || state.selectedDepth;
-  const variants = selectedVariantsPayload();
-  const samples = selectedSamplesPayload();
-  if (!upgrade && (!variants.length || !samples.length)) {
-    showToast('Select at least one scene and one format lane first.');
-    return;
+  if ((!upgrade || state.customBudget) && !$('bench-budget').reportValidity()) return;
+  const body = {depth, budget_minutes: upgrade ? upgradeBudget(depth) : $('bench-budget').valueAsNumber};
+  if (upgrade) {
+    body.run_dir = state.activeRunDir;
+  } else {
+    body.variants = selectedVariantsPayload();
+    body.samples = selectedSamplesPayload();
+    if (!body.variants.length || !body.samples.length) {
+      showToast('Select at least one scene and one format lane first.');
+      return;
+    }
+    body.scoring = $('bench-scoring')?.value || 'auto';
+    if (state.selectedEncoders.size) body.encoders = [...state.selectedEncoders];
   }
-  const body = {
-    depth,
-    scoring: $('bench-scoring')?.value || 'auto',
-    budget_minutes: Number($('bench-budget').value) || state.depths[depth]?.budget_minutes || 5,
-    variants: variants.length ? variants : undefined,
-    samples: samples.length ? samples : undefined,
-    encoders: state.selectedEncoders.size ? [...state.selectedEncoders] : undefined,
-  };
-  if (upgrade && state.activeRunDir) body.run_dir = state.activeRunDir;
   try {
     const endpoint = upgrade ? '/api/bench/upgrade' : '/api/bench/start';
     const data = await apiPost(endpoint, body);
@@ -713,12 +739,13 @@ async function startBenchmark(depthOverride = null, upgrade = false) {
     state.activeRunDir = data.run_dir;
     state.benchRunning = true;
     state.packSaved = false;
+    syncBench();
     $('bench-start-btn').disabled = true;
     $('bench-stop-btn').hidden = false;
     $('bench-progress').hidden = false;
     $('bench-progress-stage').textContent = `Running ${depth} benchmark…`;
     $('bench-progress-meta').textContent = '';
-    setStatus(`Benchmark (${depth}) started.`);
+    setStatus(`Benchmark (${depth}) started with a ${body.budget_minutes} min budget.`);
   } catch (err) {
     setStatus(err.message, true);
     showToast(err.message);
@@ -763,6 +790,10 @@ function renderLiveCharts() {
     })
     .filter(Boolean);
 
+  // Individual trial sizes and times are comparable only within one scene.
+  const comparable = rows.every(r => r.sample === rows[0].sample)
+    ? rows.filter(r => Number.isFinite(r.vmaf)) : [];
+
   // One legend for both plots: a swatch per codec, naming the encoders drawn in it.
   const byCodec = new Map();
   for (const enc of new Set(rows.map((r) => r.encoder))) {
@@ -775,14 +806,16 @@ function renderLiveCharts() {
           `<span><i style="--swatch:var(${seriesVar(encs[0])})"></i>${esc(codec)} <code>${esc(encs.join(', '))}</code></span>`,
       )
       .join('') +
-    '<span><i class="ring"></i>In your pack</span><span><i class="line"></i>Best tradeoff line</span><span><i class="line dashed"></i>Your quality floor</span><span><i class="faded"></i>Below your floor</span>';
+    '<span><i class="ring"></i>In your pack</span>' +
+    (comparable.length ? '<span><i class="line"></i>Best tradeoff line</span>' : '') +
+    '<span><i class="line dashed"></i>Your quality floor</span><span><i class="faded"></i>Below your floor</span>';
 
   for (const [id, xKey, yKey, xLabel, yLabel] of [
     ['live-quality-chart', 'mib', 'vmaf', 'Size (MiB)', 'VMAF'],
     ['live-time-chart', 'mib', 'encode_seconds', 'Size (MiB)', 'Encode time (s)'],
   ]) {
     const frontier = pareto(
-      rows,
+      comparable,
       yKey === 'vmaf' ? [[xKey, 1], [yKey, -1]] : [[xKey, 1], [yKey, 1]],
     ).sort((a, b) => a[xKey] - b[xKey]);
     const marks = [];
@@ -1118,8 +1151,8 @@ function renderPack() {
           </dl>
           ${specLine(slot)}
           <div class="pack-foot chips">
-            ${g.slots.map((each) => `<span class="chip ${each.met_tier ? 'ok' : 'warn'}">${each.met_tier ? '✓' : '!'} ${esc(each.note)}</span>`).join('')}
-            <span class="chip">${esc(slot.evidence_status)}</span>
+            ${g.slots.map((each) => `<span class="chip ${each.met_tier ? 'ok' : 'warn'}">${each.met_tier ? '✓' : '!'} ${esc(each.label)} · ${esc(each.note)} · ${esc(each.evidence_status)}</span>`).join('')}
+
           </div>
         </article>`;
     })
@@ -1186,21 +1219,7 @@ function renderResults() {
     );
     telNote = ` Telemetry: ${parts.join(' · ')}.`;
   }
-  $('bench-results-meta').textContent = `${plural(trials.length, 'trial')} at ${depth} depth · ${String(result.status).replaceAll('_', ' ')}. Validation: ${result.validation_status || 'measured starting points'}.${telNote}`;
-
-  // Deeper levels only: the current depth and anything shallower are already done.
-  const current = DEPTH_ORDER.indexOf(depth);
-  for (const key of DEPTH_ORDER.slice(1)) {
-    const btn = $(`upgrade-${key}-btn`);
-    const cfg = state.depths[key];
-    btn.hidden = DEPTH_ORDER.indexOf(key) <= current;
-    btn.disabled = state.benchRunning;
-    if (cfg) btn.textContent = `${cfg.label} · ~${cfg.budget_minutes} min`;
-  }
-  $('upgrade-note').textContent =
-    current >= DEPTH_ORDER.length - 1
-      ? 'This run is already at the deepest level.'
-      : 'Adds measurements on top of this run. Finished encodes are reused.';
+  $('bench-results-meta').textContent = `${plural(trials.length, 'trial')} at ${depth} depth · ${String(result.status).replaceAll('_', ' ')}. ${result.config?.budget_minutes ? `${result.config.budget_minutes} min budget. ` : ''}See each preset for fresh footage checks.${telNote}`;
 
   // Refine selectors keep whatever the person already chose.
   const labels = new Map(trials.map((t) => [t.variant, t.variant_label || t.variant]));
@@ -1213,7 +1232,7 @@ function renderResults() {
 
   // Preset Pack cards: one large figure, two supporting rows, then the recipe.
   const pack = result.preset_pack || {};
-  const paretoInfo = result.pareto_analysis || pack.pareto_analysis;
+  const paretoInfo = pack.pareto_analysis;
   const kneeBox = $('pareto-knee-callout');
   if (paretoInfo?.summary) {
     $('pareto-knee-text').textContent = paretoInfo.summary;
@@ -1237,7 +1256,7 @@ function renderResults() {
           ? ` Balanced saves ${extra.toFixed(1)}% more space vs. VMAF 93.`
           : extra != null && extra < 0
             ? ` Balanced uses ${Math.abs(extra).toFixed(1)}% more space vs. VMAF 93.`
-            : ' Same Balanced size as default VMAF 93.';
+            : extra === 0 ? ' Same Balanced size as default VMAF 93.' : ' No comparable default measurement.';
       $('floor-savings-note').textContent = `Custom floor active: VMAF ${shownFloor.toFixed(1)}.${extraNote}`;
     } else {
       $('floor-savings-note').textContent =
@@ -1266,7 +1285,7 @@ $('save-pack-btn').addEventListener('click', async () => {
   }
   try {
     const res = await apiPost('/api/presets/save-pack', {
-      preset_pack: state.result?.preset_pack,
+      run_id: state.activeRunId,
       slots,
     });
     state.library = res.library;
@@ -2110,6 +2129,7 @@ function connectEvents() {
         $('bench-start-btn').disabled = false;
         $('bench-stop-btn').hidden = true;
         $('bench-progress').hidden = true;
+        syncBench();
         setStatus(event.error || 'Benchmark failed', true);
         showToast(event.error || 'Benchmark failed');
       } else if (event.type === 'archive_log') {

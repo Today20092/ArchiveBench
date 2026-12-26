@@ -400,6 +400,81 @@ def test_new_run_drops_the_previous_result(live_server, monkeypatch):
         state.bench_thread.join(10)
 
 
+@pytest.mark.parametrize("depth", ["quick", "standard", "thorough"])
+def test_scout_upgrade_resolves_depth_defaults(live_server, monkeypatch, depth):
+    from archivebench.progressive import DEPTHS
+
+    base, state, root = live_server
+    saved = {
+        "samples": [{"path": "clip.mkv", "start": 2, "seconds": 3}],
+        "variants": [{"id": "accepted-420"}],
+        "encoders": ["libx265"],
+        "scoring": "vmaf",
+    }
+    scout = dict(saved, depth="scout", efforts=["balanced"], predict_targets=[], budget_minutes=3)
+    path = root / "results.json"
+    seen = []
+
+    def capture(config, *args, **kwargs):
+        seen.append(config)
+        return {"status": "completed", "config": config, "trials": []}
+
+    monkeypatch.setattr("archivebench.ui.run_progressive", capture)
+
+    def upgrade(prior, **options):
+        path.write_text(json.dumps({"config": prior}), encoding="utf-8")
+        status, _ = _req(
+            f"{base}/api/bench/upgrade",
+            method="POST",
+            body={"run_dir": str(root), "depth": depth, **options},
+            token=state.csrf_token,
+        )
+        assert status == 202
+        state.bench_thread.join(10)
+        return seen.pop()
+
+    cfg = upgrade(scout)
+    assert saved.items() <= cfg.items()
+    for key in ("efforts", "predict_targets", "budget_minutes"):
+        assert cfg[key] == DEPTHS[depth][key]
+    cfg = upgrade(scout, efforts=["balanced"], predict_targets=[91], budget_minutes=7)
+    assert cfg["budget_minutes"] == 7
+    assert cfg["efforts"] == ["balanced"]
+    assert cfg["predict_targets"] == [91]
+    assert upgrade(cfg)["predict_targets"] == [91]
+
+
+def test_historical_pack_rebuilt_for_display_and_save(live_server, monkeypatch):
+    base, state, root = live_server
+    stale = {"quality_floor": 91, "slots": [{"evidence_status": "validated"}]}
+    result = {
+        "config": {"strategy": "progressive"},
+        "preset_pack": stale,
+        "pareto_analysis": {"summary": "stale"},
+        "trials": [],
+    }
+    state.last_result = result
+    state.active_run_dir = root
+    (root / "results.json").write_text(json.dumps(result), encoding="utf-8")
+    monkeypatch.setattr(state, "hardware_summary", lambda: {})
+    status, data = _req(f"{base}/api/state")
+    assert status == 200
+    current = data["last_result"]["preset_pack"]
+    assert current["slots"] == [] and current["quality_floor"] == 91
+    assert data["last_result"]["pareto_analysis"] == current["pareto_analysis"]
+    saved = []
+    monkeypatch.setattr(
+        "archivebench.ui.save_pack_to_library", lambda pack, *args, **kwargs: saved.append(pack)
+    )
+    status, _ = _req(
+        f"{base}/api/presets/save-pack",
+        method="POST",
+        body={"preset_pack": stale},
+        token=state.csrf_token,
+    )
+    assert status == 200 and saved == [current]
+
+
 def test_closing_waits_for_the_running_job(monkeypatch, tmp_path):
     server, state = create_server(port=0, preset_directory=tmp_path / "presets")
     finished = []
