@@ -2083,11 +2083,15 @@ def run_progressive(
                 else:
                     from .calibration import preferred_setting
 
+                    def first_pass() -> None:
+                        timing["first_provisional_seconds"] = time.monotonic() - started
+
                     result["discovery"] = search(
                         normalized_config,
                         [s for s in result["samples"] if s["id"] in contexts],
                         encoders, measure, lambda: stopped() or time.monotonic() >= work_end,
                         preferred=preferred_setting(result, encoders),
+                        first_pass=first_pass,
                     )
                 # Single-goal search replaces the four-goal exploration phases only.
                 first_sample = None
@@ -2336,6 +2340,8 @@ def run_progressive(
                     # Validate top balanced/pack candidates across every holdout section.
                     tentative_pack = build_preset_pack(result, quality_floor=saved_floor(result))
                     shortlist = _validation_candidates(tentative_pack)
+                    if shortlist:
+                        timing.setdefault("first_provisional_seconds", time.monotonic() - started)
                     result["validation_shortlist"] = shortlist
                     for slot in shortlist:
                         variant = next((v for v in variants if v["id"] == slot["variant"]), None)

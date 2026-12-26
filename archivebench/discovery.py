@@ -66,6 +66,7 @@ def search(
     measure: Callable[[str, str, str, int], dict[str, Any] | None],
     expired: Callable[[], bool],
     preferred: dict[str, Any] | None = None,
+    first_pass: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Explore quality controls, ranking complete choices only. Holdouts are never inputs."""
     goal = config["goal"]
@@ -112,7 +113,7 @@ def search(
                     if trial is None or trial.get("subsample") != 1:
                         break
                     score = trial.get("vmaf")
-                    if type(score) not in (float, int) or not math.isfinite(score):
+                    if score is None or type(score) not in (float, int) or not math.isfinite(score):
                         break
                     record["scores"][sid] = score
                     record["bytes"] += trial["bytes"]
@@ -132,6 +133,8 @@ def search(
                         record["status"] = "over size limit"
                     else:
                         record["status"] = "passed tuning"
+                        if winner is None and first_pass is not None:
+                            first_pass()
                         rank = ("encode_seconds", "bytes") if goal == "fastest" else ("bytes", "encode_seconds")
                         if not winner or tuple(record[k] for k in rank) < tuple(winner[k] for k in rank):
                             winner = record

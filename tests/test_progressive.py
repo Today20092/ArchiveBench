@@ -605,7 +605,7 @@ def test_single_goal_cli_freezes_and_checks_coverage(
     slot, = summary["preset_pack"]["slots"]
     assert slot["target_vmaf"] == 93.5 and slot["evidence_status"] == verdict
     timing = summary["session_timing"]
-    assert timing["first_score_seconds"] <= timing["pack_seconds"]
+    assert timing["first_score_seconds"] <= timing["first_provisional_seconds"] <= timing["pack_seconds"]
     assert (timing["qualified_seconds"] is not None) == (verdict == "validated")
     assert "report" in timing["phase_seconds"]
     assert 0 < timing["validation_reserve_seconds"] < 120
