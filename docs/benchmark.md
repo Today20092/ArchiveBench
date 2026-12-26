@@ -1,8 +1,66 @@
 # Running and interpreting a benchmark
 
-Start with a [fixed comparison](quick-comparison.md). It measures saved settings within your time allowance and exports measured starting presets. Select encoders independently from the time allowance. The target-tuning sections below describe the optional search for settings at specific quality targets.
+Start with [Scout](../README.md#quick-start) to compare several goals. Use a [fixed comparison](quick-comparison.md) for a list of exact settings. The `setup` sections below cover custom plans.
 
 [Back to the README](../README.md) · [Configuration](configuration.md) · [Archiving](archiving.md)
+
+## Check a preset or search for one goal
+
+Use the [Web UI](web-ui.md#check-one-goal) or pick **one** of these searches. Replace the paths with your files. Each search needs its own output folder.
+
+```powershell
+archivebench --json scenes "D:\Project\Originals" --count 3 --thumbnails
+archivebench bench "D:\Project\Originals" --output runs/check --goal check --preset preset.json --floor 93
+archivebench bench "D:\Project\Originals" --output runs/small --goal smallest --floor 93.5 --purpose keep
+archivebench --json bench "D:\Project\Originals" --output runs/fast --goal fastest --floor 93 --max-gib-hour 12 --budget 30
+```
+
+| Goal | How to read the result |
+| --- | --- |
+| `check` | The first attempt uses the saved encoder, effort, quality and format across the tuning scenes. If it misses the floor, compare the failing scenes with the proposed setting. A pass at a different quality applies only to that alternative. Save it separately. |
+| `smallest` | Compares total tuning video bytes. Encode time breaks ties. |
+| `fastest` | Compares measured tuning encode time. Video bytes break ties. |
+
+`--preset` alone selects `check`. For either other goal it fixes the encoder, effort and format and supplies the first quality. Omit encoder, effort and lane flags with a preset. Without one, choose one format (default `match-source`) and optionally repeat `--encoder` or `--effort`. Use the four-goal pack to compare formats.
+
+Each goal uses Thorough, full-frame VMAF and up to three suggested scenes by default. The floor defaults to 93 (75 to 99 in half steps). An optional positive GiB/hour limit applies to the combined tuning video. Allow extra space for retained streams and container overhead. Use `--purpose keep`, `edit` or `client` to try a [compatible local preference](web-ui.md#manage-local-preferences) first.
+
+The search tries up to seven quality settings per encoder and effort. After a clear miss it can skip the remaining scenes for that setting. For equal-length sections of one source, Smallest can also stop when the partial bytes already equal or exceed the best total. Read the result as the best passing choice found within the search. The runner freezes that choice before fresh checks. A failed fresh check cannot select a replacement.
+
+### Check scene coverage
+
+`scenes` groups clips by recording mode, including camera model when available. It samples across groups before taking more clips from a group. Check `group`, `reason`, `selection_method`, `observations`, `untested_groups` and `untested_sources`. Counts describe the suggestions. Check the actual selected sections again after changing them.
+
+At up to six positions per selected clip, two small grayscale frames give clues about brightness, detail, motion and variation in shadows. Texture and motion can look like noise. If frames are unavailable, suggestions use packet volume or even spacing. Inspect the thumbnails for low light, noise, action and fine detail. Use the UI to pick scenes or `setup` for exact intervals. Leave room for non-overlapping fresh sections.
+
+### Read a result before saving
+
+In `results.json` compare `discovery.attempts` with the tuning `winner`, `weakest` section and `fresh_scores` when available. The nearest tested quality may have fewer measurements. Check the status and both coverage counts before you export.
+
+**Validated** requires one matching score per required tuning and fresh section for the same format, encoder, effort and quality. Missing, duplicate or mismatched evidence cannot pass. A fresh score of 93.5 can support 93 but fails 95, even if the average exceeds 95. A measured starting point or provisional choice still needs fresh evidence. Report incomplete checks and failures separately. No result means no recommendation.
+
+```powershell
+archivebench pack runs/check/results.json --save "D:\Archive Presets"
+archivebench pack runs/scout/results.json --quality-floor 94
+archivebench calibrate apply runs/scout/results.json --floor 94
+```
+
+The first command saves available slots. The second previews a different floor for an existing Scout pack. The third updates that run and its report. Changing the floor reassesses existing scores without encoding. Balanced, Smallest and Fastest use the personal floor. Quality priority can aim higher. Smallest can disappear if nothing qualifies. Check each slot's target and evidence even when a preset file exists. Start a new single-goal search to tune for a different floor.
+
+### Resume and read the clock
+
+Repeat the same `bench` command and output path with an authorized `--budget` in minutes. Each invocation gets a new allowance. Keep the single-goal inputs unchanged. A frozen choice stays fixed on restart. Use a new folder for a changed search. Fast scoring, point refinement and shallower depths apply only to the broader comparison.
+
+For a pack, upgrade from Scout to Quick, Standard and Thorough in the same folder. Keep the original samples. Quick adds target predictions, Standard adds eligible effort profiles and Thorough reserves 30% of the remaining time for fresh checks. Allow time for preparation, scoring, the pack and report. Check `budget_overrun_seconds` and unfinished work.
+
+```powershell
+archivebench bench "D:\Project\clip.mov" --output runs/scout --depth quick --budget 10
+archivebench bench "D:\Project\clip.mov" --output runs/scout --depth thorough --budget 45
+```
+
+Use `session_seconds` for this invocation. In `session_timing`, read `phase_seconds` and `trial_counts` alongside the elapsed times to first score, pack and qualified pack. A missing qualification time means no qualified slot at pack creation. Counts distinguish new encodes (`miss`), previous trials (`resume`), shared cache hits (`cache`) and rescoring (`upgrade-rescore`). Trial `encode_seconds` and `scoring_seconds` can come from earlier measurements. Adding them does not give current elapsed time. Preset saving reports `save_reload_seconds` separately.
+
+When measured, `first_provisional_seconds` marks the first passing tuning choice or shortlist. The first score can arrive earlier. Read `summary.md` for the single-goal verdict and `report.html` for the underlying trials.
 
 ## Choose samples
 
@@ -65,7 +123,7 @@ HDR, interlaced and variable-frame-rate sources are rejected. Supported format c
 
 ## Restart and budgets
 
-Rerun the same benchmark command to resume. Successful trials and screening outputs are hashed and reused. Source content, offsets, settings, runner/adapter code, environment and FFmpeg/ffprobe fingerprints bind the cache. Changes require a new output folder. Interrupted trials restart; completed trials remain.
+For progressive `bench` runs, see [Resume and read the clock](#resume-and-read-the-clock). For a saved `setup` plan, rerun the same `benchmark` command to resume. Successful trials and screening outputs are hashed and reused. Source content, offsets, settings, runner/adapter code, environment and FFmpeg/ffprobe fingerprints bind the cache. Changes require a new output folder. Interrupted trials restart. Completed trials remain.
 
 The time budget applies per invocation, including encoding, scoring and reference creation. Source hashing, preflight and process teardown can add wall-clock time. Repeated invocations can continue a budget-limited experiment. Screen timeouts are recorded as failures.
 

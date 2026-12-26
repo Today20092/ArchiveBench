@@ -17,6 +17,8 @@ license: MIT
 
 ## The work
 
+For a saved preset check or a single size or speed objective, follow [one-goal discovery](references/comparisons.md#one-goal) instead of Scout. For a moved archive or project restore, follow [recovery](references/archive-jobs.md#recovery).
+
 Help the user decide how much space an encode saves, how long it takes, and whether its changes are acceptable. A keep-original recommendation is a successful outcome.
 
 The agent selects representative sections, explains tradeoffs and helps the user review and choose. The shared CLI executes saved experiments, records measurements, builds reports and runs reusable archive jobs. Use the same CLI for agent-guided and terminal workflows; visual and editor acceptance remain user decisions.

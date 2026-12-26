@@ -6,6 +6,8 @@ The command and agent skill share one engine, preset format and job records. No 
 
 ![Six steps: check the computer, choose footage, set the comparison, run the benchmark, review and save a preset, then archive future projects while keeping originals.](diagrams/user-flow.svg)
 
+For [one goal](benchmark.md#check-a-preset-or-search-for-one-goal), use `bench --preset` to check existing settings or `bench --goal smallest` or `bench --goal fastest` to search. After archiving, [export a recovery inventory](archiving.md#check-a-moved-archive) before moving the files.
+
 ## Compare a small sample
 
 ```powershell

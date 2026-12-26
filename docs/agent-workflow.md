@@ -2,6 +2,8 @@
 
 ## Guided intake before encoding
 
+For an explicit preset check or a single size or speed goal, use [one-goal discovery](benchmark.md#check-a-preset-or-search-for-one-goal). Agree on the floor, one format, scene coverage, any video size cap and time allowance. Keep the saved preset and any proposed alternative distinct. Explain missing modes and the weakest tuning and fresh scores. Apply the [project accounting and recovery checks](archiving.md#plan-project-space) when planning an archive or checking a moved copy.
+
 Default to the progressive comparison: `archivebench --json bench SOURCE --output RUN --depth scout`, then the same command with `--depth quick`, `standard` or `thorough` and the same `RUN` folder to reuse finished encodes. Follow [comparisons](../skills/archivebench/references/comparisons.md) for reading its results.
 
 When the user wants their own list of settings, use a [fixed-setting quick comparison](quick-comparison.md): selected/all encoders, five-second sections, one repeat, and a user-selected total wall-clock allowance (suggest 30 minutes). VMAF is an observed result. Present the exact fixed settings, format choices and queue before execution. The first scene compares encoders before extra scenes; additional-scene work checks its measured frontier. Offer starting presets with explicit measured scope and visual review, without representing them as fresh-validated recommendations. Use `setup --strategy tune` only when the user requests refinement or exact-quality searches; the tuning-specific steps below still apply to those experiments. A paused experiment must not restart merely because implementation or documentation is updated.

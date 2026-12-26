@@ -1,5 +1,21 @@
 # Run a reusable archive
 
+Read `summary.project` from `archivebench --json job inspect JOB.json --files`. Report selected and kept originals, unselected video, recognized assets, estimated video and retained streams, scratch versus free space, encode and verification time and unknowns. Counting assets does not copy them. Separate potential savings from actual reclamation.
+
+## Recovery
+
+Export before moving a saved job archive. Use a new bundle outside originals and outputs. Copy only explicitly selected companion files with relative slash-separated names. Copy the archive media separately.
+
+```powershell
+archivebench recovery export ARCHIVE BUNDLE --project Shoot --assets-from PROJECT --asset Edit.drp
+archivebench recovery check BUNDLE MOVED_ARCHIVE
+archivebench recovery history BUNDLE_PARENT --search Shoot
+```
+
+History shows export snapshots. Read check results even on exit 1. Report missing, changed, duplicate and unarchived items and unknown selection. Keep originals for every gap even when `ok` is true. Restore companions separately. Use `relink.txt` on a project copy only. Reopen and verify paths, edits, sync, channels, color, timecode and metadata. The bundle grants no editor acceptance, replacement consent or deletion approval.
+
+## Job execution
+
 For human-driven archival, launch `archivebench ui` (or `archivebench-ui`) with optional folder/file arguments, `--preset-directory`, and `--view archive|cleanup`. Review preflight before running. Stop waits for the active file to finish; completed records remain and interrupted clips restart. Use the noninteractive CLI below for agent automation. Cleanup remains separate. Do not infer Explorer compatibility from a direct launch test.
 
 For interactive Windows selection, use `archivebench-desktop --root PROJECT`. It selects an Original Footage subtree by default, proposes Archived Footage, and exposes explicit MOV/MP4/MKV, audio, data and timecode policies. Review the selected file list and chroma statement. The GUI saves an immutable shared job; preflight and a typed ARCHIVE confirmation precede full encoding. Use the CLI for automation. Desktop jobs display encode progress and continue individual encode/verification failures while preserving originals; identity conflicts and storage problems stop the batch. Legacy Proxy Watcher jobs remain with their old runner.

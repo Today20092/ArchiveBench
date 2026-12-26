@@ -1,5 +1,7 @@
 # Experiment configuration
 
+This guide covers saved `setup` plans. For progressive `bench` searches, see [goals, floors and restart rules](benchmark.md#check-a-preset-or-search-for-one-goal) and [local camera preferences](web-ui.md#manage-local-preferences).
+
 ## Default: fixed settings within a wall-clock allowance
 
 New `setup` defaults to `strategy: "fixed"`. See [quick comparison](quick-comparison.md) for five-second sections, explicit `fixed_settings`, selected/all encoders, work estimates, measured starting presets and hardware threading. `budget_minutes` includes initialization/scoring/review for this strategy. It does not tune quality or claim fresh validation. `setup --strategy tune` opts into the target-search behavior described below. Configurations without `strategy` retain legacy tuning semantics and cache identity.

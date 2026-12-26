@@ -27,9 +27,10 @@ Closing the UI with Ctrl+C stops a running job and waits for it to finish cleanl
 
 1. **Find Presets**
    - Pick clips or a folder with the built-in browser dialog (or optional native system picker on desktop).
-   - Inspect clip metadata and click **Suggest scenes** for fast non-overlapping motion/quiet/representative intervals with thumbnail previews.
+   - Review the suggested thumbnails and reasons. Tick typical scenes and difficult ones. Check [which files and recording modes are missing](benchmark.md#check-scene-coverage).
+   - Under **What do you need?**, keep **Preset pack for four goals** for the charts and slider below. For one goal, follow [Check one goal](#check-one-goal).
    - Review the **Hardware × Format Matrix**: `Match source` always preserves native chroma, bit depth, and resolution. When 4:2:2 footage is detected, **10-bit 4:2:0 original** is shown as an explicit opt-in lane so you can unlock GPU encoders and SVT-AV1 without silent conversion.
-   - Choose a progressive depth (**Scout ~3 min**, **Quick ~10 min**, **Standard ~20 min**, or **Thorough ~45 min**) and wall-clock allowance. Completed encodes are cached in a shared content-addressed store and reused when you upgrade depth or refine a point.
+   - For a pack, choose Scout, Quick, Standard or Thorough. Check the minutes before you upgrade. A custom budget carries over. Otherwise the new depth supplies its default. The runner can reuse finished encodes and score them again at higher precision.
    - Watch TanStack Charts update live over Server-Sent Events (SSE). The charts ring and label each preset in your pack and draw your quality floor as a dashed line; trials below it are faded. Dragging the floor slider moves the line as a preview (**Apply** re-picks the pack), and pointing at a preset card or a chart point highlights its counterpart.
    - Each preset card shows a frame from that encode (select it to compare with the original), the weakest VMAF against your floor, the size against the original as a picture, and the encode speed. Two goals that land on the same setting share one card.
    - **Choose with my eyes** plays a few seconds of your hardest scene. Start at the original and slide left until the picture bothers you, then go back one step. **Hold for original** compares, **Zoom in** shows real pixels, and the size per hour of video follows the slider. **I'm okay with this one** asks what the choice is for (footage to keep, footage to edit again, or client work), saves that exact setting to your Preset Library and moves your quality floor to match. Choosing the original changes nothing. The clips are 8-bit browser copies, so check grading and fine detail in your editor before you delete originals.
@@ -38,12 +39,30 @@ Closing the UI with Ctrl+C stops a running job and waits for it to finish cleanl
    - Open the standalone offline `report.html` generated beside the run for sharing.
 
 2. **Preset Library**
+   - Choose **Check on footage** to start a new test with that preset. Its old measurements stay with the original preset.
    - Browse your saved presets alongside built-in unmeasured starter presets, showing each measured preset's weakest VMAF, video bitrate and encode speed, then encoder, hardware, effort, quality, pixel format, and honest measurement status (`validated`, `measured starting point`, or `unmeasured-starter`).
    - Hand any preset directly to **Archive & Cleanup** with **Use for Archive →**, import an existing preset JSON, or delete user presets (with confirmation dialog; starters cannot be deleted).
 
 3. **Archive & Cleanup**
    - **Archive footage**: scan folders/clips, select files, choose a saved preset and per-job policies (`mov`/`mp4`/`mkv`, timecode, camera data, audio), run **Preflight job**, explicitly accept uncertain suitability when required, and execute a verified archive job with live logs and cooperative stop. A finished job shows how much smaller the archived clips are in total; that space is freed only when you delete the originals.
    - **Review originals for deletion** (separate sub-panel, also opened directly by `--view cleanup`): inspect identity-bound replacement acceptance (`visual`, `editor`, or `quality-tradeoff`), record decisions, preview eligible originals (nothing starts pre-selected), and confirm permanent deletion in a dedicated `<dialog>` (Cancel focused by default, requires typing `DELETE ORIGINALS`).
+
+Open **Project storage** after preflight for [project totals and unknown costs](archiving.md#plan-project-space). Check **Est. output** for each clip. **Low savings** flags a prediction below the minimum saving. The job still checks the actual file.
+
+## Check one goal
+
+1. In **Find Presets**, choose **Check a saved preset**, **Smallest file at my quality floor** or **Fastest encode at my quality floor**. Check requires a starting preset. For size or speed, leave it blank to choose one format and the encoders yourself.
+2. Check the selected scenes, **Minimum VMAF**, optional **Max video GiB/hour** and time budget. Each [single goal](benchmark.md#check-a-preset-or-search-for-one-goal) uses Thorough. Leave **Purpose** at **No saved preference** to start without camera history.
+3. Compare the saved setting with each attempt. Read the weakest scene, scenes below the floor, tuning coverage and fresh checks. Expand **Encoder options** when available. The nearest alternative shows a byte difference only for comparable coverage. A partial measurement cannot tell you the full size difference.
+4. Check that the selected setting is validated at your floor. Save a tested alternative separately. The original library entry stays unchanged. Use a separate job exception for any [stronger per-file setting](archiving.md#reusable-project-jobs).
+
+## Manage local preferences
+
+Only a choice on the **Choose with my eyes** moving-picture slider can teach ArchiveBench a starting setting. Choose a purpose after accepting the clip. A complete tuning result with enough recording details can save a separate preference for Keep, Edit or Client. A numeric floor or a benchmark win alone cannot teach that preference.
+
+In a later size or speed search, matching the purpose, recording modes and output format lets ArchiveBench try that encoder, effort and quality first if available. Camera model helps when present. Similar cameras can share a mode. A starting preset takes precedence. The new footage still needs its own measurements.
+
+**Reset** beside the pack floor restores that run's default targets. To inspect the local profile use `archivebench calibrate profile`. To forget **all** saved preferences and the personal floor use `archivebench calibrate profile --clear`. Saved presets and run files remain.
 
 ## Safety and recovery
 

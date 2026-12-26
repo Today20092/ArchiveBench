@@ -19,6 +19,22 @@ archivebench --json pack RUN/results.json --save PRESETS_DIR
 - Upgrade in place by re-running `bench` with the same `--output` folder and `--depth quick`, `standard`, or `thorough`; finished encodes are reused from cache.
 - Inspect `RUN/report.html` offline or open it interactively with `archivebench ui --run RUN`.
 
+## One goal
+
+Inspect `archivebench --json scenes SOURCE --count 3 --thumbnails`. Report omitted groups and sources. Review motion, detail and shadows. Packet volume and even spacing are fallback suggestions. Reserve distinct fresh intervals.
+
+```powershell
+archivebench --json bench SOURCE --output CHECK --preset PRESET.json --floor 93 --budget 45
+archivebench --json bench SOURCE --output SMALL --goal smallest --floor 93 --purpose keep
+archivebench --json bench SOURCE --output FAST --goal fastest --floor 93 --max-gib-hour 12
+```
+
+Run only the agreed search. Use Thorough and one format. A preset fixes encoder, effort and format. Compare its first attempt with any proposed change. Rank by tuning video bytes or encode time. The optional cap covers tuning video only. Only the user's moving-slider selection can teach a compatible camera and purpose preference (`keep`, `edit`, `client`). It changes trial order only. A preset overrides it. `calibrate profile --clear` clears all preferences and the personal floor.
+
+Report `discovery` attempts, weakest section, full tuning and fresh coverage, and the status at the requested floor. Require one full score on every required section for the exact variant, encoder, effort and quality. Recheck after a floor change. A fresh 93.5 fails 95. Keep partial, failed and provisional choices out of recommendations. Never tune from fresh scores. Save alternatives separately.
+
+Repeat the same command within the authorized budget to resume a frozen choice. Each invocation has a new allowance. Change the search in a new folder. Use `session_timing` for phase times, first score, provisional and qualified milestones and trial reuse. Separate cached encode and scoring times from elapsed time and preset save/reload.
+
 ## Quick fixed comparison (custom config)
 
 Before launching or resuming, read [wait-what](wait-what.md) and show a concise brief from the saved config, plan and local discovery. This disclosure is required even when execution is already authorized; reuse that authorization rather than adding a confirmation gate.
