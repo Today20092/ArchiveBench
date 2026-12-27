@@ -15,7 +15,7 @@ from .archive import read_manifest, safe
 from .core import save
 from .hashes import matches
 from .locks import locked
-from .recovery import ARCHIVED
+from .recovery import ARCHIVED, _saved_path
 
 FILE = "problem-reports.json"
 KINDS = ("problem", "positive", "tie")
@@ -89,11 +89,11 @@ def _identity(root: Path, clip: str) -> dict[str, Any]:
         raise ValueError("No archive manifest in this destination")
     path = Path(clip)
     name = (path.relative_to(root) if path.is_absolute() else path).as_posix()
-    old_root = Path(manifest["output_root"])
+    old_root = _saved_path(manifest["output_root"])
     for record in manifest["records"]:
         if record["status"] not in ARCHIVED:
             continue
-        if Path(record["output"]).relative_to(old_root).as_posix() != name:
+        if type(old_root)(record["output"]).relative_to(old_root).as_posix() != name:
             continue
         output = safe(root / name, root)
         # A damaged or lost copy is worth reporting; say which state the report was made in.
