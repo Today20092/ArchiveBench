@@ -1,7 +1,10 @@
+import json
+import sys
 from pathlib import Path
 from subprocess import CompletedProcess
 
 from archivebench import progressive
+from archivebench.cli import main
 from archivebench.progressive import suggest_scenes
 from archivebench.validation import validation_sections
 
@@ -99,3 +102,141 @@ def test_packet_fallback_uses_median_and_peak(tmp_path, monkeypatch):
     scenes = suggest_scenes([tmp_path], count=2, sample_seconds=2)
     assert all(s["selection_method"] == "packets" for s in scenes)
     assert [s["observations"]["packet_bytes"] for s in scenes] == [20, 90]
+
+
+def _observed(monkeypatch, windows):
+    """Give each window its own (brightness, detail, motion), or None for an unreadable one."""
+
+    def observe(ffmpeg, path, start):
+        values = windows[path.name].get(start, (100, 20, 0))
+        if values is None:
+            return None
+        return dict(zip(("brightness", "detail", "motion", "shadow_variation"), (*values, 0)))
+
+    monkeypatch.setattr("archivebench.sampling.observe", observe)
+
+
+def _starts(scenes, *roles):
+    return [s["start"] for s in scenes if s["role"] in roles]
+
+
+CURRENT = ("representative", "demanding")
+
+
+def test_the_darkest_window_joins_the_current_picks(tmp_path, monkeypatch):
+    _folder(tmp_path, monkeypatch, {"clip.mp4": ("24/1", "yuv420p")}, duration=60)
+    dark, flat, busy = 22, 33, 44
+    signals = {"clip.mp4": {dark: (10, 2, 0), flat: (200, 3, 0), busy: (100, 30, 30)}}
+    _observed(monkeypatch, signals)
+    scenes = suggest_scenes([tmp_path], count=3, sample_seconds=5)
+    assert _starts(scenes[:3], *CURRENT) == [0, busy, 11]
+    [added] = scenes[3:]
+    assert (added["start"], added["role"], added["id"]) == (dark, "darkest", "scene-4")
+    assert added["label"] == "clip.mp4 (darkest)"
+    assert added["reason"] == "Darkest of 6 windows looked at"
+    found = {"scene": "scene-4", "reason": added["reason"], "clips_not_measured": 0}
+    assert all(s["darkest"] == found for s in scenes)
+    assert scenes == suggest_scenes([tmp_path], count=3, sample_seconds=5)
+
+
+def test_a_current_pick_that_is_as_dark_is_not_repeated(tmp_path, monkeypatch):
+    _folder(tmp_path, monkeypatch, {"clip.mp4": ("24/1", "yuv420p")}, duration=60)
+    _observed(monkeypatch, {"clip.mp4": {22: (98, 19.5, 0)}})
+    scenes = suggest_scenes([tmp_path], count=2, sample_seconds=5)
+    assert len(scenes) == 2 and {s["role"] for s in scenes} <= set(CURRENT)
+    found = scenes[0]["darkest"]
+    assert found["scene"] in ("scene-1", "scene-2") and "already" in found["reason"]
+
+
+def test_missing_images_leave_the_darkest_unmeasured(tmp_path, monkeypatch):
+    modes = {"a.mp4": ("24/1", "yuv420p"), "b.mp4": ("60/1", "yuv420p")}
+    _folder(tmp_path, monkeypatch, modes, duration=60)
+    _observed(monkeypatch, {"a.mp4": {22: None}, "b.mp4": {11: None}})
+    monkeypatch.setattr(progressive.core, "run", lambda *a, **kw: "")
+    scenes = suggest_scenes([tmp_path], count=3, sample_seconds=5)
+    assert len(scenes) == 3 and all(s["selection_method"] == "spacing" for s in scenes)
+    found = scenes[0]["darkest"]
+    assert found["scene"] is None and "Not measured" in found["reason"]
+    assert found["clips_not_measured"] == 2
+    # One readable clip still gives an answer, with the gap counted.
+    _observed(monkeypatch, {"a.mp4": {22: None}, "b.mp4": {44: (10, 2, 0)}})
+    scenes = suggest_scenes([tmp_path], count=2, sample_seconds=5)
+    [dark] = [s for s in scenes if s["role"] == "darkest"]
+    assert Path(dark["path"]).name == "b.mp4" and dark["start"] == 44
+    assert dark["darkest"]["clips_not_measured"] == 1
+
+
+def test_black_windows_are_not_the_darkest_picture(tmp_path, monkeypatch):
+    _folder(tmp_path, monkeypatch, {"clip.mp4": ("24/1", "yuv420p")}, duration=60)
+    _observed(monkeypatch, {"clip.mp4": {33: (0, 0, 0), 22: (10, 2, 0)}})
+    scenes = suggest_scenes([tmp_path], count=2, sample_seconds=5)
+    assert _starts(scenes, "darkest") == [22]
+    _observed(monkeypatch, {"clip.mp4": dict.fromkeys(range(0, 56, 11), (0, 0, 0))})
+    scenes = suggest_scenes([tmp_path], count=2, sample_seconds=5)
+    assert len(scenes) == 2 and scenes[0]["darkest"]["scene"] is None
+
+
+def test_the_darkest_pick_respects_the_requested_number_and_the_limit(tmp_path, monkeypatch):
+    modes = {f"{i}.mp4": ("24/1", "yuv420p") for i in range(6)}
+    _folder(tmp_path, monkeypatch, modes, duration=60)
+    _observed(monkeypatch, {name: {22: (10, 2, 0)} for name in modes})
+    for count, total in ((1, 1), (2, 3), (5, 6), (6, 6)):
+        scenes = suggest_scenes([tmp_path], count=count, sample_seconds=5)
+        assert len(scenes) == total
+        assert len(_starts(scenes, *CURRENT)) == count
+    assert "limit" in scenes[0]["darkest"]["reason"]
+
+
+def test_the_darkest_pick_never_uses_up_the_fresh_section(tmp_path, monkeypatch):
+    clip = str((tmp_path / "clip.mp4").resolve())
+    for duration in (20, 25, 30, 40, 60):
+        _folder(tmp_path, monkeypatch, {"clip.mp4": ("24/1", "yuv420p")}, duration=duration)
+        windows = min(6, duration // 5)
+        starts = [round((duration - 5) * i / (windows - 1), 6) for i in range(windows)]
+        for dark in starts:
+            for busy in starts:
+                _observed(monkeypatch, {"clip.mp4": {busy: (100, 30, 30), dark: (10, 2, 0)}})
+                scenes = suggest_scenes([tmp_path], count=2, sample_seconds=5)
+                before = validation_sections(scenes[:2], {clip: duration})
+                after = validation_sections(scenes, {clip: duration})
+                if "unavailable" not in before[0]:
+                    assert "unavailable" not in after[0]
+        scenes = suggest_scenes([tmp_path], count=3, sample_seconds=5, reserve_validation=True)
+        assert "start" in validation_sections(scenes, {clip: duration})[0]
+
+
+def test_footage_with_no_spare_window_keeps_its_exact_picks(tmp_path, monkeypatch):
+    """An unfinished single-goal run compares these saved fields when it resumes."""
+    _folder(tmp_path, monkeypatch, {"clip.mp4": ("24/1", "yuv420p")}, duration=20)
+    _observed(monkeypatch, {"clip.mp4": {0: (10, 2, 0), 5: (200, 3, 0)}})
+    scenes = suggest_scenes([tmp_path], count=3, sample_seconds=5, reserve_validation=True)
+    saved = [(s["start"], s["label"], s["reason"]) for s in scenes]
+    assert saved == [
+        (0, "clip.mp4 (representative)", "Near typical brightness, detail and motion"),
+        (5, "clip.mp4 (demanding)", "Higher motion, detail or shadow variation"),
+    ]
+
+
+def test_bench_names_its_sections_and_a_rerun_keeps_the_saved_ones(tmp_path, monkeypatch, capsys):
+    footage, output = tmp_path / "footage", tmp_path / "run"
+    footage.mkdir()
+    output.mkdir()
+    _folder(footage, monkeypatch, {"clip.mp4": ("24/1", "yuv420p")}, duration=60)
+    _observed(monkeypatch, {"clip.mp4": {18: (10, 2, 0)}})
+    plans = []
+    monkeypatch.setattr(progressive, "run_progressive", lambda plan, out: plans.append(plan) or {})
+    command = ["archivebench", "--json", "bench", str(footage / "clip.mp4"), "--output"]
+    command += [str(output), "--goal", "smallest", "--encoder", "libx264"]
+    monkeypatch.setattr(sys, "argv", command)
+    main()
+    assert len(plans[0]["samples"]) == 4
+    shown = capsys.readouterr().err
+    assert "Sections to encode for each setting: 4 (20 s of footage)" in shown
+    assert "clip.mp4 (darkest) at 18 s: Darkest of 6 windows looked at" in shown
+    # A run saved before the darkest pick existed holds three sections.
+    saved = {**plans[0], "samples": plans[0]["samples"][:3]}
+    results = {"strategy": "progressive", "config": saved}
+    (output / "results.json").write_text(json.dumps(results), encoding="utf-8")
+    main()
+    assert plans[1]["samples"] == saved["samples"]
+    assert "for each setting: 3 (15 s" in capsys.readouterr().err
