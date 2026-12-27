@@ -140,25 +140,25 @@
         <span class="tabular">${w(qe(o.duration))}</span>
         <span class="chip">${w(String(o.codec).toUpperCase())}</span>
         <span class="chip ${o.is_422?"warn":""}">${w(To(o.pix_fmt))}</span>
-      </div>`).join("")}</div>${t.length>n.length?`<p class="note" style="margin-top:8px">and ${t.length-n.length} more clips</p>`:""}`}function Bu(){let e=f("bench-scenes");f("bench-scenes-block").hidden=!m.scenes.length;let t=m.scenes[0],n=[["untested_groups","group"],["untested_sources","source"]].filter(([o])=>Number.isInteger(t?.[o])).map(([o,r])=>le(t[o],r));f("scene-coverage").hidden=!n.length,f("scene-coverage").textContent=`Outside these suggestions \xB7 ${n.join(" \xB7 ")}`,e.innerHTML=m.scenes.map((o,r)=>`<article class="scene-card ${o.enabled?"selected":""}">
-        ${o.thumbnail?`<img class="scene-thumb" src="${w(o.thumbnail)}" alt="Frame from ${w(o.label)}">`:'<div class="scene-thumb none">No preview</div>'}
+      </div>`).join("")}</div>${t.length>n.length?`<p class="note" style="margin-top:8px">and ${t.length-n.length} more clips</p>`:""}`}function Bu(){let e=f("bench-scenes");f("bench-scenes-block").hidden=!m.scenes.length;let t=m.scenes[0],n=[["untested_groups","group"],["untested_sources","source"]].filter(([r])=>Number.isInteger(t?.[r])).map(([r,i])=>le(t[r],i)),o=t?.darkest&&!t.darkest.scene?[`Darkest section: ${t.darkest.reason}`]:[];f("scene-coverage").hidden=!n.length&&!o.length,f("scene-coverage").textContent=[...n.length?["Outside these suggestions",...n]:[],...o].join(" \xB7 "),e.innerHTML=m.scenes.map((r,i)=>`<article class="scene-card ${r.enabled?"selected":""}">
+        ${r.thumbnail?`<img class="scene-thumb" src="${w(r.thumbnail)}" alt="Frame from ${w(r.label)}">`:'<div class="scene-thumb none">No preview</div>'}
         <div class="scene-body">
           <label class="check scene-pick">
-            <span><input type="checkbox" data-scene-enable="${r}" ${o.enabled?"checked":""}>Include</span>
-            <span class="chip">${w(o.role)}</span>
+            <span><input type="checkbox" data-scene-enable="${i}" ${r.enabled?"checked":""}>Include</span>
+            <span class="chip">${w(r.role)}</span>
           </label>
-          <p class="note scene-file">${w(String(o.path).split(/[\\/]/).pop())}</p>
-          ${o.reason?`<p class="note">${w(o.reason)}</p>`:""}
+          <p class="note scene-file">${w(String(r.path).split(/[\\/]/).pop())}</p>
+          ${r.reason?`<p class="note">${w(r.reason)}</p>`:""}
           <div class="scene-inputs">
             <label class="field">Start (s)
-              <input type="number" min="0" step="0.1" data-scene-start="${r}" value="${w(o.start)}">
+              <input type="number" min="0" step="0.1" data-scene-start="${i}" value="${w(r.start)}">
             </label>
             <label class="field">Length (s)
-              <input type="number" min="0.2" max="60" step="0.1" data-scene-len="${r}" value="${w(o.seconds)}">
+              <input type="number" min="0.2" max="60" step="0.1" data-scene-len="${i}" value="${w(r.seconds)}">
             </label>
           </div>
         </div>
-      </article>`).join(""),e.querySelectorAll("[data-scene-enable]").forEach(o=>{o.addEventListener("change",()=>{m.scenes[Number(o.dataset.sceneEnable)].enabled=o.checked,o.closest(".scene-card").classList.toggle("selected",o.checked),$e()})}),e.querySelectorAll("[data-scene-start]").forEach(o=>{o.addEventListener("change",()=>{m.scenes[Number(o.dataset.sceneStart)].start=Math.max(0,Number(o.value)||0)})}),e.querySelectorAll("[data-scene-len]").forEach(o=>{o.addEventListener("change",()=>{m.scenes[Number(o.dataset.sceneLen)].seconds=Math.max(.2,Math.min(60,Number(o.value)||5))})}),$e()}var Ru={verified:["\u2713","Verified"],candidate:["\u25CB","Candidate"],unsupported:["\u2013","Unsupported"],unknown:["?","Needs probe"]};function Gu(){let e=m.matrix;if(!e)return;f("matrix-422-banner").hidden=!e.has_422,f("matrix-toolbar").hidden=!1;let t=[...e.encoders].sort((l,u)=>Number(u.hardware)-Number(l.hardware)),n=new Map(e.cells.map(l=>[`${l.lane}::${l.encoder}`,l])),o=m.matrixHideUnsupported?t.filter(l=>m.selectedEncoders.has(l.encoder)?!0:e.lanes.some(u=>{let d=n.get(`${u.id}::${l.encoder}`)?.status;return d==="verified"||d==="candidate"})):t,r=t.length-o.length,i=f("matrix-filter-btn");i.setAttribute("aria-pressed",String(m.matrixHideUnsupported)),i.textContent=m.matrixHideUnsupported?`Show all ${t.length} encoders${r>0?` (${r} hidden)`:""}`:"Show compatible encoders only";let s=o.filter(l=>l.hardware).length,c=o.length-s,a=l=>s&&l===s?"group-start":"";f("matrix-container").innerHTML=`<div class="table-wrap">
+      </article>`).join(""),e.querySelectorAll("[data-scene-enable]").forEach(r=>{r.addEventListener("change",()=>{m.scenes[Number(r.dataset.sceneEnable)].enabled=r.checked,r.closest(".scene-card").classList.toggle("selected",r.checked),$e()})}),e.querySelectorAll("[data-scene-start]").forEach(r=>{r.addEventListener("change",()=>{m.scenes[Number(r.dataset.sceneStart)].start=Math.max(0,Number(r.value)||0)})}),e.querySelectorAll("[data-scene-len]").forEach(r=>{r.addEventListener("change",()=>{m.scenes[Number(r.dataset.sceneLen)].seconds=Math.max(.2,Math.min(60,Number(r.value)||5))})}),$e()}var Ru={verified:["\u2713","Verified"],candidate:["\u25CB","Candidate"],unsupported:["\u2013","Unsupported"],unknown:["?","Needs probe"]};function Gu(){let e=m.matrix;if(!e)return;f("matrix-422-banner").hidden=!e.has_422,f("matrix-toolbar").hidden=!1;let t=[...e.encoders].sort((l,u)=>Number(u.hardware)-Number(l.hardware)),n=new Map(e.cells.map(l=>[`${l.lane}::${l.encoder}`,l])),o=m.matrixHideUnsupported?t.filter(l=>m.selectedEncoders.has(l.encoder)?!0:e.lanes.some(u=>{let d=n.get(`${u.id}::${l.encoder}`)?.status;return d==="verified"||d==="candidate"})):t,r=t.length-o.length,i=f("matrix-filter-btn");i.setAttribute("aria-pressed",String(m.matrixHideUnsupported)),i.textContent=m.matrixHideUnsupported?`Show all ${t.length} encoders${r>0?` (${r} hidden)`:""}`:"Show compatible encoders only";let s=o.filter(l=>l.hardware).length,c=o.length-s,a=l=>s&&l===s?"group-start":"";f("matrix-container").innerHTML=`<div class="table-wrap">
     <table class="matrix-table">
       <thead>
         <tr>

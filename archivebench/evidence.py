@@ -162,6 +162,12 @@ def _sha(value: Any) -> str | None:
     return _match(r"[0-9a-f]{64}", value)
 
 
+def _file_hash(value: Any) -> str | None:
+    """The hash of an archived file with its algorithm; one recorded without it is SHA-256."""
+    found = _match(r"(blake3:)?[0-9a-f]{64}", value)
+    return f"sha256:{found}" if found and ":" not in found else found
+
+
 def _ratio(value: Any) -> str | None:
     return _match(r"\d{1,12}(/\d{1,12})?", value)
 
@@ -227,10 +233,13 @@ def _record(folder: Path, name: str, rows: str) -> Row:
 
 
 def _hashes(value: Any) -> Generator[str]:
-    """Every SHA-256 value in a raw record, as a key or a value at any depth."""
+    """Every 256-bit hash in a raw record, as a key or a value at any depth.
+
+    The name of any algorithm before it is left out, so an unknown one cannot escape either.
+    """
     if isinstance(value, str):
-        if re.fullmatch(r"[0-9a-fA-F]{64}", value):
-            yield value.lower()
+        if found := re.fullmatch(r"(?:.*:)?([0-9a-fA-F]{64})", value):
+            yield found[1].lower()
     elif isinstance(value, dict):
         for key in value.keys() - SHARED_KEYS:
             yield from _hashes(key)
@@ -525,8 +534,8 @@ def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
         # Windows rules read both kinds of path and ignore case, as the runner does.
         path = PureWindowsPath(str(record.get("source")))
         done.add(path)
-        source = _sha(record.get("source_hash"))
-        source = f"sha256:{source}" if source else None
+        source = _file_hash(record.get("source_hash"))
+        algorithm, _, output = (_file_hash(record.get("output_hash")) or "sha256:").partition(":")
         # Only a manifest without a job applies its own settings to every file.
         settings, setting = _archive_setting(_dict(record.get("settings")))
         if not job and not record.get("settings"):
@@ -544,7 +553,7 @@ def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
         facts = {
             "settings": settings,
             "values": values,
-            "output_sha256": _sha(record.get("output_hash")),
+            f"output_{algorithm}": output or None,
             "reasons": reasons,
             # The manifest keeps the tools and machine of its latest run only.
             "unknown": [*unknown, "encode seconds", "tool build", "machine"],

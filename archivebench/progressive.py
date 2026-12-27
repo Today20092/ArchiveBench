@@ -612,11 +612,14 @@ def suggest_scenes(
     ffmpeg: str = "ffmpeg",
     ffprobe: str = "ffprobe",
 ) -> list[dict[str, Any]]:
-    """Cover different recording modes first, then additional sources and intervals."""
-    from .sampling import observe, rank_windows, source_groups
+    """Cover different recording modes first, then additional sources and intervals.
+
+    From two scenes up, the darkest observed window joins the `count` picks.
+    """
+    from .sampling import MAX_SCENES, add_darkest, observe, rank_windows, source_groups
 
     sources = _expand_sources(paths)
-    count = max(1, min(6, int(count)))
+    count = max(1, min(MAX_SCENES, int(count)))
     sample_seconds = max(0.5, min(60.0, float(sample_seconds)))
     groups = source_groups(sources, ffprobe)
     # Only inspect images from selected sources, at most six windows apiece.
@@ -656,26 +659,20 @@ def suggest_scenes(
         )
         choices.append([{**clip, "seconds": seconds, **pick} for pick in ranked])
 
-    suggestions = []
-    for i in range(count):
-        for ranked in choices:
-            if i >= len(ranked):
-                continue
-            scene = ranked[i]
-            src = Path(scene["path"])
-            suggestions.append(
-                {
-                    **scene,
-                    "id": f"scene-{len(suggestions) + 1}",
-                    "label": f"{src.name} ({scene['role']})",
-                    "untested_sources": len(sources) - len(selected),
-                    "untested_groups": max(0, len(groups) - len(selected)),
-                    "thumbnail": _thumbnail_data_url(ffmpeg, src, scene["start"]),
-                }
-            )
-            if len(suggestions) == count:
-                return suggestions
-    return suggestions
+    picks = [ranked[i] for i in range(count) for ranked in choices if i < len(ranked)][:count]
+    darkest = add_darkest(picks, [w for ranked in choices for w in ranked], count)
+    return [
+        {
+            **scene,
+            "id": f"scene-{number}",
+            "label": f"{Path(scene['path']).name} ({scene['role']})",
+            "untested_sources": len(sources) - len(selected),
+            "untested_groups": max(0, len(groups) - len(selected)),
+            "darkest": darkest,
+            "thumbnail": _thumbnail_data_url(ffmpeg, Path(scene["path"]), scene["start"]),
+        }
+        for number, scene in enumerate(picks, 1)
+    ]
 
 
 def _config_key(trial: dict[str, Any]) -> tuple[str, str, str, int]:
@@ -2438,6 +2435,7 @@ def run_progressive(
                         lambda: stopped() or time.monotonic() >= work_end,
                         preferred=preferred,
                         first_pass=first_pass,
+                        seconds_left=lambda: work_end - time.monotonic(),
                     )
                     timing["search_finished_seconds"] = time.monotonic() - started
                 # Single-goal search replaces the four-goal exploration phases only.

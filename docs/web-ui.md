@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md) · [Windows Send to](windows-send-to.md) · [Archive jobs](archiving.md) · [Editor acceptance](editor-acceptance.md)
 
-`archivebench ui` (or `archivebench-ui`) opens the single local browser workspace that replaces the retired Textual terminal UI. It runs on Python's standard library HTTP/SSE server with zero extra Python runtime dependencies, strict Content Security Policy (`script-src 'self'`), per-session CSRF protection, and no external network requests.
+`archivebench ui` (or `archivebench-ui`) opens the single local browser workspace that replaces the retired Textual terminal UI. It runs on Python's standard library HTTP/SSE server without a web framework, strict Content Security Policy (`script-src 'self'`), per-session CSRF protection, and no external network requests.
 
 ## Launch
 
@@ -29,7 +29,7 @@ Closing the UI with Ctrl+C stops a running job and waits for it to finish cleanl
 
 1. **Find Presets**
    - Pick clips or a folder with the built-in browser dialog (or optional native system picker on desktop).
-   - Review the suggested thumbnails and reasons. Tick typical scenes and difficult ones. Check [which files and recording modes are missing](benchmark.md#check-scene-coverage). **Suggest up to** lets you request one to six scenes. **Suggest scenes again** replaces the current list and ticks only the first suggestion. For a [paired interval](optimization.md#how-much-variation-is-there), include six independent clips.
+   - Review the suggested thumbnails and reasons. Tick typical scenes and difficult ones. Check [which files and recording modes are missing](benchmark.md#check-scene-coverage). **Suggest up to** lets you request one to six scenes. From two scenes up, the darkest part can add one more. The line above the scenes says why it is missing. **Suggest scenes again** replaces the current list and ticks only the first suggestion. For a [paired interval](optimization.md#how-much-variation-is-there), include six independent clips.
    - Under **What do you need?**, keep **Preset pack for four goals** for the charts and slider below. For one goal, follow [Check one goal](#check-one-goal).
    - Review the **Hardware × Format Matrix**: `Match source` always preserves native chroma, bit depth, and resolution. When 4:2:2 footage is detected, **10-bit 4:2:0 original** is shown as an explicit opt-in lane so you can unlock GPU encoders and SVT-AV1 without silent conversion.
    - For a pack, choose Scout, Quick, Standard or Thorough. Upgrades keep the saved scenes, active formats and encoders. Each gets a new allowance. A custom budget carries over. Otherwise the new depth supplies its default. The runner can reuse finished encodes and score them again at higher precision.

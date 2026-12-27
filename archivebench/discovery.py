@@ -9,6 +9,7 @@ from .encoders import SPECS, available_efforts
 from .formats import format_variants, retention
 from .presets import resolve_settings
 from .scoring import predict_quality_curve
+from .worth import from_search
 
 
 def anchor_qualities(encoder: str, count: int = 2) -> list[int]:
@@ -131,6 +132,7 @@ def search(
     expired: Callable[[], bool],
     preferred: dict[str, Any] | None = None,
     first_pass: Callable[[], None] | None = None,
+    seconds_left: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Explore quality controls, ranking complete choices only. Holdouts are never inputs."""
     goal = config["goal"]
@@ -203,7 +205,7 @@ def search(
             finished = False
             probed_speed = False
             complete_rows = []
-            prediction = None
+            prediction = proposed_advice = None
             stop: dict[str, Any] = {"reason": "trial limit"}
             observations: dict[str, list[tuple[int, float]]] = {sid: [] for sid in required}
             for _ in range(7):
@@ -223,6 +225,8 @@ def search(
                     record.update(reason=reason, evaluation_seconds=0.0)
                     if prediction is not None:
                         record["prediction"] = prediction
+                        if proposed_advice:
+                            record["worth"] = proposed_advice
                 attempts.append(record)
                 for sid in order:
                     if expired():
@@ -332,10 +336,27 @@ def search(
                             threshold,
                         )
                         if suggestion:
+                            # Advice only: nothing below reads it to pick or skip a trial.
+                            estimate = suggestion.pop("best_prediction", None)
+                            estimate = suggestion.get("prediction", estimate)
+                            advice = None
+                            if seconds_left and estimate:
+                                advice = from_search(
+                                    goal,
+                                    estimate,
+                                    winner,
+                                    samples,
+                                    seconds_left(),
+                                    7 - len(tried),
+                                    untested - len(tried),
+                                )
                             if "quality" not in suggestion:
                                 stop = {"reason": "below minimum improvement", **suggestion}
+                                if advice:
+                                    stop["worth"] = advice
                                 break
                             q, prediction = suggestion["quality"], suggestion["prediction"]
+                            proposed_advice = advice
                             reason = "expected improvement per second"
                             continue
                 if passing is not None and failing is not None:

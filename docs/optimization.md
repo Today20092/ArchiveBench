@@ -76,7 +76,7 @@ Open **Limits, sample rates and uncertainty** or a step on a curve. ArchiveBench
 - With at least six matching, independent and representative sources, the report gives median changes and exact two-sided sign intervals with at least 95% coverage. Each interval covers one comparison and one measure, such as the weakest VMAF per source, encoding hours or video GiB per input hour. An interval that includes zero is inconclusive. It cannot bound the worst scene, all comparisons together, future footage or model error.
 - Repeated encodes measure timing noise. For each repeated section, divide the sample standard deviation by its mean. The report gives the median of those percentages. Repeats add no independent sources. One timing per section cannot show this variation.
 
-For a quick preset check, one search can be enough. For a paired interval, start with at least six independent clips. Single-goal searches suggest up to three scenes by default. In Step 1 choose **Suggest up to → 6 scenes**, click **Suggest scenes again** and tick one scene per clip. In the terminal, use `--scenes 6` on a new `bench` run. Check that six different sources are represented, allow a longer time budget and leave room for fresh checks. You need two comparable settings measured on all six clips.
+For a quick preset check, one search can be enough. For a paired interval, start with at least six independent clips. Single-goal searches suggest up to three scenes by default, plus one for the darkest part. In Step 1 choose **Suggest up to → 6 scenes**, click **Suggest scenes again** and tick one scene per clip. In the terminal, use `--scenes 6` on a new `bench` run. Check that six different sources are represented, allow a longer time budget and leave room for fresh checks. You need two comparable settings measured on all six clips.
 
 ## Choose the next test
 
@@ -96,6 +96,21 @@ archivebench bench "D:\Next\Originals" --output runs/speed --goal fastest --floo
 **What to check.** Read **Predictions and measurements**, the stop reasons and the untested count. A predicted spread of one standard deviation differs from the paired source intervals above. Finding the quality boundary can leave faster settings unexplored. Searching for them can take more time even when the final encode is faster. For example, 10 extra minutes of search pay back after two input hours if you save 5 minutes of encoding per hour.
 
 See [prior runs and cache reuse](benchmark.md#reuse-a-starting-setting), [option limits](configuration.md#search-and-analysis-options) and the [synthetic comparison](roadmap.md#compare-search-accuracy). No model guarantees the best setting or visual fidelity.
+
+## Is the next test worth its time?
+
+With Bayesian search on, the terminal prints **Payback advice** under each proposed test and under a percentage stop. JSON has it as `worth` in `discovery.attempts` and `discovery.stops`. It is advice only. It never changes which tests run, the percentage rule or the choice.
+
+For **Fastest**, it compares the encoding time the test is expected to save over the sampled clips with the time the test takes. The expected gain already includes the chance of passing, so that chance is not applied again.
+
+| Example | Result |
+| --- | ---: |
+| 5-minute test, 60% chance of saving 40 minutes | +19 min, continue |
+| 5-minute test, 60% chance of saving 4 minutes | −2.6 min, stop |
+
+The verdict is **stop** when the time or per-encoder test limit is used up, or the test does not fit before the time reserved for fresh checks. It is **cannot decide** without a passing baseline, a predicted runtime or every clip's duration. For **Smallest** it is also **cannot decide**: ArchiveBench does not convert bytes saved into time or money.
+
+The project here is only the sampled clips, video encoding only. It leaves out other footage, setup, verification and transfer. The model has few observations. A stop does not mean every setting was tested.
 
 ## Did the extra testing pay off?
 
