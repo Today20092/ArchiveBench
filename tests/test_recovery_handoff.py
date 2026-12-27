@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -80,6 +81,50 @@ def test_reader_agrees_on_the_fixture(version, tmp_path):
     # A drive that is not there.
     assert both(bundle, tmp_path / "unplugged")["counts"]["missing"] == 3
     assert tree(FIXTURE) == before
+
+
+def test_reader_agrees_on_names_that_differ_by_case_or_accents(tmp_path):
+    # Two rows whose names differ only by letter case, and one with a composed accent.
+    content = (FIXTURE / "archive" / SECOND).read_bytes()
+    names = ["Clip.mov", "clip.mov", unicodedata.normalize("NFC", "Caf\u00e9.mov")]
+    bundle, root = tmp_path / "bundle", tmp_path / "archive"
+    shutil.copytree(FIXTURE / "v2", bundle)
+    data = json.loads((bundle / "inventory.json").read_text())
+    del data["binding"]
+    row = data["files"][1]
+    data["files"] = [row | {"source": n, "output": f"{n}.archive.mkv"} for n in names]
+    data["binding"] = fingerprint(data)
+    (bundle / "inventory.json").write_text(json.dumps(data))
+    root.mkdir()
+    upper, lower, accented = (root / f"{n}.archive.mkv" for n in names)
+    upper.write_bytes(content)
+    decomposed = root / unicodedata.normalize("NFD", accented.name)
+    decomposed.write_bytes(content)
+
+    def found():
+        rows = both(bundle, root)["results"]
+        return [(r["status"], r.get("found_as")) for r in rows if r.get("group") != "companions"]
+
+    # The exact file of one row never stands in for the other.
+    accent = ("match", decomposed.name)
+    assert found() == [("match", None), ("missing", None), accent]
+    # A third spelling belongs to whichever row comes first, and to only one.
+    upper.rename(root / "CLIP.mov.archive.mkv")
+    assert found() == [("match", "CLIP.mov.archive.mkv"), ("missing", None), accent]
+    lower.write_bytes(b"other")
+    if not (root / upper.name).exists():  # this disk keeps letter case
+        assert found() == [("match", "CLIP.mov.archive.mkv"), ("changed", None), accent]
+
+
+def test_sha256_list_names_the_file_on_this_disk(archive, tmp_path):  # noqa: F811
+    (archive / "cam/0.mov.archive.mkv").rename(archive / "cam/0.MOV.archive.mkv")
+    bundle = tmp_path / "bundle"
+    export_inventory(archive, bundle, "Project", sha256_list=True)
+    assert check_list(bundle / "archive.sha256", archive) == [
+        "cam/0.MOV.archive.mkv",
+        "cam/1.mov.archive.mkv",
+    ]
+    assert both(bundle, archive)["results"][0]["found_as"] == "cam/0.MOV.archive.mkv"
 
 
 @pytest.mark.parametrize(

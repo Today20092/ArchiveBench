@@ -8,14 +8,16 @@ the same conclusions as `archivebench recovery check`, without the time of the c
 The format is described in ../recovery-inventory.md.
 """
 
+import contextlib
 import hashlib
 import json
 import ntpath
 import os
 import re
 import sys
+import unicodedata
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ARCHIVED = ("verified", "original_deleted")
 UNARCHIVED = ("keep_original", "not_worth_encoding", "pending", "failed", "unarchived")
@@ -51,6 +53,27 @@ def inside(folder: Path, name: str) -> Path:
     return path
 
 
+def alike(part: str) -> str:
+    """A name without its letter case and the way its accents are stored."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", part).casefold())
+
+
+def find(folder: Path, name: str, taken: set[str]) -> str | None:
+    """The name `name` has here: itself, or else the only file that is alike and not `taken`."""
+    paths = [PurePosixPath()]
+    for part in name.split("/"):
+        parents, paths = paths, []
+        for parent in parents:
+            with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                names = os.listdir(folder / parent)
+                paths += [parent / other for other in names if alike(other) == alike(part)]
+    found = {str(path) for path in paths}
+    if name in found:
+        return name
+    found -= taken
+    return found.pop() if len(found) == 1 else None
+
+
 def parse(recorded: str) -> tuple[str, str]:
     """Algorithm and hex digits. A hash without a name is SHA-256."""
     found = re.fullmatch(r"(blake3:)?([0-9a-f]{64})", recorded)
@@ -77,12 +100,13 @@ def check(bundle: Path, archive: Path) -> dict:
     results, duplicates = [], []
     for group, folder in (("files", archive), ("companions", bundle / "companions")):
         sources, outputs, hashes = set(), set(), {}
+        taken = {row["output"] for row in data[group] if "output" in row}
         for row in data[group]:
             if group == "files":
                 source = relative(row["source"])
-                if source.casefold() in sources:
+                if source in sources:
                     raise ValueError("Duplicate source")
-                sources.add(source.casefold())
+                sources.add(source)
                 if row["status"] not in ARCHIVED:
                     if row["status"] not in UNARCHIVED or "output" in row:
                         raise ValueError("Invalid unarchived item")
@@ -92,19 +116,23 @@ def check(bundle: Path, archive: Path) -> dict:
                 if row["output"] != f"{source}.archive.{row['settings'].get('container', 'mkv')}":
                     raise ValueError("Invalid mapping")
             name = relative(row["output"])
-            if name.casefold() in outputs:
+            if name in outputs:
                 raise ValueError("Duplicate path")
-            outputs.add(name.casefold())
+            outputs.add(name)
             algorithm, expected = parse(row["sha256" if old else "hash"])
-            path = inside(folder, name)
+            found = find(folder, name, taken)
+            path = inside(folder, found or name)
             status = "missing"
-            if path.is_file():
+            if found and path.is_file():
+                taken.add(found)
                 actual = hash_file(path, algorithm)
                 status = "match" if actual == expected else "changed"
                 first = hashes.setdefault((algorithm, actual), name)
                 if first != name:
                     duplicates.append({"group": group, "first": first, "duplicate": name})
             results.append({"group": group, "output": name, "status": status})
+            if found not in (None, name):
+                results[-1]["found_as"] = found
     counts = Counter(row["status"] for row in results)
     ok = (
         not counts["missing"]

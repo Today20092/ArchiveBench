@@ -26,7 +26,8 @@ The archived media is not in this folder. The inventory holds no drive letter or
 1. Read `inventory.json` as UTF-8 JSON. Require `type` to be `"archive-recovery"` and `version` to be `1` or `2`. Refuse any other version.
 2. Remove `binding` and compare it with the SHA-256 of the rest, serialized as Python's `json.dumps(data, sort_keys=True)` does it: keys sorted, `, ` and `: ` as separators, every non-ASCII character as `\uXXXX`, numbers as Python writes them (`30`, `23.5`). The file itself is indented differently, so do not hash its bytes. The binding finds accidental edits. **It is not a signature:** anyone can edit the file and compute a new one.
 3. Treat every name as data. A name is relative, uses `/`, and has no empty, `.` or `..` part, no `\` or `:`, and no name that Windows reserves. Refuse the inventory otherwise. Do not follow links out of the chosen folder.
-4. Never write into the inventory. An edit breaks the binding and destroys the evidence of the export.
+4. Compare names exactly: `Clip.mov` and `clip.mov` are two items. Refuse a repeated `source` or `output`.
+5. Never write into the inventory. An edit breaks the binding and destroys the evidence of the export.
 
 ## Fields
 
@@ -68,14 +69,26 @@ Both algorithms give 64 hex digits, so never guess: a value without a name is SH
 
 ## Check an archive
 
-Hash each archived row's `output` below the archive root, and each companion below `companions/`. The result is `match`, `changed` or `missing`. Rows without an `output` keep their status. Then:
+Find each archived row's `output` below the archive root, and each companion below `companions/`, as below. Hash it. The result is `match`, `changed` or `missing`. Rows without an `output` keep their status. Then:
 
 - `ok`: nothing is missing or changed, and at least one archived file matched.
 - `complete`: `ok`, `selection_known`, and no row without a replacement.
 - `originals_needed`: the `source` of every row without a replacement.
 - `duplicates`: files in one group with equal content and the same algorithm.
 
-**Match files by their whole relative path, never by the file name alone.** Cameras repeat names in different folders. A file that was moved or renamed inside the archive reads as `missing`; you can find it again by its hash.
+**Match files by their whole relative path, never by the file name alone.** Cameras repeat names in different folders.
+
+### Find a file
+
+Copying to another system can change a name's letter case, or how its accents are stored. So, for each `output`:
+
+1. List the folders and collect every path that equals it when both are normalized to NFC, case-folded and normalized to NFC again, part by part.
+2. If the exact name is among them, take it.
+3. Otherwise drop each path that another row of the same group names exactly, or that an earlier row took. Take the path that remains only if there is exactly one. Else the file is `missing`.
+
+When the name on the disk differs from `output`, the result carries it in `found_as`. Its hash still decides between `match` and `changed`. Use that name when you relink.
+
+A file that was renamed or moved in any other way reads as `missing`; you can find it again by its hash.
 
 ## What is unknown
 
@@ -122,6 +135,7 @@ Get-Content -Encoding utf8 "E:\Recovery\Shoot-A\archive.sha256" | ForEach-Object
 }
 ```
 
+- **The lists use the names that the files have on the disk at export.** If a later copy changes letter case or accents, a disk that keeps them reports those files as failed. Use `recovery check` or the reader, or export again from that copy.
 - **The lists cover only archived files and companions.** A partial archive passes them. Read `complete` and `originals_needed` in the inventory.
 - **A list is written only when every listed file matches its recorded hash.** Otherwise the export stops and publishes no inventory, because a shorter list would pass and hide the damaged file.
 - The lists are plain text outside the `binding`. `recovery check` does not read them. Keep them with the folder, and use the inventory's hashes if the two disagree.
