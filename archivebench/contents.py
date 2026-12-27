@@ -14,6 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .allocation import fit_contents, fit_lines
 from .archive import EXTENSIONS, MINIMUM_SAVING, candidates, meets_minimum_saving, safe
 from .choices import (
     KEEP,
@@ -528,6 +529,7 @@ def preview_contents(
     group_choices: list[str] | None = None,
     file_choices: list[str] | None = None,
     presets: dict[str, dict[str, Any]] | None = None,
+    fit_reserve_bytes: int | None = None,
     ffprobe: str = "ffprobe",
     cache: dict[tuple, Any] | None = None,
     progress: Callable[[str, int, int], None] = lambda *_: None,
@@ -539,6 +541,7 @@ def preview_contents(
     the copy covers `copy_of`. The choices stay in the result until a job is created.
     `cache` keeps what was read from unchanged files for the next call. `progress` gets a stage,
     the files done and their total.
+    `fit_reserve_bytes` also proposes one option per group that fits on `destination`.
     Ctrl+C returns what was seen so far with `status` "interrupted" and unknown totals.
     """
     output = None if copy_gb is None else copy_gb * 1e9
@@ -563,6 +566,13 @@ def preview_contents(
     chosen = bool(prefer or group_choices or file_choices)
     if chosen and copy_of:
         raise ValueError("Use --copy-of or the --prefer, --group and --pick choices, not both")
+    if fit_reserve_bytes is not None:
+        if chosen:
+            raise ValueError("The fit proposes the choices; leave out --prefer, --group and --pick")
+        if not (destination and presets):
+            raise ValueError("A fit needs --destination and a preset for the smaller files")
+        if fit_reserve_bytes < 0:
+            raise ValueError("--fit-reserve-bytes must be zero or more")
     choices = make_choices(
         prefer,
         group_choices,
@@ -701,6 +711,27 @@ def preview_contents(
             "options.*.playback[].short_check",
         ],
     }
+    if fit_reserve_bytes is not None:
+        drive = _drive(destination)
+        unknown = (
+            "The scan is incomplete"
+            if not complete
+            else "The destination folder is offline or missing"
+            if drive["available_bytes"] is None
+            else None
+        )
+        report["fit"] = (
+            {"fits": None, "unknown_because": unknown}
+            if unknown
+            else fit_contents(
+                rows,
+                found,
+                presets or {},
+                free_bytes=drive["available_bytes"],
+                reserve_bytes=fit_reserve_bytes,
+            )
+        )
+        report["untrusted_fields"].append("fit.excluded[].reason")
     for row in rows:
         for key in ("_links", "_modified", "_archive"):
             del row[key]
@@ -827,6 +858,8 @@ def contents_text(report: dict[str, Any]) -> str:
     if report["probe_errors"]:
         lines.append(f"\nffprobe gave no video details for {report['probe_errors']} files.")
     lines += _choices_text(report)
+    if "fit" in report:
+        lines += fit_lines(report["fit"], _size, GROUPS)
     names = ", ".join(GROUPS[group].lower() for group in storage["copy_of"]) or "nothing"
     not_applicable = extra["not_applicable_because"]
     lines += [

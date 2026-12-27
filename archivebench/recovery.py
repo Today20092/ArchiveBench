@@ -1,18 +1,21 @@
 """Portable hash evidence. Nothing here imports job or cleanup decisions."""
 
+import hashlib
 import json
 import ntpath
+import os
 import shutil
+import unicodedata
 from collections import Counter
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from .archive import manifest_owned, read_manifest, safe
 from .core import fingerprint
 from .formats import retention
 from .hashes import check_hash, file_hash
-from .jobs import validate_job
+from .jobs import exceptions_by_file, validate_job
 from .mux import suffix
 from .presets import resolve_settings
 
@@ -66,27 +69,55 @@ def _settings(settings: dict) -> dict:
     }
 
 
-def _snapshot(root: Path) -> tuple[Path, dict]:
+def _saved_path(value: str) -> PurePath:
+    """A folder as the system that wrote the archive names it, which may not be this one."""
+    return PurePosixPath(value) if value.startswith("/") else PureWindowsPath(value)
+
+
+def _find(folder: Path, name: str, taken: set[str]) -> str | None:
+    """The name `name` has here. Copying to another system can change its letter case or how its
+    accents are stored, so a single file that differs only that way counts unless it is `taken`.
+    """
+
+    def alike(part: str) -> str:
+        return unicodedata.normalize("NFC", unicodedata.normalize("NFC", part).casefold())
+
+    paths = [PurePosixPath()]
+    for part in name.split("/"):
+        parents, paths = paths, []
+        for parent in parents:
+            try:
+                names = os.listdir(folder / parent)
+            except FileNotFoundError, NotADirectoryError:
+                continue
+            paths += [parent / other for other in names if alike(other) == alike(part)]
+    found = {str(path) for path in paths}
+    if name in found:
+        return name
+    found -= taken
+    return found.pop() if len(found) == 1 else None
+
+
+def _snapshot(root: Path) -> tuple[PurePath, dict]:
     manifest = read_manifest(root)
     if not isinstance(manifest, dict) or "job" not in manifest:
         raise ValueError("Recovery requires a saved archive job manifest")
     job = manifest["job"]
     validate_job(job)
-    source = Path(job["source_root"])
+    # The archive may have moved since, even to another system; its records keep the old folders.
+    source, saved_root = _saved_path(job["source_root"]), _saved_path(job["output_root"])
     base = resolve_settings(job["preset"])
     if (
         not source.is_absolute()
         or ".." in source.parts
-        or source.is_relative_to(root)
-        or job["output_root"] != str(root)
-        or not manifest_owned(manifest, source, root, base, job)
+        or source.is_relative_to(saved_root)
+        or not manifest_owned(manifest, source, saved_root, base, job)
     ):
         raise ValueError("Job roots or settings differ from the archive manifest")
 
     def relative(value: str) -> str:
-        return _relative(Path(value).relative_to(source).as_posix())
+        return _relative(type(source)(value).relative_to(source).as_posix())
 
-    exceptions = {item["path"].casefold(): item for item in job["exceptions"]}
     selected = [_relative(name) for name in job.get("selected_files", [])]
     selection = [relative(value) for value in manifest.get("selected_sources", [])]
     if selected and not set(selection).issubset(selected):
@@ -100,26 +131,27 @@ def _snapshot(root: Path) -> tuple[Path, dict]:
             raise ValueError("Duplicate record or file outside selection")
         records[name] = record
 
+    exceptions = exceptions_by_file(job, names or records)
     files = []
     reduction = 0
     known_sizes = True
     seen = set()
     for name in names or records:
-        if name.casefold() in seen:
+        if name in seen:
             raise ValueError("Duplicate source")
-        seen.add(name.casefold())
+        seen.add(name)
         record = records.get(name, {})
         status = record.get("status", "unarchived")
         row = {"source": name, "status": status}
         if status in ARCHIVED:
-            exception = exceptions.get(name.casefold(), {})
+            exception = exceptions.get(name, {})
             settings = resolve_settings(exception.get("preset", job["preset"]))
             output = _relative(name + suffix(settings))
             safe(root / output, root)
             if (
                 exception.get("action") == "keep-original"
                 or record.get("settings") != settings
-                or record["output"] != str(root / output)
+                or record["output"] != str(saved_root / output)
             ):
                 raise ValueError("Mapping or settings differ from saved job")
             row.update(
@@ -144,19 +176,23 @@ def _snapshot(root: Path) -> tuple[Path, dict]:
     }
 
 
-def _check(data: dict, root: Path, bundle: Path) -> dict[str, Any]:
+def _check(
+    data: dict, root: Path, bundle: Path, sums: dict[str, list[str]] | None = None
+) -> dict[str, Any]:
+    """Check every listed file. `sums` collects SHA-256 list lines of the matching ones."""
     results = []
     duplicates = []
     originals = set()
     for group, folder in (("files", root), ("companions", bundle / "companions")):
         seen = set()
         hashes = {}
+        taken = {row["output"] for row in data[group] if "output" in row}
         for row in data[group]:
             if group == "files":
                 original = _relative(row["source"])
-                if original.casefold() in originals:
+                if original in originals:
                     raise ValueError("Duplicate inventory source")
-                originals.add(original.casefold())
+                originals.add(original)
                 if row["status"] not in ARCHIVED:
                     if row["status"] not in UNARCHIVED or "output" in row:
                         raise ValueError("Invalid unarchived item")
@@ -166,21 +202,31 @@ def _check(data: dict, root: Path, bundle: Path) -> dict[str, Any]:
                 if row["output"] != original + suffix(row["settings"]):
                     raise ValueError("Invalid inventory mapping")
             name = _relative(row["output"])
-            if name.casefold() in seen:
+            if name in seen:
                 raise ValueError("Duplicate inventory path")
-            seen.add(name.casefold())
+            seen.add(name)
             expected = check_hash(row["hash"])
-            path = safe(folder / name, folder)
+            found = _find(folder, name, taken)
+            path = safe(folder / (found or name), folder)
             status = "missing"
-            if path.is_file():
-                actual = file_hash(path, expected)
+            if found and path.is_file():
+                taken.add(found)
+                also = None
+                if sums is not None and expected.startswith("blake3:"):
+                    also = hashlib.sha256()
+                actual = file_hash(path, expected, also)
                 status = "match" if actual == expected else "changed"
+                if sums is not None and status == "match":
+                    value = also.hexdigest() if also else actual
+                    sums.setdefault(group, []).append(f"{value}  {found}\n")
                 # shortcut: equal files hashed with different algorithms are not reported as
                 # duplicates; hash both ways if a mixed archive ever needs that.
                 if actual in hashes:
                     duplicates.append({"group": group, "first": hashes[actual], "duplicate": name})
                 hashes.setdefault(actual, name)
             results.append({"group": group, "output": name, "status": status})
+            if found not in (None, name):
+                results[-1]["found_as"] = found
     counts = Counter(row["status"] for row in results)
     matched = (
         not counts["missing"]
@@ -206,6 +252,7 @@ def export_inventory(
     project: str,
     assets_from: Path | None = None,
     assets: tuple[str, ...] | list[str] = (),
+    sha256_list: bool = False,
 ) -> dict[str, Any]:
     """Write only to a new folder. Publish the inventory after companion verification."""
     root, bundle = safe(archive), safe(bundle)
@@ -236,11 +283,22 @@ def export_inventory(
         with path.open("rb") as src, target.open("xb") as dst:
             shutil.copyfileobj(src, dst)
         data["companions"].append({"output": name, "hash": expected})
-    result = _check(data, root, bundle)
+    sums = {} if sha256_list else None
+    result = _check(data, root, bundle, sums)
     if any(
         row.get("group") == "companions" and row["status"] != "match" for row in result["results"]
     ):
         raise ValueError("Companion verification failed. Discard this incomplete recovery folder.")
+    if sha256_list and (result["counts"].get("missing") or result["counts"].get("changed")):
+        # A shorter list would pass `sha256sum -c` and hide the damaged file.
+        raise ValueError(
+            "A listed file is missing or changed, so no complete SHA-256 list is possible. "
+            "Discard this recovery folder, then restore the file or export without --sha256-list."
+        )
+    for group, lines in (sums or {}).items():
+        name = "archive.sha256" if group == "files" else "companions.sha256"
+        with (bundle / name).open("x", encoding="utf-8", newline="\n") as stream:
+            stream.writelines(lines)
     data.update(
         checked_at=result["checked_at"],
         counts=result["counts"],

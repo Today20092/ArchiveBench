@@ -36,7 +36,7 @@ Camera footage is large. Compressing it again saves space, but every encoder and
 - **Makes verified copies.** Archive jobs encode a project folder, check every output and resume after an interruption.
 - **Keeps originals.** Nothing is deleted until you accept the copies and approve the exact list of files to delete.
 
-Windows is the tested platform. macOS, Linux and their hardware encoders are experimental. Automated checks on x86_64 Linux cover the Python tests, reports, the Web UI in a headless browser and the installed package, all with generated footage. Linux desktops, GPU encoders and real footage are untested there. HDR, interlaced and variable-frame-rate footage are not supported.
+Windows is the tested platform. macOS, Linux and their hardware encoders are experimental. Automated checks on x86_64 Linux cover the Python tests, reports, the Web UI in a headless browser, the installed package and archives moved between Windows and Linux, all with generated footage. Linux desktops, GPU encoders and real footage are untested there. HDR, interlaced and variable-frame-rate footage are not supported.
 
 ## Install
 
@@ -98,7 +98,7 @@ archivebench job run "D:\Project\archive-job.json" --execute
 
 For a saved test plan with your own list of settings, use `setup`, `plan` and `benchmark` in the [terminal workflow](docs/terminal-workflow.md). The [configuration reference](docs/configuration.md) lists every option.
 
-To keep facts from past runs and jobs together for each client, import them into the optional [private evidence index](docs/evidence-index.md). It stays on your computer and records nothing by itself.
+To keep facts from past runs and jobs together for each client, import them into the optional [private evidence index](docs/evidence-index.md). It stays on your computer and records nothing by itself. It keeps them until you delete them, and you can correct a wrong fact or forget one client.
 
 ## How it finds settings quickly
 
@@ -137,13 +137,29 @@ Keep the `review/` folder beside the report for stills and playback. Before you 
 Start from a preset you measured, or from a built-in starter (`archivebench preset list`). Starter labels describe intent, not measured quality.
 
 - **Preflight.** `job inspect` [estimates project space](docs/archiving.md#plan-project-space) including retained streams and files you keep.
-- **Recovery.** [Export an inventory](docs/archiving.md#check-a-moved-archive), check a moved archive without the source drive and relink a copy of the editing project.
+- **Recovery.** [Export an inventory](docs/archiving.md#check-a-moved-archive), check a moved archive without the source drive, also between Windows and Linux, and relink a copy of the editing project.
 - **Resume.** Run the same `job run` command again. Verified files are skipped, and an interrupted file starts again.
 - **Files that don't fit.** A file that cannot be preserved, or would not get smaller, keeps its original.
 - **Look first.** `archivebench contents FOLDER` [shows what a finished project holds](docs/project-contents.md) and what a smaller copy would really free. It changes nothing. In the Web UI, scan a project folder under **Archive & Cleanup** to [choose what becomes smaller](docs/web-ui.md#choose-what-becomes-smaller).
 - **Check a camera mode.** `archivebench scan CLIP --identify --camera S5M2X` [lists the Lumix recording modes](docs/recording-modes.md) that could match a clip. The entries come from the manuals and are not yet checked against real files.
 - **Send to.** In Windows Explorer, right-click footage and choose **Send to > Archive footage**. See [Windows Send to](docs/windows-send-to.md).
 - **Workspace folder.** `archivebench workspace init "D:\ArchiveBench Workspace"` creates one folder for your cameras, presets, benchmarks and projects. It holds plain Markdown notes that you or an agent can read.
+
+### Check a project before you archive it
+
+These commands only read your files. They change nothing.
+
+| Question | Command |
+| --- | --- |
+| Do I already have copies of these files? | [`archivebench copies`](docs/existing-copies.md) |
+| Which files does my edit use? | [`archivebench selections`](docs/edit-selections.md) |
+| Will a smaller picture leave room to crop? | [`archivebench reframe`](docs/reframe.md) |
+| What fits in the space I have? | [`archivebench contents --fit-reserve-bytes`](docs/project-contents.md) |
+| Is it cheaper to keep originals or replace them? | [`archivebench ownership`](docs/ownership-costs.md) |
+| Which defects did the encode add? | [`archivebench defects`](docs/added-defects.md) |
+| How much does the encode differ under my LUT? | [`archivebench look`](docs/look-check.md) |
+
+After archiving, record what you saw in a clip with [`archivebench problem`](docs/problem-reports.md). Archive jobs also [learn how long each step takes](docs/timing.md) on your computer.
 
 The [archive guide](docs/archiving.md#reusable-project-jobs) covers container, timecode, camera data and audio options.
 

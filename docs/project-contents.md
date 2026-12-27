@@ -78,6 +78,27 @@ A chosen file still stays unchanged when the copy would break a rule. For exampl
 
 Each option also lists what the copy keeps: audio, captions, color, orientation, timing, timecode, camera data and file details. For a preset with settings of version 1, file details such as the camera name are copied but not checked. Change these with `--container`, `--timecode`, `--data`, `--audio` and `--drop-audio-track`, as for [archive jobs](archiving.md).
 
+## Fit the project on a drive
+
+`--fit-reserve-bytes` asks which option per group lets the whole project fit on the `--destination` drive. It only proposes; it saves and changes nothing.
+
+```powershell
+archivebench contents PROJECT --preset PRESET.json --fewer-pixels SMALL-PRESET.json `
+    --destination E:/Archive --fit-reserve-bytes 10000000000
+```
+
+It takes the drive's free bytes and subtracts, without rounding:
+
+- every file it carries unchanged, including unknown files, proxies and project files
+- your margin, which must also cover container overhead
+- working space: the largest file that could be encoded
+
+Camera clips and finished exports share the rest. Among the plans that fit, it takes the fewest steps down (keep, then smaller, then fewer pixels) and then the fewest bytes. It also says how many more bytes the next better plan needs and which group would gain.
+
+An option of unknown size never proves a fit, so use presets with their own measurements. If nothing fits, it shows the shortfall, the smallest option per group and why other options were not eligible. It never leaves a file out.
+
+The plan assumes the destination receives every file. An archive job writes only the smaller copies, so copy the other files yourself. Sizes are forecasts from the presets, and no quality floor is checked. It does not pause a job that grows past the forecast.
+
 ## Create the job
 
 Your choices are not saved while you look. To save them, copy the `job create` command that the preview prints, and replace `JOB.json` and `ARCHIVE`. On Windows it is written for PowerShell. It has the same options and a preview ID:

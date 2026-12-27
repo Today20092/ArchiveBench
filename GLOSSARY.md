@@ -14,6 +14,30 @@ A read-only account of a finished project folder: suggested file groups, uncerta
 **Project choices**:
 One option for a project (keep unchanged, a smaller file with the same size in pixels, or fewer pixels) with exceptions per group or file. They become fixed when an archive job is created, and never approve deletion.
 
+**Mark**:
+What a person says a file is worth. It changes a plan only through that person's rule.
+
+**Unresolved clip**:
+A clip in an edit that does not surely point to one file. Every file it could mean stays unchanged.
+
+**Lineage**:
+What an archive record shows a file was made from. Without a record it is unknown.
+
+**Working space**:
+Free room for the largest file that could be encoded, beside the space the results need.
+
+**Added defect**:
+A change measured in an encode against the matching source frames. It is a measurement, not a verdict.
+
+**Look check**:
+The difference between a source section and its encode after one identical LUT and stress chain.
+
+**Problem report**:
+The owner's observation about one archived clip. No report means unknown, not good.
+
+**Viewing copy**:
+A smaller extra copy for watching. The originals are kept in full, so it reclaims no space.
+
 **Potential savings**:
 Bytes that would be freed if verified copies replaced their originals. Reclaimed bytes are those already freed by an approved cleanup; an extra copy reclaims none.
 
@@ -75,6 +99,9 @@ A distinct bend where further gains in quality start to cost more. Time and stor
 
 **Expected improvement**:
 The model's estimate of the percentage reduction a test could deliver over the best passing size or encode time, accounting for the chance of success.
+
+**Payback advice**:
+Whether one more search test is worth its time: continue, stop or cannot decide. It compares time only and never changes which tests run.
 
 **Measured starting point**:
 An exportable preset supported by the listed short measurements. It does not imply fresh validation, visual acceptance or suitability for untested footage.

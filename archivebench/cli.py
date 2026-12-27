@@ -30,8 +30,10 @@ from .jobs import create_job, discover_job, plan_report, resume_destination, run
 from .selection import chosen_job, selected_job
 from .choices import OPTIONS, USES, option_presets
 from .contents import contents_text, preview_contents, shorten
+from .copies import copies_text, find_copies
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
+from . import problems
 from . import recovery as archive_recovery
 from .hardware_limits import check_capability, LAYOUTS
 from . import optimization, worth
@@ -251,6 +253,9 @@ EXAMPLES = {
     "doctor": "archivebench doctor",
     "scan": "archivebench --json scan D:/Footage",
     "contents": "archivebench contents D:/Projects/Finished --copy-gb 150 --destination E:/Archive",
+    "copies": "archivebench copies D:/Projects/Finished --records E:/Archive",
+    "selections": "archivebench selections D:/Projects/Finished --edit D:/Edits/film.otio",
+    "reframe": "archivebench --json reframe D:/Footage --delivery 1080x1920 --compare 1080p",
     "benchmark": "archivebench benchmark local-config.json --output runs/my-test",
     "plan": "archivebench plan local-config.json",
     "status": "archivebench status runs/my-test",
@@ -262,6 +267,7 @@ EXAMPLES = {
     "review": "archivebench review inspect --results runs/my-test/results.json",
     "recovery": "archivebench --json recovery history D:/Recovery",
     "acceptance": "archivebench acceptance inspect --output E:/Archive",
+    "problem": "archivebench --json problem list --output E:/Archive",
     "matrix": "archivebench --json matrix D:/Footage/clip.mov",
     "scenes": "archivebench --json scenes D:/Footage/clip.mov --count 3",
     "bench": "archivebench --json bench D:/Footage/clip.mov --output runs/scout --depth scout",
@@ -269,7 +275,10 @@ EXAMPLES = {
     "pack": "archivebench --json pack runs/scout/results.json --save D:/ArchivePresets",
     "calibrate": "archivebench --json calibrate apply runs/scout/results.json --floor 90",
     "workspace": "archivebench --json workspace init D:/ArchiveWorkspace",
+    "ownership": "archivebench --json ownership ownership.json",
     "evidence": 'archivebench --json evidence import runs/scout --scope "Client A"',
+    "defects": "archivebench --json defects clip.mov encode.mkv --start 12 --seconds 10",
+    "look": "archivebench --json look clip.mov encode.mkv --lut my.cube --lut-kind look",
     "ui": "archivebench ui --run runs/scout",
 }
 
@@ -708,7 +717,68 @@ def build_parser() -> argparse.ArgumentParser:
     add_choice_arguments(contents)
     add_policy_arguments(contents)
     contents.add_argument(
+        "--fit-reserve-bytes",
+        type=int,
+        metavar="BYTES",
+        help="Also propose one option per group that fits on --destination, keeping this margin free",
+    )
+    contents.add_argument(
         "--files", action="store_true", help="List every file with its group and reason"
+    )
+    copies = commands.add_parser(
+        "copies",
+        help="List identical files and copies that archive records know; changes nothing",
+    )
+    copies.add_argument("source", type=Path, help="Folder (read only)")
+    copies.add_argument(
+        "--records",
+        type=Path,
+        action="append",
+        metavar="FOLDER",
+        help="Archive output or recovery folder elsewhere, repeatable",
+    )
+    marked = commands.add_parser(
+        "selections",
+        help="Show what your marks and an editor's timeline say about each file; changes nothing",
+    )
+    marked.add_argument("source", type=Path, help="Project folder (read only)")
+    marked.add_argument(
+        "--marks", type=Path, metavar="LIST.json", help="Your saved decision list of marks"
+    )
+    marked.add_argument(
+        "--edit", type=Path, metavar="EDIT.otio", help="OpenTimelineIO export of one edit"
+    )
+    reframing = commands.add_parser(
+        "reframe",
+        help="Show what room each picture size leaves to crop for a delivery size; changes nothing",
+    )
+    reframing.add_argument("source", type=Path, help="One clip or a folder (read only)")
+    reframing.add_argument(
+        "--delivery",
+        required=True,
+        metavar="WxH",
+        help="Delivery size in pixels, such as 1080x1920",
+    )
+    reframing.add_argument(
+        "--position",
+        nargs=2,
+        type=float,
+        metavar=("X", "Y"),
+        help="Crop centre as shares of the picture as played, each between 0 and 1",
+    )
+    reframing.add_argument(
+        "--compare",
+        nargs="+",
+        default=[],
+        metavar="SIZE",
+        help="Also show these smaller sizes: 2160p 1440p 1080p 720p (default: source only)",
+    )
+    reframing.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Protected original, as a path inside the folder; repeatable",
     )
     bench = commands.add_parser("benchmark", help="Run or resume a saved experiment")
     bench.add_argument("config", type=Path, help="Saved configuration from setup")
@@ -858,6 +928,9 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument(
         "--asset", action="append", default=[], help="One relative file, repeatable"
     )
+    export.add_argument(
+        "--sha256-list", action="store_true", help="Also write SHA-256 lists for built-in tools"
+    )
     check = actions.add_parser("check", help="Check inventoried files on this or another drive")
     check.add_argument("bundle", type=Path, help="Existing recovery folder")
     check.add_argument("archive", type=Path, help="Current root of the archived files")
@@ -896,6 +969,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="record: something the replacement lost; repeatable; blocks acceptance",
+    )
+    problems.add_arguments(
+        commands.add_parser(
+            "problem", help="Report a problem with an archived clip; changes nothing else"
+        )
     )
     matrix = commands.add_parser(
         "matrix",
@@ -1113,6 +1191,11 @@ def build_parser() -> argparse.ArgumentParser:
     ws.add_argument("--no-presets", action="store_true", help="Skip saving presets on record-bench")
     ws.add_argument("--job", type=Path, help="Job JSON path for record-job")
     ws.add_argument("--shoot", help="Shoot slug for record-job")
+    ownership = commands.add_parser(
+        "ownership",
+        help="Compare keeping, adding a viewing copy and replacing originals from your own assumptions (read-only)",
+    )
+    ownership.add_argument("assumptions", type=Path, help="JSON file of your own assumptions")
     evidence = commands.add_parser(
         "evidence",
         help="Keep a private index of saved runs and archive jobs, per client or project",
@@ -1125,8 +1208,10 @@ def build_parser() -> argparse.ArgumentParser:
         ("list", "Show the scopes, or one scope's documents and how its measurements relate"),
         ("inspect", "Show every stored fact of one document"),
         ("export", "Print the stored facts as JSON, or write them to a new file"),
+        ("correct", "Record a correction of one fact; the original stays"),
+        ("retract", "Withdraw a correction"),
         ("forget", "Remove one scope and refuse it later; a preview unless --execute"),
-        ("rebuild", "Replace the index, keeping the forget list; a preview unless --execute"),
+        ("rebuild", "Empty the index, keeping the forget list; a preview unless --execute"),
     ):
         action = actions.add_parser(name, help=summary, description=summary)
         action.add_argument(
@@ -1139,8 +1224,16 @@ def build_parser() -> argparse.ArgumentParser:
                 nargs="+",
                 help="Run folder, archive folder, or saved job JSON",
             )
-        if name == "inspect":
+        if name in ("inspect", "correct", "retract"):
             action.add_argument("document", help="Document id from `evidence list --scope`")
+        if name == "correct":
+            action.add_argument(
+                "field", help='A fact from inspect, such as "facts.settings.quality"'
+            )
+            action.add_argument("value", help='A number, a known word, true, false or "unknown"')
+            action.add_argument("--reference", help='One observation, such as "trials/1"')
+        if name == "retract":
+            action.add_argument("correction", type=int, help="Correction id from inspect")
         if name == "export":
             chosen = action.add_mutually_exclusive_group(required=True)
             chosen.add_argument(
@@ -1153,7 +1246,7 @@ def build_parser() -> argparse.ArgumentParser:
         elif name != "rebuild":
             action.add_argument(
                 "--scope",
-                required=name in ("import", "inspect", "forget"),
+                required=name in ("import", "inspect", "correct", "retract", "forget"),
                 help="Client or project name that keeps this evidence apart",
             )
         if name == "import":
@@ -1167,6 +1260,51 @@ def build_parser() -> argparse.ArgumentParser:
                 "--execute", action="store_true", help="Do it; without it only the preview prints"
             )
             action.add_argument("--preview-id", help="The preview's preview_id; needs --execute")
+    defects = commands.add_parser(
+        "defects",
+        help="Compare a source section with its encode: what was there and what the encode added",
+        description="Measure blocking, softening, banding, tone, colour and temporal change on "
+        "matching frames. Read-only and advisory: no score, approval or cleanup.",
+    )
+    defects.add_argument("source", type=Path, help="Original clip")
+    defects.add_argument("encode", type=Path, help="Encode of that section")
+    defects.add_argument(
+        "--start", type=float, default=0, help="Source seconds where the encode begins"
+    )
+    defects.add_argument(
+        "--seconds", type=float, help="Length of the section; default: to the end of the source"
+    )
+    look = commands.add_parser(
+        "look",
+        help="Apply one LUT and stress chain to a source section and its encode",
+        description="Report how much source and encode differ under the same LUT and stress "
+        "steps. Read-only: values, no verdict, never mixed with scores or a run.",
+    )
+    look.add_argument("source", type=Path, help="Original clip")
+    look.add_argument("encode", type=Path, help="Encode of that section")
+    look.add_argument("--start", type=float, default=0, help="Source seconds where it begins")
+    look.add_argument("--seconds", type=float, help="Length of the section; default: to the end")
+    look.add_argument("--lut", type=Path, help="3D LUT file applied to both sides")
+    look.add_argument("--lut-kind", choices=("technical", "look"), help="What the LUT does")
+    look.add_argument(
+        "--source-state", choices=("original", "baked-look", "finished-export"), help="Your word"
+    )
+    look.add_argument(
+        "--transfer",
+        choices=("bt709", "smpte170m", "iec61966-2-1", "bt2020-10", "vlog", "other-log"),
+        help="Your word, for an untagged source",
+    )
+    look.add_argument(
+        "--matrix",
+        choices=("bt709", "smpte170m", "bt470bg", "bt2020nc"),
+        help="Your word, for an untagged source",
+    )
+    look.add_argument("--range", choices=("tv", "pc"), help="Your word, for an untagged source")
+    look.add_argument(
+        "--allow-double-transform",
+        action="store_true",
+        help="Apply a technical LUT to a source you stated as graded",
+    )
     ui = commands.add_parser(
         "ui",
         help="Launch the local ArchiveBench Web UI",
@@ -1213,6 +1351,17 @@ def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
         emit(evidence.list_documents(args.scope) if args.scope else evidence.list_scopes())
     elif args.operation == "inspect":
         emit(evidence.inspect_document(args.scope, args.document))
+    elif args.operation == "correct":
+        given = args.value
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(given)
+            # Only numbers, true and false; other text stays a word.
+            given = parsed if isinstance(parsed, (int, float)) else given
+        given = None if given == "unknown" else given
+        target = (args.scope, args.document, args.field)
+        emit(evidence.correct(*target, given, args.reference))
+    elif args.operation == "retract":
+        emit(evidence.retract(args.scope, args.document, args.correction))
     elif args.operation == "export":
         value = evidence.export(None if args.all_scopes else args.scope)
         if args.output:
@@ -1241,14 +1390,23 @@ def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             again = ["rebuild"]
             if value["forget_list"] == "unreadable":
                 warnings.append(
-                    "The forget list cannot be read, so forgotten scopes would be accepted again. "
-                    "Run `evidence forget` for each of them after the rebuild."
+                    "This older index holds its own forget list, which cannot be read, so scopes "
+                    "forgotten with it would be accepted again. Run `evidence forget` for each of "
+                    "them after the rebuild."
+                )
+            elif value["forget_list"] == "missing":
+                warnings.append(
+                    "The forget list file is not there. If you forgot scopes, restore it before "
+                    "you approve. Otherwise forgotten evidence is accepted again until you run "
+                    "`evidence forget` for each of them after the rebuild."
                 )
             elif value["forget_list"] != "kept":
                 warnings.append(
                     "Forgotten scope names stay refused, but this version cannot recognize their "
                     "evidence under another scope name."
                 )
+            if value["corrections_kept"] is None:
+                warnings.append("Corrections in this index cannot be read and will be lost.")
         value["warnings"] = warnings
         if not value["executed"]:
             # Kept out of `next`: it needs a person's yes to this exact preview.
@@ -1292,7 +1450,12 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
         if args.command == "recovery":
             if args.operation == "export":
                 result = archive_recovery.export_inventory(
-                    args.archive, args.bundle, args.project, args.assets_from, args.asset
+                    args.archive,
+                    args.bundle,
+                    args.project,
+                    args.assets_from,
+                    args.asset,
+                    args.sha256_list,
                 )
             elif args.operation == "check":
                 result = archive_recovery.recheck(args.bundle, args.archive)
@@ -1317,6 +1480,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 )
             )
             emit(value)
+        elif args.command == "problem":
+            emit(problems.run_command(args))
         elif args.command == "plan":
             config = json.loads(args.config.read_text(encoding="utf-8"))
             validate_config(config)
@@ -1622,6 +1787,11 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         "next": [shlex.join(every)] if cut else [],
                     }
                 )
+        elif args.command == "reframe":
+            from .reframe import reframe
+
+            require_sources([args.source])
+            emit(reframe(args.source, args.delivery, args.position, args.compare, args.keep))
         elif args.command == "contents":
             require_sources([args.source])
             if os.name == "nt" and any('"' in word for word in sys.argv):
@@ -1634,6 +1804,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 copy_gb=args.copy_gb,
                 copy_of=args.copy_of,
                 destination=args.destination,
+                fit_reserve_bytes=args.fit_reserve_bytes,
                 **choice_inputs(args),
             )
             steps = []
@@ -1656,6 +1827,29 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     )
             if contents["status"] == "interrupted":
                 raise KeyboardInterrupt
+        elif args.command == "copies":
+            require_sources([args.source, *(args.records or [])])
+            found = find_copies(args.source, args.records)
+            if args.json:
+                emit(found)
+            else:
+                print(copies_text(found))
+        elif args.command == "selections":
+            from .selections import contents_words, preview_selections, selections_text
+
+            require_sources([path for path in (args.source, args.marks, args.edit) if path])
+            selected = preview_selections(args.source, marks=args.marks, edit=args.edit)
+            if words := contents_words(selected):
+                selected["next"] = [shell_join(words)]
+                needs = [name for name in ("PRESET.json", "FEWER-PIXELS.json") if name in words]
+                if needs:
+                    selected["next_needs_values"] = needs
+            if args.json:
+                emit(selected)
+            else:
+                print(selections_text(selected))
+                if words:
+                    print(f"\nNext: preview these choices.\n  {selected['next'][0]}")
         elif args.command == "benchmark":
             with recoverable(args.output), identified(args.output):
                 result = benchmark(args.config, args.output)
@@ -2300,6 +2494,36 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     raise ValueError("Supply --job path/to/job.json")
                 ws_out = record_archive_job(args.folder, args.job, shoot=args.shoot)
             emit(ws_out)
+        elif args.command == "defects":
+            from .defects import compare
+
+            emit(compare(args.source, args.encode, args.start, args.seconds))
+        elif args.command == "look":
+            from .looks import check
+
+            emit(
+                check(
+                    args.source,
+                    args.encode,
+                    args.start,
+                    args.seconds,
+                    args.lut,
+                    args.lut_kind,
+                    args.source_state,
+                    args.transfer,
+                    args.matrix,
+                    args.range,
+                    args.allow_double_transform,
+                )
+            )
+        elif args.command == "ownership":
+            from .ownership import calculate, format_text, load_assumptions
+
+            result = calculate(load_assumptions(args.assumptions))
+            if args.json:
+                emit(result)
+            else:
+                print(format_text(result))
         elif args.command == "evidence":
             run_evidence(args, emit)
         elif args.command == "ui":
