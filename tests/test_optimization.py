@@ -556,6 +556,98 @@ def test_frozen_setting_cannot_be_replaced_by_preferences():
     assert result == before
 
 
+def fastest_run():
+    result = run((95, 94), seconds=(30,))
+    first, final = result["trials"]
+    first["encode_seconds"], final["encode_seconds"] = 52.5, 48.75
+    validate(result, [97, 94])
+    # Only the selected setting gets fresh evidence. The first is a tuning baseline.
+    result["validation_shortlist"].pop(0)
+    result["trials"].pop(2)
+    result["config"].update(
+        goal="fastest", quality_floor=93, strategy="progressive", depth="thorough"
+    )
+    attempts = [
+        {
+            **{k: t[k] for k in ("encoder", "effort", "quality", "bytes", "encode_seconds")},
+            "status": "passed tuning",
+            "scores": {t["sample"]: t["vmaf"]},
+        }
+        for t in (first, final)
+    ]
+    result.update(
+        status="completed",
+        discovery=dict(winner=attempts[1], attempts=attempts, frozen=True, search_complete=False),
+        session_timing=dict(
+            first_provisional_seconds=90,
+            search_finished_seconds=390,
+            validation_seconds=50,
+            pack_seconds=442,
+            trial_counts={"miss": 3},
+        ),
+    )
+    return result
+
+
+def test_extra_search_time_and_break_even_do_not_promote_the_baseline():
+    result = fastest_run()
+    before = deepcopy(result)
+    analysis = analyze(result)
+    payback = analysis["search_payback"]
+    assert result == before
+    assert payback["first"]["quality"] == 32 and payback["winner"]["quality"] == 31
+    assert payback["extra_search_seconds"] == 300
+    assert payback["seconds_saved_per_hour"] == 450
+    assert payback["break_even_source_seconds"] == 2400
+    assert not payback["includes_pack"]
+    assert [r["quality"] for r in explore(result)["options"]] == [31]
+    assert "40 min" in describe(analysis)
+    assert public_result(result)["optimization"]["search_payback"] == payback
+    assert analyze(result, quality_floor=95)["search_payback"] is None
+    assert analyze(result, max_hours_per_hour=1)["search_payback"] is None
+    # Older runs captured pack and fresh validation time but not the end of search.
+    del result["session_timing"]["search_finished_seconds"]
+    legacy = analyze(result)["search_payback"]
+    assert legacy["includes_pack"] and legacy["extra_search_seconds"] == 302
+
+
+def test_extra_testing_without_a_faster_setting_has_no_break_even_point():
+    result = fastest_run()
+    result["discovery"]["attempts"].reverse()
+    payback = analyze(result)["search_payback"]
+    assert payback["seconds_saved_per_hour"] == 0
+    assert payback["break_even_source_seconds"] is None
+    assert "no measured" in describe(analyze(result)).lower()
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["replay", "missing", "stale", "partial", "failed", "slow", "aborted", "wrong_goal", "limit"],
+)
+def test_payback_requires_a_current_matched_pair_and_fresh_winner(change):
+    result = fastest_run()
+    timing = result["session_timing"]
+    if change == "replay":
+        timing["trial_counts"] = {"miss": 2, "resume": 1}
+    elif change == "missing":
+        del timing["first_provisional_seconds"]
+    elif change == "stale":
+        result["trials"][0]["encode_seconds"] += 1
+    elif change == "partial":
+        result["discovery"]["attempts"][0]["scores"].clear()
+    elif change == "failed":
+        result["trials"][-1]["vmaf"] = 92
+    elif change == "slow":
+        timing["search_finished_seconds"] = 60
+    elif change == "aborted":
+        result["status"] = "interrupted"
+    elif change == "wrong_goal":
+        result["config"]["goal"] = "smallest"
+    else:
+        result["config"]["max_gib_hour"] = 1
+    assert analyze(result)["search_payback"] is None
+
+
 def test_cli_profiles_are_explicit_private_and_read_only(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "prefs"))
     folder = tmp_path / "run"
