@@ -33,7 +33,7 @@ from .contents import contents_text, preview_contents, shorten
 from .copies import copies_text, find_copies
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
-from . import problems
+from . import clients, problems
 from . import recovery as archive_recovery
 from .hardware_limits import check_capability, LAYOUTS
 from . import optimization, worth
@@ -278,6 +278,7 @@ EXAMPLES = {
     "workspace": "archivebench --json workspace init D:/ArchiveWorkspace",
     "ownership": "archivebench --json ownership ownership.json",
     "evidence": 'archivebench --json evidence import runs/scout --scope "Client A"',
+    "client": "archivebench --json client check project-job.json --rules client-a.json",
     "defects": "archivebench --json defects clip.mov encode.mkv --start 12 --seconds 10",
     "look": "archivebench --json look clip.mov encode.mkv --lut my.cube --lut-kind look",
     "ui": "archivebench ui --run runs/scout",
@@ -994,6 +995,11 @@ def build_parser() -> argparse.ArgumentParser:
             "problem", help="Report a problem with an archived clip; changes nothing else"
         )
     )
+    clients.add_arguments(
+        commands.add_parser(
+            "client", help="Check a plan against one client's rules, or preview what to share"
+        )
+    )
     matrix = commands.add_parser(
         "matrix",
         help="Inspect Hardware x Format compatibility matrix for footage",
@@ -1526,6 +1532,11 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             emit(value)
         elif args.command == "problem":
             emit(problems.run_command(args))
+        elif args.command == "client":
+            value = clients.run_command(args)
+            emit(value)
+            if value.get("ok") is False:
+                raise SystemExit(1)
         elif args.command == "plan":
             config = json.loads(args.config.read_text(encoding="utf-8"))
             validate_config(config)
