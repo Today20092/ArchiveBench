@@ -47,11 +47,13 @@ function curve(data, time) {
     </div>
   </figure>`;
   const steps = points.map((p,i) => {
-    const rate = time ? `${num(p.vmaf_per_second)} VMAF per extra second` :
+    const rate = time ? `${num(p.vmaf_per_second)} VMAF per extra second (${num(p.vmaf_per_10pct_time)} per 10% more time)` :
       `${num(p.vmaf_per_gib)} VMAF per extra GiB (${num(p.vmaf_per_10pct_size)} per 10% more video)`;
+    const costOfSaving = Number.isFinite(p.minutes_per_gib_saved)
+      ? `<p>${num(p.minutes_per_gib_saved)} extra encoding minutes per GiB saved.</p>` : '';
     return `<li><strong>${setting(p)}</strong> · ${esc(p.evidence_status)}<br>
       ${cost(p)} · ${num(p.vmaf)} VMAF${i ? ` · ${rate}
-      ${details('Change from previous point', `<p>${signed(p.delta_vmaf)} VMAF · ${signed(p.delta_encode_seconds)} s · ${signed(mib(p.delta_bytes))} MiB</p>${uncertainty(p.uncertainty)}`)}` : ''}
+      ${details('Change from previous point', `<p>${signed(p.delta_vmaf)} VMAF · ${signed(p.delta_encode_seconds)} s · ${signed(mib(p.delta_bytes))} MiB</p>${costOfSaving}${uncertainty(p.uncertainty)}`)}` : ''}
       </li>`;
   }).join('');
   return `<div>${chart}<p><strong>${axis} knee</strong> · ${bend}</p><ol>${steps}</ol></div>`;
@@ -102,7 +104,7 @@ function domainView(analysis, domain, key, action) {
     <p>${validated ? 'Fresh validation passed' : 'Exploration only · ' + esc(personal.evidence_status)} · ${num(personal.coverage)}/${num(personal.expected)} tuning sections ·
     ${personal.validation_expected ? `${num(personal.validation_coverage)}/${num(personal.validation_expected)} fresh` : 'no fresh checks'}${Number.isFinite(personal.validation_vmaf) ? ' (weakest ' + num(personal.validation_vmaf) + ' VMAF)' : ''}</p>
     <p>${analysis.frozen ? 'Only the setting chosen during tuning can qualify for this goal.' : `${esc(why)} ${band}`}</p>
-    </div><div><p>${alternative ? 'Alternative · ' + named(alternative) : 'No other eligible setting within tolerance.'}</p>
+    </div><div><p>${alternative ? 'Alternative · ' + named(alternative) : 'No other confirmed choice within tolerance.'}</p>
     ${comparison(personal, alternative)}
     </div></div>${action ? `<button type="button" data-choice="${key}">${esc(action)}</button>` : ''}`
     : `<p><strong>${validated ? 'No validated recommendation.' : 'No tuning choice.'}</strong> ${esc(reason || 'No eligible measurement.')}</p>`;
@@ -140,13 +142,18 @@ export function renderOptimization(root, analysis, config, action, choose) {
   draw();
 }
 
-export function searchTrace({config, discovery}) {
-  if (config?.search !== 'bayesian' && discovery?.search !== 'bayesian') return '';
+export function searchTrace({config, discovery}, {showStatus = false} = {}) {
+  const bayesian = config?.search === 'bayesian' || discovery?.search === 'bayesian';
+  if (!bayesian && !discovery) return '';
   const {attempts = [], stops = [], unmeasured_sections} = discovery ?? {};
-  const limits = `Minimum expected gain ${num(config.min_improvement_pct ?? discovery?.min_improvement_pct ?? 0)}%. The actual gap to the best setting can be larger.`;
   const reasons = stops.map(stop => `<li>${esc(stop.encoder)} · ${esc(stop.effort)} · ${esc(stop.reason)}
     ${Number.isFinite(stop.best_expected_improvement_pct) ? `(best expected gain ${num(stop.best_expected_improvement_pct)}%)` : ''}
     · ${num(stop.untested)} untested controls</li>`);
+  const status = showStatus && discovery?.search_complete === false
+    ? '<p><strong>Search incomplete.</strong> Fresh checks can confirm a measured setting. Other settings may still be better.</p>' : '';
+  const stopsList = reasons.length ? `<ul>${reasons.join('')}</ul>` : '';
+  if (!bayesian) return status + stopsList;
+  const limits = `Minimum expected gain ${num(config.min_improvement_pct ?? discovery?.min_improvement_pct ?? 0)}%. The actual gap to the best setting can be larger.`;
   const metrics = [['vmaf','Weakest VMAF'], ['bytes','Video MiB'], ['encode_seconds','Encode s'], ['evaluation_seconds','Encode + score s']];
   const trace = attempts.map(row => {
     const pred = row.prediction;
@@ -164,7 +171,7 @@ export function searchTrace({config, discovery}) {
     </li>`;
   });
   return `<p><strong>Bayesian search</strong> · ${limits}</p>
-    ${reasons.length ? `<ul>${reasons.join('')}</ul>` : '<p>Stop details unavailable.</p>'}
+    ${status}${stopsList || '<p>Stop details unavailable.</p>'}
     ${unmeasured_sections == null ? '' : `<p>Unmeasured sections across attempts · ${num(unmeasured_sections)}</p>`}
     ${details('Predictions and measurements', `<p>SD is the model’s predicted spread (one standard deviation). A dash means no prediction or incomplete measurements. Cached times are historical observations. They do not measure time spent on this run.</p>
       ${trace.length ? `<ol>${trace.join('')}</ol>` : '<p>No attempts recorded.</p>'}`)}`;

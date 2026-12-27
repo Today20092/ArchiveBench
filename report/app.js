@@ -210,7 +210,7 @@ function showOptimization(state) {
     $('selected-title').focus();
   });
 }
-$('search-trace').innerHTML = searchTrace(result);
+$('search-trace').innerHTML = searchTrace(result, {showStatus:true});
 
 function render() {
   const state = current(), {rows, minutes, target} = state;

@@ -38,6 +38,19 @@ test('single-goal evidence cannot transfer to another effort or a lower display 
   assert.equal(archiveSettings(result,result.trials[0],90).validated,false);
 });
 
+test('a measured speed winner can pass fresh checks before the search is complete',()=>{
+  const config = {goal:'fastest',samples:[{}]};
+  const discovery = {search_complete:false,stops:[{
+    encoder:'libx264',effort:'balanced',reason:'quality bound',untested:25,
+  }]};
+  const trace = searchTrace({config,discovery},{showStatus:true});
+  assert.match(trace,/Search incomplete[\s\S]*quality bound[\s\S]*25 untested controls/);
+  assert.doesNotMatch(trace,/Bayesian|prediction/i);
+  assert.doesNotMatch(searchTrace({config,discovery}),/Search incomplete/);
+  const stopped = searchTrace({config:{...config,search:'bayesian'},discovery},{showStatus:true});
+  assert.match(stopped,/Bayesian search[\s\S]*Search incomplete/);
+});
+
 test('Bayesian trace separates observations from prediction spread and partial costs',()=>{
   const config = {search:'bayesian',min_improvement_pct:2,samples:[{}]};
   const trial = {encoder:'libx265',effort:'fast',quality:25,scores:{a:96},vmaf:96,bytes:1048576,encode_seconds:2,evaluation_seconds:3,
