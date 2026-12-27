@@ -570,7 +570,9 @@ def plan_report(job: dict[str, Any], plan: dict[str, Any], files: bool = False) 
         "settings": settings,
         **({"choices": job["choices"]} if "choices" in job else {}),
         "advisories": advisories,
-        **{k: v for k, v in plan.items() if k not in ("files", "summary", "alternatives", "timing")},
+        **{
+            k: v for k, v in plan.items() if k not in ("files", "summary", "alternatives", "timing")
+        },
     }
     if "alternatives" in plan:
         report["alternatives"] = [
