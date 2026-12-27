@@ -169,6 +169,18 @@ def test_multiple_targets_use_strictest_saved_level():
     assert not analyze(result)["variants"]["legacy"]["validated"]["options"]
 
 
+def test_fixed_preset_without_floor_has_no_invented_target():
+    from archivebench.progressive import aggregate_configs, make_slot_preset
+
+    result = run((95,))
+    [row] = aggregate_configs(result)
+    slot = {"id": "personal", "label": "Personal choice", "target_vmaf": 0}
+    preset = make_slot_preset(result, row, slot)
+    assert preset["evidence"]["validation_target"] is None
+    assert preset["evidence"]["measurement_status"] == "measured starting point"
+    assert "without a quality target" in preset["description"]
+
+
 def test_blank_floor_uses_progressive_pack_preference_without_trusting_saved_picks():
     result = run((94, 96))
     result["config"]["strategy"] = "progressive"

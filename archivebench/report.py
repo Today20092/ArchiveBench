@@ -70,11 +70,7 @@ def public_result(result: dict[str, Any]) -> dict[str, Any]:
         for candidate in value.get("validation_shortlist", []):
             row = rows.get(_config_key(candidate))
             candidate["evidence_complete"] = bool(row and row["evidence_status"] == "complete")
-        floor = (
-            result["config"]["quality_floor"]
-            if result["config"].get("goal")
-            else saved_floor(result)
-        )
+        floor = saved_floor(result)
         if value.get("preset_pack"):
             value["preset_pack"] = build_preset_pack(result, quality_floor=floor)
             value["pareto_analysis"] = value["preset_pack"].get("pareto_analysis")

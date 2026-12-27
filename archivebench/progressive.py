@@ -897,7 +897,7 @@ def make_slot_preset(
         "vmaf": row["vmaf"],
         "evidence_status": status,
         "validated": status == "validated",
-        "validation_target": target,
+        "validation_target": target or None,
         **{k: row[k] for k in _COVERAGE},
     }
     policy = config.get("saved_policy", {})
@@ -915,7 +915,9 @@ def make_slot_preset(
     )
     effort_tag = f", {row['effort']}" if row["effort"] != "balanced" else ""
     tier_note = (
-        f"Validated at VMAF {target:g}."
+        "Measured without a quality target."
+        if not target
+        else f"Validated at VMAF {target:g}."
         if status == "validated"
         else f"VMAF {target:g} target unconfirmed ({status})."
     )
@@ -1221,9 +1223,10 @@ def _refresh_validation(result: dict[str, Any]) -> None:
 
 def saved_floor(result: dict[str, Any]) -> float | None:
     """The personal quality floor chosen for this run, kept when a deeper pass rebuilds the pack."""
-    return (result.get("preset_pack") or {}).get("quality_floor") or result.get("config", {}).get(
-        "quality_floor"
-    )
+    config = result.get("config", {})
+    if config.get("goal"):
+        return config["quality_floor"]
+    return (result.get("preset_pack") or {}).get("quality_floor") or config.get("quality_floor")
 
 
 def _slug(value: str) -> str:
@@ -1761,6 +1764,8 @@ def run_progressive(
                 raise ValueError(f"Unsupported effort profile: {effort}")
 
         variants = normalized_config["variants"]
+        # An upgrade can retain earlier formats for coverage without requesting new trials.
+        normalized_config["active_variant_ids"] = [v["id"] for v in variants]
         search_keys = (
             "goal",
             "search",
@@ -1890,8 +1895,10 @@ def run_progressive(
             }
 
         result["session_timing"] = timing
+        published = False
 
         def publish(stage: str, **details: Any) -> None:
+            nonlocal published
             transition(stage)
             payload = {
                 "status": result["status"],
@@ -1906,6 +1913,7 @@ def run_progressive(
             }
             core.save(progress_path, payload)
             core.save(result_path, result)
+            published = True
             emit({"type": "progress", **payload})
 
         token = deadline.set(work_end)
@@ -2715,8 +2723,20 @@ def run_progressive(
                 }
             )
             return result
-        except (ValueError, RuntimeError, OSError, KeyboardInterrupt) as error:
+        except (
+            ValueError,
+            RuntimeError,
+            OSError,
+            subprocess.TimeoutExpired,
+            KeyboardInterrupt,
+        ) as error:
             result["status"] = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
+            if published:
+                # Retain only the last coherent measurements. An early identity mismatch
+                # must leave an existing project untouched.
+                checkpoint = json.loads(result_path.read_text(encoding="utf-8"))
+                checkpoint["status"] = result["status"]
+                core.save(result_path, checkpoint)
             core.save(progress_path, {"status": result["status"], "error": str(error)})
             emit({"type": "error", "message": str(error)})
             raise

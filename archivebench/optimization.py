@@ -106,10 +106,10 @@ def _floor(config: Row, requested: float | None) -> float:
     from .validation import quality_targets
 
     required = config.get("quality_floor")
-    if required is None:
-        required = config.get("target_vmaf")
     if required is None and config.get("strategy") not in ("progressive", "fixed") and config:
         required = max(quality_targets(config))
+    if required is None:
+        required = config.get("target_vmaf")
     for n in (required, requested):
         if n is not None and not (_finite(n) and 0 < n <= 100):
             raise ValueError("Quality floor must be greater than 0 and at most 100")
@@ -468,7 +468,7 @@ def analyze(
 ) -> Row:
     """Rebuild both domains from canonical trials, never a saved pack or recommendation."""
     from .core import source_aliases
-    from .progressive import aggregate_configs
+    from .progressive import aggregate_configs, saved_floor
 
     preferences = {
         "quality_floor": quality_floor,
@@ -480,6 +480,8 @@ def analyze(
     }
     _check_preferences(preferences)
     config = result.get("config", {})
+    if quality_floor is None and config.get("strategy") == "progressive":
+        quality_floor = saved_floor(result)
     floor = _floor(config, quality_floor)
     frozen = bool(config.get("goal"))
     size_limit = config.get("max_gib_hour")

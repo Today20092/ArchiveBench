@@ -51,6 +51,7 @@ from .progressive import (
     make_slot_preset,
     refine_progressive,
     run_progressive,
+    saved_floor,
     save_pack_to_library,
     suggest_scenes,
 )
@@ -301,12 +302,7 @@ def _allowed_run_asset(run_dir: Path, rel: str) -> Path:
 def _current_pack(result: dict[str, Any]) -> dict[str, Any] | None:
     pack = result.get("preset_pack")
     if result.get("config", {}).get("strategy") == "progressive" and pack:
-        floor = (
-            result["config"]["quality_floor"]
-            if result["config"].get("goal")
-            else pack.get("quality_floor")
-        )
-        return build_preset_pack(result, quality_floor=floor)
+        return build_preset_pack(result, quality_floor=saved_floor(result))
     return None
 
 
@@ -871,10 +867,6 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 pack = _current_pack(result)
                 if not pack:
                     raise ValueError("No Preset Pack available yet; run a benchmark first")
-                if result["config"].get("goal") and not (
-                    pack["slots"] and pack["slots"][0]["evidence_status"] == "validated"
-                ):
-                    raise ValueError("The selected goal needs passing fresh checks before saving")
                 target_dir = (
                     Path(body["library_dir"]) if body.get("library_dir") else state.preset_dir
                 )
@@ -1199,6 +1191,12 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     cfg.update(prior["config"])
                     if cfg.get("goal"):
                         raise ValueError("Start a new benchmark for a different goal or depth")
+                    active = cfg.pop("active_variant_ids", None)
+                    if active is not None and not body.get("variants"):
+                        policies = {v["id"]: v for v in cfg["variants"]}
+                        if not active or any(key not in policies for key in active):
+                            raise ValueError("Could not restore the selected formats")
+                        cfg["variants"] = [policies[key] for key in active]
                 else:
                     if not body.get("samples"):
                         raise ValueError("Select at least one scene sample")
