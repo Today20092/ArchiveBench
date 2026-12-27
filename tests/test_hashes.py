@@ -53,7 +53,7 @@ def test_each_hash_is_checked_with_its_own_algorithm(tmp_path):
     # Without its name, a BLAKE3 hash is a wrong SHA-256 hash.
     assert not hashes.matches(path, new.removeprefix("blake3:"))
     assert not hashes.matches(path, f"blake3:{old}")
-    assert not hashes.matches(path, "") and not hashes.matches(path, None)
+    assert not hashes.matches(path, "") and not hashes.matches(path, json.loads("null"))
     content[-1] ^= 1
     path.write_bytes(content)
     assert not hashes.matches(path, new) and not hashes.matches(path, old)

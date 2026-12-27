@@ -90,9 +90,7 @@ def inspect_acceptance(
         if relative.casefold() in seen or output != root / (relative + suffix(settings)):
             raise ValueError("Duplicate record or mapping mismatch")
         seen.add(relative.casefold())
-        if not (
-            matches(source, record["source_hash"]) and matches(output, record["output_hash"])
-        ):
+        if not (matches(source, record["source_hash"]) and matches(output, record["output_hash"])):
             raise ValueError("Source/output changed; acceptance invalid")
         if not meets_minimum_saving(
             source.stat().st_size,
