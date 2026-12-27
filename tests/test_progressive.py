@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+import shlex
 
 import pytest
 
@@ -417,6 +418,18 @@ def measured():
     }
 
 
+@pytest.mark.parametrize("floor,expected", [(60, 75), (100.5, 99)])
+def test_pack_and_storage_curve_use_the_same_clamped_floor(measured, floor, expected):
+    pack = build_preset_pack(measured, quality_floor=floor)
+    assert pack["quality_floor"] == pack["slots"][1]["target_vmaf"] == expected
+    assert f"floor {expected} VMAF" in pack["pareto_analysis"]["summary"]
+
+
+def test_pack_rejects_nonfinite_floor(measured):
+    with pytest.raises(ValueError, match="finite"):
+        build_preset_pack(measured, quality_floor=float("nan"))
+
+
 def test_recheck_saved_floor(measured, tmp_path, monkeypatch, capsys):
     pack = build_preset_pack(measured, quality_floor=93)
     balanced = pack["slots"][1]
@@ -518,6 +531,125 @@ def synthetic_thorough(tmp_path, monkeypatch):
     )
     monkeypatch.setattr("archivebench.report.write_report", lambda *a: None)
     return config
+
+
+def test_upgrade_keeps_prior_formats_without_scheduling_unrequested_lanes(
+    tmp_path, synthetic_thorough, monkeypatch
+):
+    from archivebench.formats import VARIANT_PRESETS, output_video
+
+    match, converted, unsupported = VARIANT_PRESETS[:3]
+    cfg = synthetic_thorough
+    output = tmp_path / "mixed"
+    video = dict(duration=30, frames=120, fps="24", width=320, height=240, pix_fmt="yuv420p")
+    monkeypatch.setattr(progressive.core, "inspect_source", lambda *a: video)
+    monkeypatch.setattr(progressive, "output_video", output_video)
+    monkeypatch.setattr(
+        progressive,
+        "availability",
+        lambda *a, **kw: {
+            "checks": [dict(variant=unsupported["id"], encoder="libx264", status="unsupported")]
+        },
+    )
+    calls = []
+
+    def measure(result, sample_id, variant, target, encoder, quality, subsample, **kw):
+        calls.append(variant["id"])
+        trial = dict(
+            variant=variant["id"],
+            sample=sample_id,
+            stage=kw["stage"],
+            encoder=encoder,
+            quality=quality,
+            resolution=variant["resolution"],
+            pixel_format=target["pix_fmt"],
+            width=320,
+            height=240,
+            subsample=subsample,
+            vmaf=95,
+            bytes=100,
+            encode_seconds=2,
+        )
+        result["trials"] = [
+            t
+            for t in result["trials"]
+            if (t["variant"], t["sample"], t["quality"]) != (variant["id"], sample_id, quality)
+        ]
+        result["trials"].append(trial)
+        return trial
+
+    monkeypatch.setattr(progressive, "_measure_trial", measure)
+    run_progressive({**cfg, "depth": "scout", "variants": [converted, unsupported]}, output)
+    assert set(calls) == {converted["id"]}
+    calls.clear()
+    result = run_progressive({**cfg, "depth": "quick", "variants": [match]}, output)
+    assert set(calls) == {match["id"]}
+    assert {v["id"] for v in result["config"]["variants"]} == {v["id"] for v in VARIANT_PRESETS[:3]}
+    assert set(result["preset_pack"]["variants"]) == {converted["id"], match["id"]}
+    assert any(s.get("variant") == unsupported["id"] for s in result["skipped"])
+    assert result["pareto_analysis"]["reason"] == "Mixed formats."
+    before = (output / "results.json").read_bytes()
+    for change in ({"pixel_format": "source"}, {"resolution": "1080p"}):
+        with pytest.raises(ValueError, match="new output folder"):
+            run_progressive(
+                {**cfg, "depth": "quick", "variants": [{**converted, **change}]}, output
+            )
+    assert (output / "results.json").read_bytes() == before
+    calls.clear()
+    result = run_progressive({**cfg, "variants": [match]}, output)
+    assert set(calls) == {match["id"]}
+    assert {c["variant"] for c in result["validation_shortlist"]} == {match["id"]}
+    assert all(not slot["met_tier"] for slot in result["preset_pack"]["variants"][converted["id"]])
+
+
+def test_cli_next_depth_preserves_lanes_and_explicit_choices(tmp_path, monkeypatch, capsys):
+    clip = tmp_path / "source with spaces.mp4"
+    output = tmp_path / "output folder"
+    monkeypatch.setattr(
+        progressive,
+        "suggest_scenes",
+        lambda *a, **kw: [dict(path=str(clip), label="sample", start=0, seconds=2)],
+    )
+    plans = []
+    monkeypatch.setattr(
+        progressive, "run_progressive", lambda config, out: plans.append(config) or {}
+    )
+    args = [
+        "archivebench",
+        "--json",
+        "bench",
+        str(clip),
+        "--output",
+        str(output),
+        "--depth=scout",
+        "--lane",
+        "420-10-original",
+        "--lane=420-8-1080p",
+        "--encoder",
+        "libx264",
+        "--encoder",
+        "libx265",
+        "--effort",
+        "balanced",
+        "--scoring",
+        "vmaf",
+        "--scenes",
+        "2",
+        "--sample-seconds",
+        "2",
+        "--budget",
+        "5",
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    main()
+    next_args = shlex.split(json.loads(capsys.readouterr().out)["next"][-1])
+    assert next_args[next_args.index("--output") + 1] == str(output.resolve())
+    assert str(clip) in next_args
+    assert next_args[next_args.index("--scenes") + 1] == "2"
+    assert float(next_args[next_args.index("--sample-seconds") + 1]) == 2
+    monkeypatch.setattr(sys, "argv", next_args)
+    main()
+    assert plans[1] == {**plans[0], "depth": "quick"}
 
 
 def test_thorough_resume_rechecks_each_target(tmp_path, monkeypatch, synthetic_thorough):

@@ -124,6 +124,65 @@ def test_no_incumbent_partial_misses_and_inverted_controls():
     assert not missed["winner"] and missed["stops"][0]["reason"] != "below minimum improvement"
 
 
+@pytest.mark.parametrize("encoder,start,step", [("libx265", 24, 1), ("hevc_videotoolbox", 65, -1)])
+@pytest.mark.parametrize("cache_hit", ["miss", "cache"])
+def test_fastest_search_checks_the_passing_side_after_a_partial_miss(
+    encoder, start, step, cache_hit
+):
+    optimum = start - step * 8
+
+    def measure(s, e, f, q):
+        score = 92.99 if s == "0" and (q - start) * step > 0 else 95
+        return row(score, seconds=1 + 0.004 * (q - optimum) ** 2, cache_hit=cache_hit)
+
+    default = run(measure, count=3, goal="fastest", encoder=encoder)
+    assert not default["search_complete"] and len(default["attempts"]) == 2
+    assert default["stops"][0]["reason"] == "quality bound"
+    result = run(measure, count=3, goal="fastest", encoder=encoder, search="bayesian")
+    attempts = result["attempts"]
+    assert [a["quality"] for a in attempts[:3]] == [start, start + step, optimum]
+    assert len(attempts[1]["scores"]) == 1
+    assert "prediction" not in attempts[2] and "prediction" in attempts[3]
+    assert result["winner"]["quality"] == optimum
+    assert not result["search_complete"] and len(attempts) <= 7
+
+
+def test_fastest_bound_respects_failure_cap_time_and_minimum_gain():
+    calls = []
+
+    def measure(s, e, f, q):
+        calls.append((s, q))
+        if q == 16 and s == "1":
+            return None
+        return row(96 if q <= 24 else 92, size=100 if q == 24 else 120)
+
+    options = dict(count=3, goal="fastest", search="bayesian")
+    stopped = run(measure, expired=lambda: len(calls) >= 4, **options)
+    assert calls == [("0", 24), ("1", 24), ("2", 24), ("0", 25)]
+    assert stopped["stops"][0]["reason"] == "budget or cancellation"
+    failed = run(measure, **options)
+    assert failed["winner"]["quality"] == 24
+    assert failed["stops"][0]["reason"] == "incomplete measurement"
+    capped = run(
+        lambda s, e, f, q: row(
+            96 if q <= 24 else 92, size=100 if q == 24 else 120, seconds=1 if q == 24 else 0.1
+        ),
+        max_gib_hour=100 * 3600 / 5 / 2**30,
+        min_improvement_pct=100,
+        **options,
+    )
+    assert capped["attempts"][2]["status"] == "over size limit"
+    assert capped["winner"]["quality"] == 24
+    assert capped["stops"][0]["reason"] == "below minimum improvement"
+    assert not capped["search_complete"]
+
+
+@pytest.mark.parametrize("cap", [0, -1, float("nan"), float("inf"), True])
+def test_invalid_bayesian_cap(cap):
+    with pytest.raises(ValueError, match="GiB per hour"):
+        configure({}, goal="fastest", floor=93, search="bayesian", max_gib_hour=cap)
+
+
 def test_no_trials_after_expiry_including_pending_encoders():
     calls = []
     samples = [dict(id="s", source_id="a", seconds=5)]
@@ -220,6 +279,32 @@ def test_known_optima_and_evaluation_counts_against_regular_search():
     assert threshold["trials"] < default["trials"] < model["trials"]
     assert threshold["cost_delta_pct"] < 0 < model["cost_delta_pct"]
     assert threshold["feasible"] == 27 and threshold["misses"] > default["misses"]
+
+
+def test_full_grid_and_seeded_stress_check_coverage_and_section_costs():
+    grid = comparison(full_grid=True)
+    assert grid["feasible_cases"] == 58
+    assert all(r["section_calls"] == r["trials"] for r in grid["summary"].values())
+    stress = comparison(stress=True)
+    assert 0 < stress["infeasible_cases"] < len(stress["cases"])
+    for row in stress["summary"].values():
+        assert row["trials"] < row["section_calls"] < row["trials"] * 3
+        assert row["feasible"] + row["missing_feasible"] == stress["feasible_cases"]
+        assert row["false_passes"] == row["false_fastest_completions"] == 0
+
+
+def test_speed_probe_stays_in_range_when_there_is_no_passing_side():
+    for search_mode in (None, "bayesian"):
+        result = run(
+            lambda s, e, f, q: row(95 if q == 12 else 92),
+            count=3,
+            goal="fastest",
+            seed_quality=12,
+            search=search_mode,
+        )
+        assert [a["quality"] for a in result["attempts"]] == [12, 13]
+        assert not result["search_complete"]
+        assert result["stops"][0]["reason"] == "quality bound"
 
 
 @pytest.mark.parametrize(

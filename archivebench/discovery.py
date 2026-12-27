@@ -139,9 +139,9 @@ def search(
     bayesian = config.get("search") == "bayesian"
     threshold = config.get("min_improvement_pct") or 0.0
     stops: list[dict[str, Any]] = []
-    trace = (
-        {"search": "bayesian", "min_improvement_pct": threshold, "stops": stops} if bayesian else {}
-    )
+    trace: dict[str, Any] = {"stops": stops} if bayesian or goal == "fastest" else {}
+    if bayesian:
+        trace.update(search="bayesian", min_improvement_pct=threshold)
     attempts: list[dict[str, Any]] = []
     winner = None
     samples = [s for s in samples if s.get("stage", "tuning") == "tuning"]
@@ -154,7 +154,7 @@ def search(
         or len(set(required)) != len(config["samples"])
         or len(required) != len(set(required))
     ):
-        if bayesian:
+        if trace:
             stops.extend(
                 {
                     "encoder": e,
@@ -186,7 +186,7 @@ def search(
             untested = high - low + 1
             supported = effort in available_efforts(encoder)
             if not supported or expired():
-                if bayesian:
+                if trace:
                     reason = "budget or cancellation" if supported else "unsupported effort"
                     stops.append({**pair, "reason": reason, "untested": untested})
                     unfinished.append(pair)
@@ -201,6 +201,7 @@ def search(
             failing: int | None = None
             tried: set[int] = set()
             finished = False
+            probed_speed = False
             complete_rows = []
             prediction = None
             stop: dict[str, Any] = {"reason": "trial limit"}
@@ -339,6 +340,21 @@ def search(
                             continue
                 if passing is not None and failing is not None:
                     if abs(passing - failing) <= 1:
+                        # The quality crossing says nothing about a speed minimum on the passing side.
+                        if bayesian and goal == "fastest" and not probed_speed and winner:
+                            probe = min(
+                                (
+                                    t
+                                    for t in range(low, high + 1)
+                                    if t not in tried and (t - passing) * step < 0
+                                ),
+                                key=lambda t: abs(t - (passing - 8 * step)),
+                                default=None,
+                            )
+                            if probe is not None:
+                                q, reason = probe, "speed probe on passing side"
+                                probed_speed = True
+                                continue
                         finished = True
                         break
                     # Fit just one section's curve. A prediction always needs a real trial.
@@ -372,12 +388,14 @@ def search(
                         finished = True
                         break
                     q = next_q
-            if bayesian:
+            if trace:
                 if expired():
                     stop["reason"] = "budget or cancellation"
                     finished = False
                 elif finished:
                     stop["reason"] = "quality bound"
+                    if goal == "fastest" and len(tried) < untested:
+                        finished = False
                 stops.append({**pair, **stop, "untested": untested - len(tried)})
             if not finished:
                 unfinished.append(pair)

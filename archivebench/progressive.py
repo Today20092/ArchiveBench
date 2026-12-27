@@ -1106,6 +1106,10 @@ def build_preset_pack(
     """Build 4-slot goal-based Preset Packs per variant and overall from benchmark results."""
     if result.get("config", {}).get("goal") and quality_floor is None:
         quality_floor = result["config"]["quality_floor"]
+    if quality_floor is not None and (
+        type(quality_floor) not in (int, float) or not math.isfinite(quality_floor)
+    ):
+        raise ValueError("Quality floor must be finite")
     clamped_floor = (
         max(75.0, min(99.0, float(quality_floor))) if quality_floor is not None else None
     )
@@ -1127,7 +1131,7 @@ def build_preset_pack(
         for variant, vrows in by_variant.items()
     }
     slots = _select_pack_slots(result, rows, quality_floor=clamped_floor)
-    pareto_analysis = storage_summary(rows, result.get("config", {}), quality_floor)
+    pareto_analysis = storage_summary(rows, result.get("config", {}), clamped_floor)
     savings_vs_default_pct: float | None = None
     savings_vs_default_bps: float | None = None
     if clamped_floor is not None and rows:
@@ -1748,6 +1752,7 @@ def run_progressive(
             if effort not in EFFORTS:
                 raise ValueError(f"Unsupported effort profile: {effort}")
 
+        variants = normalized_config["variants"]
         search_keys = (
             "goal",
             "search",
@@ -1784,6 +1789,18 @@ def run_progressive(
                 raise ValueError(
                     "Existing run folder uses a different strategy; choose a new output folder"
                 )
+            if not config.get("goal") and "variants" in previous:
+                # Keep the policy for retained trials without scheduling old lanes again.
+                policies = {v["id"]: v for v in variants}
+                for old in format_variants(previous):
+                    current = policies.setdefault(old["id"], old)
+                    if current["pixel_format"] != old["pixel_format"] or current.get(
+                        "resolution", "original"
+                    ) != old.get("resolution", "original"):
+                        raise ValueError(
+                            f"Changed format for {old['id']}. Choose a new output folder"
+                        )
+                normalized_config["variants"] = list(policies.values())
             existing_samples = list(existing_result.get("config", {}).get("samples", []))
             if not existing_samples:
                 for idx, sample_meta in enumerate(
@@ -1936,7 +1953,6 @@ def run_progressive(
             if unknown_enc:
                 raise ValueError(f"Unsupported encoder(s): {unknown_enc}")
             encoders = sorted(dict.fromkeys(requested_encoders), key=_encoder_sort_key)
-            variants = normalized_config["variants"]
 
             proposals: list[dict[str, Any]] = []
             if depth["validate_holdouts"]:
@@ -2016,6 +2032,7 @@ def run_progressive(
             publish("capability checks")
             cap_config = {
                 **normalized_config,
+                "variants": variants,
                 "strategy": "fixed",
                 "encoders": encoders,
                 "fixed_settings": {e: [SPECS[e][1]] for e in encoders},
@@ -2518,7 +2535,13 @@ def run_progressive(
                             )
                     # Validate top balanced/pack candidates across every holdout section.
                     tentative_pack = build_preset_pack(result, quality_floor=saved_floor(result))
-                    shortlist = _validation_candidates(tentative_pack)
+                    active_lanes = {v["id"] for v in variants}
+                    shortlist = [
+                        c
+                        for c in _validation_candidates(tentative_pack)
+                        if c["variant"] in active_lanes
+                        and (c["variant"], c["encoder"]) not in blocked
+                    ]
                     if shortlist:
                         timing.setdefault("first_provisional_seconds", time.monotonic() - started)
                     result["validation_shortlist"] = shortlist

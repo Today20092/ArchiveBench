@@ -1728,25 +1728,30 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 cur_depth = args.depth if not args.refine and not goal else None
                 if cur_depth in DEPTH_ORDER and DEPTH_ORDER.index(cur_depth) + 1 < len(DEPTH_ORDER):
                     next_depth = DEPTH_ORDER[DEPTH_ORDER.index(cur_depth) + 1]
-                    next_cmds.append(
-                        shlex.join(
-                            [
-                                "archivebench",
-                                "--json",
-                                "bench",
-                                *(str(p) for p in args.sources),
-                                "--output",
-                                str(args.output.resolve()),
-                                "--depth",
-                                next_depth,
-                                *(a for v in args.lanes or [] for a in ("--lane", v)),
-                                *(a for v in args.encoders or [] for a in ("--encoder", v)),
-                                *(a for v in args.efforts or [] for a in ("--effort", v)),
-                                *(["--all-encoders"] if args.all_encoders else []),
-                                *(["--scoring", args.scoring] if args.scoring != "auto" else []),
-                            ]
-                        )
-                    )
+                    upgrade = [
+                        "archivebench",
+                        "--json",
+                        "bench",
+                        *(str(p) for p in args.sources),
+                        "--output",
+                        str(args.output.resolve()),
+                        "--depth",
+                        next_depth,
+                    ]
+                    for flag, choices in (
+                        ("--lane", args.lanes),
+                        ("--encoder", args.encoders),
+                        ("--effort", args.efforts),
+                    ):
+                        for choice in choices or []:
+                            upgrade.extend([flag, choice])
+                    if args.all_encoders:
+                        upgrade.append("--all-encoders")
+                    for key, default in (("sample_seconds", 5.0), ("scenes", None), ("budget", None), ("scoring", "auto")):
+                        setting = getattr(args, key)
+                        if setting != default:
+                            upgrade.extend(["--" + key.replace("_", "-"), str(setting)])
+                    next_cmds.append(shlex.join(upgrade))
                 pack_out, omitted = value.get("preset_pack"), {}
                 if pack_out and not args.full:
                     # Both repeat what this document already holds.
@@ -1791,10 +1796,10 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         print(
                             f"Bayesian search, minimum expected improvement {discovery['min_improvement_pct']:g}%"
                         )
-                        for stop in discovery["stops"]:
-                            print(
-                                f"  {stop['encoder']} {stop['effort']} — {stop['reason']}, {stop['untested']} settings untested"
-                            )
+                    for stop in discovery.get("stops", []):
+                        print(
+                            f"  {stop['encoder']} {stop['effort']} — {stop['reason']}, {stop['untested']} settings untested"
+                        )
                     if winner := discovery.get("winner"):
                         print(
                             f"Tuning choice — {winner['encoder']} {winner['effort']} q{winner['quality']}"
