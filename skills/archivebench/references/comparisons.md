@@ -22,7 +22,7 @@ archivebench --json pack RUN/results.json --save PRESETS_DIR
 
 ## Compare existing measurements
 
-Check `scoring_notes` for reduced coverage. Compare one frame interval and scorer per format. Full-frame scores take precedence. A partial Standard upgrade with only sampled scores uses the largest matching group. Resume unfinished rescoring within the authorized allowance.
+Check `scoring_notes` for reduced coverage. Compare one frame interval and scorer per format. Full-frame scores normally take precedence. Until the first fresh check can start, an unfinished progressive run at any depth uses its largest matching group. Resume unfinished rescoring within the authorized allowance. If Rec.709 reference handling changed, keep the old results for inspection and use a new folder to measure again.
 
 Run `archivebench --json optimize RUN --priority time --tolerance 0.5` for the fastest choice within half a VMAF point of the best eligible score. Use the agreed priority (`balanced` by default, `time`, `quality` or `storage`) and limits (`--quality-floor`, `--max-hours-per-hour`, `--min-saving-pct`, `--max-minutes-per-gib`). The last limit compares extra minutes with the fastest option meeting the other limits. Use `--load-preferences` or `--save-preferences` with `keep`, `edit` or `client` only for the requested purpose. Saving replaces that purpose's local limits and priority.
 
@@ -51,6 +51,8 @@ Repeat the same command within the authorized budget to resume a frozen choice. 
 When `discovery.search_complete` is false, report the untested scope even if the frozen choice passed. Resume only the frozen choice in that folder. For a wider comparison, start a new run. If the fresh interval cannot fit, select shorter tuning sections or a longer clip.
 
 For Fastest, read `search_payback` from `archivebench --json optimize RUN`. It compares the first complete tuning pass with the validated winner. Net seconds saved = `seconds_saved_per_hour` × similar input hours − `extra_search_seconds`. Report `break_even_source_seconds`, or no measured gain when that field is null. If the whole estimate is null, report it as unavailable. Cached or resumed trials cannot support it. The optional 5% or 9% stops estimate a gain on the next test, never project payback.
+
+When `change` is present, report `faster_sections` out of `sections`, `size_change_pct` and `gib_change_per_hour`. In `hours_saved_per_source_hour`, positive values mean time saved. If this field is null or the interval is inconclusive, explain that there is no reliable speed advantage yet. For a paired interval on a new run use `--scenes 6` with six independent clips within the agreed scope and budget.
 
 ## Quick fixed comparison (custom config)
 

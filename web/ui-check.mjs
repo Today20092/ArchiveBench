@@ -133,6 +133,7 @@ try {
   await page.click('#bench-load-btn');
   await page.waitForSelector('#matrix-container table');
   await page.waitForSelector('#bench-scenes .scene-card');
+  assert.equal(await page.inputValue('#bench-scene-count'), '3');
   assert.match(await page.innerText('#bench-scenes'), /Fast <movement>/);
   assert.match(await page.innerText('#scene-coverage'), /1 group · 2 sources/);
   const shot = async (name) => {
@@ -588,13 +589,33 @@ try {
   await page.selectOption('#bench-goal','fastest');
   await page.check('#goal-bayesian');
   await page.fill('#goal-gain','3.5');
+  // Six independent clips can support a paired interval. Suggesting them must
+  // not silently increase the number of sections the user agreed to encode.
+  const scenes = Array.from({length:6}, (_,i) => ({
+    path:`clip-${i}.mov`, label:`Clip ${i}`, role:'Typical', start:0, seconds:5, duration:30,
+  }));
+  await page.route('**/api/scenes', route => route.fulfill({json:{scenes}}), {times:1});
+  await page.selectOption('#bench-scene-count','6');
+  const requestedScenes = page.waitForRequest('**/api/scenes');
+  await page.click('#bench-suggest-btn');
+  const suggestion = (await requestedScenes).postDataJSON();
+  assert.equal(suggestion.count,6);
+  assert.equal(suggestion.reserve_validation,true);
+  await page.waitForSelector('[data-scene-enable="5"]');
+  assert.equal(await page.locator('[data-scene-enable]:checked').count(),1);
+  for (const input of await page.locator('[data-scene-enable]').all()) await input.check();
   await page.route('**/api/bench/start', route => route.fulfill({json:{run_id:'pending',run_dir:'synthetic'}}));
   const bayesian = page.waitForRequest('**/api/bench/start');
   await page.click('#bench-start-btn');
   const settings = (await bayesian).postDataJSON();
+  assert.deepEqual(settings.samples.map(s => s.path), scenes.map(s => s.path));
   assert.equal(settings.search,'bayesian');
   assert.equal(settings.min_improvement_pct,3.5);
   assert.equal(await page.isVisible('#optimization'),false);
+  await page.fill('#bench-path-input', 'a-different-folder');
+  assert.equal(await page.locator('[data-scene-enable]').count(),0);
+  assert.equal(await page.isVisible('#bench-scenes-block'),false);
+  assert.equal(await page.isVisible('#matrix-toolbar'),false);
   // Reopen a check that tried an alternative without a qualified winner.
   await page.route('**/api/bench/optimize', route => route.fulfill({json:{
     analysis:{quality_floor:93,frozen:true,preferences:{priority:'balanced',tolerance:0.5},

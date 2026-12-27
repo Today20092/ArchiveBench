@@ -428,7 +428,30 @@ function parsePaths(raw) {
     .filter(Boolean);
 }
 
+// A different clip needs its own matrix and scenes. A late reply for the
+// previous selection must never put those samples back into a new benchmark.
+let footagePath = '', inspection = 0, sceneRequest = 0;
+function syncFootagePath() {
+  const path = $('bench-path-input').value.trim();
+  if (footagePath === path) return;
+  footagePath = path;
+  inspection++;
+  sceneRequest++;
+  if (!state.matrix) return;
+  state.matrix = null;
+  state.scenes = [];
+  state.selectedEncoders.clear();
+  state.selectedLanes = new Set(['match-source']);
+  $('matrix-container').replaceChildren();
+  for (const id of ['matrix-422-banner', 'matrix-toolbar', 'matrix-advisories']) $(id).hidden = true;
+  renderClipsSummary();
+  renderScenes();
+}
+$('bench-path-input').addEventListener('input', syncFootagePath);
+
 async function inspectFootage(probe = false) {
+  syncFootagePath();
+  const request = ++inspection;
   const paths = parsePaths($('bench-path-input').value);
   if (!paths.length) {
     showToast('Choose a clip or folder first.');
@@ -437,6 +460,7 @@ async function inspectFootage(probe = false) {
   setStatus(probe ? 'Running bounded synthetic encode probes…' : 'Inspecting footage and hardware matrix…');
   try {
     const matrix = await apiPost('/api/matrix', { paths, probe });
+    if (request !== inspection) return;
     state.matrix = matrix;
     if (!state.selectedEncoders.size) {
       for (const enc of matrix.default_encoders) state.selectedEncoders.add(enc);
@@ -448,18 +472,23 @@ async function inspectFootage(probe = false) {
       await loadSuggestedScenes();
     }
   } catch (err) {
+    if (request !== inspection) return;
     setStatus(err.message, true);
     showToast(err.message);
   }
 }
 
 async function loadSuggestedScenes() {
+  syncFootagePath();
   const paths = parsePaths($('bench-path-input').value);
-  if (!paths.length) return;
+  if (!paths.length || !state.matrix) return;
+  const request = ++sceneRequest;
+  const count = Number($('bench-scene-count').value);
   setStatus('Suggesting distinct sample scenes…');
   try {
-    const data = await apiPost('/api/scenes', { paths, count: 3, sample_seconds: 5.0,
+    const data = await apiPost('/api/scenes', { paths, count, sample_seconds: 5.0,
       reserve_validation: Boolean($('bench-goal').value) });
+    if (request !== sceneRequest) return;
     state.scenes = data.scenes.map((scene, idx) => ({
       ...scene,
       enabled: idx === 0,
@@ -467,6 +496,7 @@ async function loadSuggestedScenes() {
     renderScenes();
     setStatus(`Suggested ${plural(state.scenes.length, 'scene')}. Tick the ones to include.`);
   } catch (err) {
+    if (request !== sceneRequest) return;
     setStatus(err.message, true);
   }
 }
@@ -778,6 +808,7 @@ function startBenchmark(depthOverride = null, upgrade = false) {
   if (upgrade) {
     body.run_dir = state.activeRunDir;
   } else {
+    syncFootagePath();
     if (goal) {
       if (!['goal-preset', 'goal-floor', 'goal-size'].every(id => $(id).reportValidity())) return;
       body.goal = goal;

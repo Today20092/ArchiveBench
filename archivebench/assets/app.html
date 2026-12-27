@@ -585,9 +585,21 @@ __OPTIMIZATION_CSS__
             <div class="subhead">
               <div>
                 <h3>Sample scenes</h3>
-                <p class="note">Tick the scenes to encode. More scenes give steadier results and take longer.</p>
+                <p class="note">Tick only the scenes you want to encode. For a 95% interval, include at least six independent clips. Extra scenes take longer.</p>
               </div>
-              <button id="bench-suggest-btn" type="button" class="small">Suggest scenes again</button>
+              <div class="row-end">
+                <label class="field">Suggest up to
+                  <select id="bench-scene-count">
+                    <option value="1">1 scene</option>
+                    <option value="2">2 scenes</option>
+                    <option value="3" selected>3 scenes</option>
+                    <option value="4">4 scenes</option>
+                    <option value="5">5 scenes</option>
+                    <option value="6">6 scenes</option>
+                  </select>
+                </label>
+                <button id="bench-suggest-btn" type="button" class="small">Suggest scenes again</button>
+              </div>
             </div>
             <p id="scene-coverage" class="note" hidden></p>
             <div id="bench-scenes" class="scene-grid" aria-label="Suggested scenes"></div>

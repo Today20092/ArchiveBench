@@ -76,6 +76,8 @@ Open **Limits, sample rates and uncertainty** or a step on a curve. ArchiveBench
 - With at least six matching, independent and representative sources, the report gives median changes and exact two-sided sign intervals with at least 95% coverage. Each interval covers one comparison and one measure, such as the weakest VMAF per source, encoding hours or video GiB per input hour. An interval that includes zero is inconclusive. It cannot bound the worst scene, all comparisons together, future footage or model error.
 - Repeated encodes measure timing noise. For each repeated section, divide the sample standard deviation by its mean. The report gives the median of those percentages. Repeats add no independent sources. One timing per section cannot show this variation.
 
+For a quick preset check, one search can be enough. For a paired interval, start with at least six independent clips. Single-goal searches suggest up to three scenes by default. In Step 1 choose **Suggest up to → 6 scenes**, click **Suggest scenes again** and tick one scene per clip. In the terminal, use `--scenes 6` on a new `bench` run. Check that six different sources are represented, allow a longer time budget and leave room for fresh checks. You need two comparable settings measured on all six clips.
+
 ## Choose the next test
 
 Start with the [usual search](benchmark.md#check-a-preset-or-search-for-one-goal). To try **Bayesian search**, select Smallest or Fastest and tick **Use Bayesian search** in the app. Or use a new folder for each command below. The second example assumes compatible footage and the first run's complete tuning data.
