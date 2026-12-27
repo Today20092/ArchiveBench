@@ -34,6 +34,7 @@ from .copies import copies_text, find_copies
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
 from . import clients, problems
+from . import overview as archive_overview
 from . import recovery as archive_recovery
 from .hardware_limits import check_capability, LAYOUTS
 from . import optimization, worth
@@ -269,6 +270,7 @@ EXAMPLES = {
     "recovery": "archivebench --json recovery history D:/Recovery",
     "acceptance": "archivebench acceptance inspect --output E:/Archive",
     "problem": "archivebench --json problem list --output E:/Archive",
+    "overview": "archivebench overview E:/Archive F:/Backup --redact",
     "matrix": "archivebench --json matrix D:/Footage/clip.mov",
     "scenes": "archivebench --json scenes D:/Footage/clip.mov --count 3",
     "bench": "archivebench --json bench D:/Footage/clip.mov --output runs/scout --depth scout",
@@ -1000,6 +1002,13 @@ def build_parser() -> argparse.ArgumentParser:
             "client", help="Check a plan against one client's rules, or preview what to share"
         )
     )
+    totals = commands.add_parser(
+        "overview", help="Add up the archive folders you name, from their saved records (read-only)"
+    )
+    totals.add_argument("folders", type=Path, nargs="+", help="Archive folders")
+    totals.add_argument(
+        "--redact", action="store_true", help="Leave out paths, file names and notes"
+    )
     matrix = commands.add_parser(
         "matrix",
         help="Inspect Hardware x Format compatibility matrix for footage",
@@ -1537,6 +1546,14 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             emit(value)
             if value.get("ok") is False:
                 raise SystemExit(1)
+        elif args.command == "overview":
+            report = archive_overview.overview(args.folders)
+            if args.redact:
+                report = archive_overview.redacted(report)
+            if args.json:
+                emit(report)
+            else:
+                print(archive_overview.overview_text(report))
         elif args.command == "plan":
             config = json.loads(args.config.read_text(encoding="utf-8"))
             validate_config(config)
