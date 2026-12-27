@@ -299,7 +299,10 @@ def prepare_eye_calibration(run_dir: Path, *, seconds: float = 300.0) -> dict[st
         [
             "slider-2",
             reference_sha,
-            [(t["sha256"], t["vmaf"], t.get("subsample"), t.get("scoring_backend")) for t in trials],
+            [
+                (t["sha256"], t["vmaf"], t.get("subsample"), t.get("scoring_backend"))
+                for t in trials
+            ],
         ]
     )
     session_id = hashlib.sha256(identity.encode()).hexdigest()[:12]

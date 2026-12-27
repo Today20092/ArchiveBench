@@ -29,7 +29,11 @@ def test_container_color_declaration_survives_without_changing_reference_pixels(
         validate_output(output, video, encoder, video["pix_fmt"], "ffprobe")
         with pytest.raises(ValueError, match="color_transfer"):
             validate_output(
-                output, {**video, "color_transfer": "smpte170m"}, encoder, video["pix_fmt"], "ffprobe"
+                output,
+                {**video, "color_transfer": "smpte170m"},
+                encoder,
+                video["pix_fmt"],
+                "ffprobe",
             )
 
 

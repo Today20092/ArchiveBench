@@ -136,7 +136,11 @@ def matched_scoring(rows: list[Row], config: Row) -> tuple[list[Row], str]:
         for trial in row.get("trials", [row]):
             step = trial.get("subsample", 2 if legacy_quick else 1)
             backend = trial.get("scoring_backend")
-            if type(step) is not int or step < 1 or backend not in (None, "libvmaf", "libvmaf_cuda"):
+            if (
+                type(step) is not int
+                or step < 1
+                or backend not in (None, "libvmaf", "libvmaf_cuda")
+            ):
                 break
             current = (step, backend or "unrecorded")
             if signature and current != signature:
