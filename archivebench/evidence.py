@@ -757,7 +757,7 @@ def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
     }
 
 
-def _parse(source: Path) -> list[Row]:
+def parse(source: Path) -> list[Row]:
     """Every document at one path: a run or archive folder, one of its records, or a saved job."""
     readers = {"results.json": _benchmark, MANIFEST: _archive_job}
     if source.is_dir():
@@ -1100,7 +1100,7 @@ def _store(db: sqlite3.Connection, scope_id: int, document: Row, content: str, m
 def import_evidence(scope: str, sources: list[Path], readd: bool = False) -> dict[str, Any]:
     """Copy facts from saved runs and archive jobs into one scope; all of them or none."""
     name, key = _scope_name(scope)
-    documents = [document for source in sources for document in _parse(source)]
+    documents = [document for source in sources for document in parse(source)]
     if not documents:
         raise ValueError("Name at least one run folder, archive folder or saved job")
     path = index_path()

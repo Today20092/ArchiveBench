@@ -7,11 +7,14 @@ wrote.
 """
 
 import json
+import re
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
-from . import programs
+from . import evidence, programs
+from .acceptance import saved_acceptance
+from .archive import MANIFEST, read_manifest
 from .contents import preview_contents
 from .jobs import inspect_job, keep_reason, plan_report, suitability_decision
 
@@ -19,9 +22,26 @@ CONTRACT = {"name": "archivebench.explain", "version": "1"}
 OPERATIONS = {
     "job": "Explain a saved job file: each file's eligibility, the totals and the checks still due",
     "contents": "Explain a project folder preview: groups, choices and what each would free",
+    "record": "Explain a finished run or archive folder: what was measured and verified, and what is "
+    "unknown",
 }
 SETTINGS = ("encoder", "quality", "effort", "resolution", "pixel_format", "container")
 SETTINGS += ("audio_mode", "timecode_mode", "data_mode", "drop_audio_tracks", "minimum_saving")
+
+
+RECORD_UNITS = {
+    **dict.fromkeys(("start_seconds", "seconds", "source_seconds", "session_seconds"), "seconds"),
+    "objection_seconds": "seconds",
+    **dict.fromkeys(("width", "height"), "pixels"),
+    "frames": "frames",
+    "score_every_nth_frame": "frames",
+    "original_bits_per_second": "bits per second",
+    "quality": "encoder quality scale",
+    "minimum_saving": "fraction",
+    "drop_audio_tracks": "track number",
+    **dict.fromkeys(("files", "files_selected"), "files"),
+    "logical_cpus": "processors",
+}
 
 
 def require_operation(name: str) -> None:
@@ -71,6 +91,21 @@ def _provenance(ffmpeg: str, ffprobe: str) -> dict[str, Any]:
         "tools": tools,
         **({"tools_unknown_because": unknown} if unknown else {}),
     }
+
+
+def _opaque(value: Any, ids: dict[str, str], key: str = "") -> Any:
+    """The facts of a saved record with a unit on every number and no hash of anyone's file."""
+    if isinstance(value, dict):
+        if {"name", "value", "unit"} == set(value):
+            return value
+        return {_opaque(k, ids): _opaque(v, ids, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_opaque(item, ids, key) for item in value]
+    if isinstance(value, str) and re.search(r"[0-9a-f]{64}", value):
+        return ids.setdefault(value, f"id-{len(ids) + 1}")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return _q(value, RECORD_UNITS.get(key, "count"))
+    return value
 
 
 def _leaves(value: Any, prefix: str = "") -> set[str]:
@@ -349,3 +384,53 @@ def explain_contents(
         },
     }
     return _document("contents", full_paths, body, ffmpeg, ffprobe)
+
+
+def explain_record(
+    path: Path, *, ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe"
+) -> dict[str, Any]:
+    """What a finished run or archive recorded, read as `evidence import` reads it.
+
+    From saved records alone: no media is opened, so nothing here says a file is still intact.
+    """
+    folder = path.parent if path.name in (MANIFEST, "results.json") else path
+    if not folder.is_dir():
+        raise ValueError("explain record needs a finished run or archive folder")
+    ids: dict[str, str] = {}
+    records = []
+    for document in evidence.parse(path):
+        archive = document["kind"] == "archive-job"
+        rows = document["observations"]
+        files: dict[str, int] = {}
+        for row in rows if archive else ():
+            if row["reference"].startswith(("records/", "selected/")):
+                status = row["status"] or "unknown"
+                files[status] = files.get(status, 0) + 1
+        record = {
+            "kind": document["kind"],
+            "status": document["status"],
+            "facts": document["facts"],
+            "observations": rows,
+        }
+        if archive:
+            manifest = read_manifest(folder)
+            accepted = len(saved_acceptance(manifest)) if manifest else 0
+            record |= {
+                "files_by_status": {name: _q(count, "files") for name, count in files.items()},
+                "files_with_saved_acceptance": _q(accepted, "files"),
+            }
+            record["files_by_status"] = dict(sorted(record["files_by_status"].items()))
+        keep = ("files_by_status", "files_with_saved_acceptance")
+        records.append(
+            {k: v if k in keep else _opaque(v, ids) for k, v in record.items()}  # fmt: skip
+        )
+    body = {
+        "records": records,
+        "checks": {
+            "basis": "Saved records only; no media was opened",
+            "integrity": "Not checked now; `archivebench recovery check` reads the files again",
+            "quality": "Scores cover the measured sections only; `unknown` lists what is missing",
+            "cleanup": "Needs a current acceptance and separate approval of the exact deletion list",
+        },
+    }
+    return _document("record", False, body, ffmpeg, ffprobe)

@@ -787,9 +787,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explain a saved job or a folder preview as one versioned JSON document for any "
         "agent; redacted by default and sends nothing",
     )
-    explain.add_argument("operation", help="job or contents")
+    explain.add_argument("operation", help="job, contents or record")
     explain.add_argument(
-        "target", type=Path, nargs="?", help="Job file for job; project folder for contents"
+        "target",
+        type=Path,
+        nargs="?",
+        help="Job file for job; project folder for contents; run or archive folder for record",
     )
     explain.add_argument(
         "--full-paths", action="store_true", help="Include paths, file names and error texts"
@@ -1652,15 +1655,20 @@ def run_explain(args: argparse.Namespace) -> dict[str, Any]:
 
     explain.require_operation(args.operation)
     if args.target is None:
-        raise ValueError("Name the job file or project folder to explain")
+        raise ValueError("Name the job file, project folder or finished folder to explain")
     require_sources([args.target])
-    if args.operation == "job":
+    if args.operation != "contents":
         preview = argparse.ArgumentParser(add_help=False)
         add_contents_arguments(preview)
         if any(getattr(args, action.dest) is not None for action in preview._actions):
             raise ValueError(
                 "Preview options apply to explain contents only; the saved job's settings apply"
             )
+    if args.operation == "record":
+        if args.full_paths:
+            raise ValueError("explain record never holds paths or file names; leave it out")
+        return explain.explain_record(args.target)
+    if args.operation == "job":
         return explain.explain_job(args.target, full_paths=args.full_paths)
     return explain.explain_contents(
         args.target,
