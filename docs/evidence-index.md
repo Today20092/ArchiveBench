@@ -4,7 +4,7 @@
 
 `archivebench evidence` copies facts from finished benchmark runs and archive jobs into one small file on your computer. You can then list, inspect or export what you measured for a client without opening each run folder.
 
-Nothing is recorded unless you run `evidence import`. Benchmarks, archive jobs and the Web UI never write to the index, and no recommendation uses it yet.
+Nothing is recorded unless you run `evidence import`. Benchmarks, archive jobs and the Web UI never write to the index, and only [`archivebench suggest`](suggestions.md) reads it to order your next test.
 
 **ArchiveBench keeps this history until you delete it.** No entry expires or is removed because of its age. To delete everything about one client, see [Delete one client](#delete-one-client).
 
@@ -68,7 +68,7 @@ A correction is a separate record beside the fact. The stored fact, your run fol
 - The field is a path in what `inspect` shows: `status`, or a name under `facts`, such as `facts.values.vmaf`. Add `--reference` for one observation; without it the field belongs to the document.
 - The value is a number, `true`, `false`, a technical word that ArchiveBench knows, or `unknown`. It must be the field's own kind, also when the record says unknown: an encoder name for `encoder`, a number for `quality`. Identities, hashes, times and free text cannot be entered.
 - A new correction of the same field withdraws the earlier one. `retract` withdraws one without a replacement. A withdrawn correction stays listed with `retracted_at`.
-- Nothing applies a correction for you. No recommendation reads the index yet, and a tool that reads the export must look at `corrections` itself.
+- [`suggest`](suggestions.md) applies corrections. A tool that reads the export must look at `corrections` itself.
 
 Corrections exist only in the index. A rebuild keeps them, and they reappear when you import their document again. Deleting the index file or rebuilding a damaged one loses them, so export first if you need them.
 
