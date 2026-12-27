@@ -22,7 +22,8 @@ from .hardware import DEFAULT_ENCODERS, availability, inventory, suggested_encod
 from .report import comparison_summary, write_report
 from .formats import RESOLUTIONS, VARIANT_PRESETS, format_variants, output_video
 from .locks import lock_owner, recoverable
-from .validation import quality_targets, validation_sections
+from .sampling import fresh_sections
+from .validation import quality_targets
 from .presets import inspect_preset, make_preset, resolve_settings, starter_paths
 from .programs import identified
 from .experiments import experiment_plan
@@ -198,7 +199,7 @@ def wizard(config_path: Path, comparison: str = "initial", strategy: str = "tune
         raise ValueError("Config already exists; choose a new path")
     validate_config(config)
     durations = {str(path): float(probe(path)["format"]["duration"]) for path in picked}
-    proposals = validation_sections(samples, durations)
+    proposals = fresh_sections(samples, durations)
     unavailable = [section for section in proposals if "unavailable" in section]
     if unavailable:
         config["validation_unavailable"] = [section["unavailable"] for section in unavailable]

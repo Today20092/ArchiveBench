@@ -231,6 +231,19 @@ def rank_windows(
     return picks
 
 
+# Rounding a section to whole frames can ask for up to a frame and a half past its end.
+END_GAP_SECONDS = 0.1
+
+
+def fresh_sections(
+    samples: list[dict[str, Any]], durations: dict[str, float]
+) -> list[dict[str, Any]]:
+    """Choose the fresh sections, clear of the last frames of a clip where there is room."""
+    exact = validation_sections(samples, durations)
+    clear = validation_sections(samples, {p: d - END_GAP_SECONDS for p, d in durations.items()})
+    return [e if "unavailable" in c else c for c, e in zip(clear, exact)]
+
+
 def _add_extreme(
     picks: list[dict[str, Any]],
     seen: list[dict[str, Any]],

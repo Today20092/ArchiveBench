@@ -766,6 +766,14 @@ def test_restart_retains_passed_and_failed_fresh_checks(
     assert second["status"] == ("completed" if restart == "quick" else "interrupted")
 
 
+def test_a_run_saved_before_the_end_gap_keeps_its_fresh_section(cached_run, monkeypatch):
+    run, _ = cached_run
+    with monkeypatch.context() as before:
+        before.setattr(progressive.sampling, "END_GAP_SECONDS", 0)
+        old = run("thorough")["config"]["validation_samples"]
+    assert run("thorough")["config"]["validation_samples"] == old
+
+
 def test_tuning_cannot_reuse_a_fresh_section(cached_run, synthetic_thorough, tmp_path):
     run, _ = cached_run
     first = run("thorough")
