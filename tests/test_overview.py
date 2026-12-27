@@ -1,9 +1,12 @@
 import json
 import shutil
 
+import pytest
+
 from archivebench.acceptance import record_acceptance
 from archivebench.cli import main
-from archivebench.overview import overview, overview_text, redacted
+from archivebench.core import fingerprint
+from archivebench.overview import load_clients, overview, overview_text, redacted
 from archivebench.problems import add_report, retract_report
 
 from test_acceptance import completed_job
@@ -157,3 +160,122 @@ def test_saved_acceptance_of_a_real_job(tmp_path):
     moved = tmp_path / "moved"
     output.rename(moved)
     assert overview([moved])["files"]["no_acceptance"] == 0
+
+
+def test_groups_add_up_to_the_totals(tmp_path, capsys, monkeypatch):
+    one = archive(
+        tmp_path / "one",
+        [record("/disk/originals/a.mov", "verified"), record("/disk/originals/b.mov", "failed")],
+    )
+    two = archive(
+        tmp_path / "two",
+        [record("/disk/originals/c.mov", "original_deleted", output_bytes=None)],
+        output_root="/other",
+    )
+    names = tmp_path / "clients.json"
+    names.write_text(json.dumps({"one": "Client A"}))
+
+    assert "client" not in overview([one, two])["groups"]
+    report = overview([one, two], load_clients(names))
+    assert set(report["groups"]["client"]) == {"Client A", "not named"}
+    assert set(report["groups"]["camera"]) == {"not recorded"}
+    for name, rows in report["groups"].items():
+        for key, total_row in report["totals"].items():
+            assert sum(r["totals"][key]["bytes"] for r in rows.values()) == total_row["bytes"], name
+        assert sum(r["files"] for r in rows.values()) == 3
+    assert report["groups"]["client"]["not named"]["totals"]["copies"]["at_least"]
+    assert not report["groups"]["client"]["Client A"]["totals"]["copies"]["at_least"]
+    assert "By archive date:" in overview_text(report)
+
+
+def test_problem_reports_per_setting_need_a_minimum(tmp_path):
+    root = archive(
+        tmp_path / "a", [record(f"/disk/originals/{n}.mov", "verified") for n in range(5)]
+    )
+    manifest = json.loads((root / "archive-manifest.json").read_text())
+    manifest["output_root"] = str(root)
+    for row in manifest["records"]:
+        row["output"] = str(root / row["source"].rsplit("/", 1)[-1])
+    (root / "archive-manifest.json").write_text(json.dumps(manifest))
+    add_report(root, "0.mov", time=1.0, reason="banding")
+    add_report(root, "0.mov", time=2.0, reason="blocking")
+    [row] = overview([root])["problems_by_setting"]
+    assert row == {
+        "setting": "encoder libx264, quality 30",
+        "copies": 5,
+        "copies_with_open_reports": 1,
+        "enough_to_compare": True,
+    }
+    manifest["records"] = manifest["records"][:4]
+    (root / "archive-manifest.json").write_text(json.dumps(manifest))
+    assert "so no conclusion" in overview_text(overview([root]))
+
+
+def test_client_report_holds_only_that_clients_folders(tmp_path, capsys, monkeypatch):
+    # The same file names and originals in both clients' folders.
+    records = [record("/disk/originals/a.mov", "verified")]
+    mine = archive(tmp_path / "mine", records)
+    manifest = json.loads((mine / "archive-manifest.json").read_text())
+    manifest["records"][0]["settings"] = {"vmaf": 96.5, "validation_vmaf": 95.5}
+    manifest["job"] = {"exceptions": [{"path": "b.mov", "action": "keep-original"}]}
+    (mine / "archive-manifest.json").write_text(json.dumps(manifest))
+    theirs = archive(
+        tmp_path / "Secret Other",
+        [*records, record("/disk/originals/z.mov", "failed", source_bytes=999999)],
+        output_root="/other",
+    )
+    damaged = tmp_path / "Secret Damaged"
+    damaged.mkdir()
+    names = tmp_path / "clients.json"
+    names.write_text(
+        json.dumps({"mine": "Client A", "Secret Other": "Secret Co", "Secret Damaged": "Secret Co"})
+    )
+    argv = ["archivebench", "overview", str(mine), str(theirs), str(damaged), "--redact"]
+    argv += ["--clients", str(names)]
+
+    monkeypatch.setattr("sys.argv", [*argv, "--client", "client a", "--json"])
+    main()
+    printed = capsys.readouterr().out
+    short = json.loads(printed)
+    assert short["totals"]["input"] == {"bytes": 1000, "at_least": False}
+    assert short["exceptions"]["keep-original"] == 1
+    assert short["measured"]["lowest_preset_vmaf"] == 95.5
+    assert short["incomplete"] == [] and short["checks"]["last_check"] is None
+    for private in ("Secret", "Other", "999999", "a.mov", "/disk"):
+        assert private not in printed
+    text = overview_text(short)
+    assert "Still kept: 1" in text and "95.5" in text and "none recorded" in text
+
+    # Without a client, mixed folders are refused and the error names nobody.
+    monkeypatch.setattr("sys.argv", argv)
+    with pytest.raises(SystemExit):
+        main()
+    failed = capsys.readouterr()
+    assert "Secret" not in failed.out + failed.err
+
+
+def test_recorded_checks_of_a_recovery_folder(tmp_path):
+    root = archive(tmp_path / "a", [record("/disk/originals/a.mov", "verified")])
+    bundle = tmp_path / "recovery"
+    bundle.mkdir()
+    data = {
+        "type": "archive-recovery",
+        "version": 2,
+        "project": "P",
+        "files": [{"source": "a.mov", "output": "a.mov.mkv", "source_hash": HASH}],
+        "companions": [],
+    }
+    (bundle / "inventory.json").write_text(json.dumps({**data, "binding": fingerprint(data)}))
+    checks = [
+        {"checked_at": at, "inventory": fingerprint(data), "files": {"files/a.mov.mkv": result}}
+        for at, result in (("2027-01-02T00:00:00", "match"), ("2027-03-04T00:00:00", "changed"))
+    ]
+    (bundle / "checks.json").write_text(json.dumps({"version": 1, "checks": checks}))
+    report = overview([root, bundle, bundle])
+    assert report["checks"] == {
+        "recovery_folders": 1,
+        "last_check": "2027-03-04T00:00:00",
+        "files": {"changed": 1},
+    }
+    assert report["incomplete"] == []
+    assert "Last file check: 2027-03-04 (1 changed)" in overview_text(redacted(report))

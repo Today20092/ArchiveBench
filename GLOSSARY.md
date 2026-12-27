@@ -112,6 +112,9 @@ What one client requires, written by the person. A rule only makes a plan strict
 **Shared observation**:
 A reviewed encode's settings and rounded scores, without anything that names the client or footage.
 
+**Replay**:
+Each saved project ordered again with only earlier projects known. The best setting measured there is not the true best.
+
 **Overview**:
 Totals over the archive folders a person names, with unknowns shown as "at least".
 

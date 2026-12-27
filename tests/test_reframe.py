@@ -2,12 +2,15 @@
 
 import json
 import shutil
+import struct
 import sys
+from pathlib import Path
 
 import pytest
 
 from archivebench import cli
 from archivebench.core import run
+from archivebench.presets import make_preset
 from archivebench.reframe import reframe
 from test_camera_footage import ROTATE_90, rewrite_moov, set_matrix
 
@@ -146,3 +149,66 @@ def test_command_reads_only(tmp_path, monkeypatch, capsys):
     found = json.loads(capsys.readouterr().out)
     assert [row["size"] for row in found["clips"][0]["sizes"]] == ["source", "1080p"]
     assert path.read_bytes() == before and list(tmp_path.iterdir()) == [path]
+
+
+def measured_preset(resolution="original", rate=100):
+    settings = {
+        "version": 2,
+        "type": "archive-settings",
+        "encoder": "libx264",
+        "quality": 23,
+        "pixel_format": "source",
+        "resolution": resolution,
+        "minimum_saving": 0.1,
+        "audio_mode": "copy",
+        "drop_audio_tracks": [],
+        "audio_kbps_per_channel": 192,
+        "subtitles": "copy",
+        "attachments": "copy",
+        "metadata": "copy",
+    }
+    preset = make_preset(settings)
+    preset["evidence"]["estimates"] = {
+        "basis": "measured",
+        "video_bytes_per_second": rate,
+        "encode_seconds_per_second": 1,
+    }
+    return preset
+
+
+def test_bytes_saved_show_only_where_a_preset_measured_the_size(tmp_path):
+    # The byte forecast runs the job check, which needs more than one frame.
+    path = make(tmp_path / "a.mp4", "3840x2160", "-frames:v", "30")
+    clip = one(path, compare=("1440p", "1080p"), presets=[measured_preset("1080p")])
+    source, qhd, hd = (row["estimate"] for row in clip["sizes"])
+    assert source["output_bytes"] is None and qhd["saved_bytes"] is None
+    assert hd["output_bytes"] == 100 and hd["saved_bytes"] == path.stat().st_size - 100
+    assert hd["measured_footage"] is False
+    unmeasured = measured_preset()
+    unmeasured["evidence"]["estimates"] = {"basis": "unknown"}
+    [source] = one(path, presets=[unmeasured])["sizes"]
+    assert source["estimate"]["output_bytes"] is None
+    with pytest.raises(ValueError, match="one preset per picture size"):
+        one(path, presets=[measured_preset(), measured_preset(rate=200)])
+
+
+def test_preview_writes_one_still_per_size_and_never_overwrites(tmp_path):
+    path = make(tmp_path / "a%d.mp4", "3840x2160")
+    before = path.read_bytes()
+    folder = tmp_path / "stills"
+    found = reframe(path, "1080x1920", (0.2, 0.5), ("1080p",), preview=folder)
+    assert [still["size"] for still in found["stills"]] == ["source", "1080p"]
+    for still in found["stills"]:
+        header = Path(still["path"]).read_bytes()[:24]
+        assert struct.unpack(">II", header[16:24]) == (1080, 1920)
+    Path(found["stills"][0]["path"]).unlink()
+    Path(found["stills"][1]["path"]).write_bytes(b"mine")
+    with pytest.raises(ValueError, match="already exists"):
+        reframe(path, "1080x1920", (0.2, 0.5), ("1080p",), preview=folder)
+    # A refusal writes nothing at all.
+    assert [file.read_bytes() for file in folder.iterdir()] == [b"mine"]
+    assert path.read_bytes() == before
+    with pytest.raises(ValueError, match="No frame"):
+        reframe(path, "1080x1920", preview=tmp_path / "late", at=60)
+    with pytest.raises(ValueError, match="one clip"):
+        reframe(tmp_path, "1080x1920", preview=folder)

@@ -21,7 +21,7 @@ Run only the ones that answer the user's question. Add `--json`. None of them ch
 - `copies FOLDER [--records FOLDER]`: identical files and recorded compressed copies. Run it before compressing footage that may already hold copies.
 - `selections FOLDER --edit EDIT.otio`: which files an edit uses. Never read "unused in this edit" as low value.
 - `reframe SOURCE --delivery WxH --compare SIZE`: room left to crop. Run it before suggesting fewer pixels for footage that may be reframed. It says nothing about quality.
-- `contents PROJECT --preset P --destination DIR --fit-reserve-bytes BYTES`: one option per group that fits, or the shortfall.
+- `contents PROJECT --preset P --destination DIR --fit-reserve-bytes BYTES`: one option per group that fits, or the shortfall. Add `--fit-floor VMAF` for the user's quality minimum and `--fit-delivery WxH` to keep room to crop; never lower either to make it fit.
 - `ownership ASSUMPTIONS.json`: costs from the user's own assumptions. Do not invent prices.
 - `defects SOURCE ENCODE --start S --seconds D`: what the source already had and what the encode added.
 - `look SOURCE ENCODE [--lut FILE]`: difference under one LUT and fixed stress steps. Answer its `questions` from the user, never from a camera tag.
@@ -30,9 +30,11 @@ For finished archives and client work:
 
 - `recovery health BUNDLE ARCHIVE`: what is verified now and earlier. Add `--record` only when the user wants the check kept.
 - `recovery rehearse BUNDLE ARCHIVE NEW_FOLDER --file NAME`: a restore test into a new folder.
-- `overview FOLDER...`: totals across archives. Add `--redact` before showing it to a client.
+- `overview FOLDER...`: totals across archives. For a client, use `--clients FILE --client NAME --redact`, which reads only that client's folders.
 - `client check PLAN --rules FILE`: run it before proposing a job or cleanup for a client with a rules file; only `fits` passes. Never run `client share --execute` without the user's approval of that exact preview.
 - `suggest CLIP --scope CLIENT --goal smallest`: test order from that client's history. It qualifies nothing; run its `first_test`.
+- `replay --scope CLIENT --goal smallest`: whether that order would have worked on saved projects. Report `cannot decide` as it is and claim no speed-up.
+- `offload FILE.json`: local against another computer, from the user's numbers. It sends nothing and permits no transfer.
 
 To hand a plan to another agent, use `explain job JOB.json` or `explain contents FOLDER`. Add `--full-paths` only when the user wants names in it. It approves and starts nothing.
 
