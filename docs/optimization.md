@@ -101,7 +101,7 @@ See [prior runs and cache reuse](benchmark.md#reuse-a-starting-setting), [option
 
 With Bayesian search on, the terminal prints **Payback advice** under each proposed test and under a percentage stop. JSON has it as `worth` in `discovery.attempts` and `discovery.stops`. It is advice only. It never changes which tests run, the percentage rule or the choice.
 
-For **Fastest**, it compares the encoding time the test is expected to save over the sampled clips with the time the test takes. The expected gain already includes the chance of passing, so that chance is not applied again.
+For **Fastest**, it compares the encoding time the test is expected to save over the project with the time the test takes, including the setup and output checks recorded for the tests already run. The expected gain already includes the chance of passing, so that chance is not applied again.
 
 | Example | Result |
 | --- | ---: |
@@ -110,7 +110,7 @@ For **Fastest**, it compares the encoding time the test is expected to save over
 
 The verdict is **stop** when the time or per-encoder test limit is used up, or the test does not fit before the time reserved for fresh checks. It is **cannot decide** without a passing baseline, a predicted runtime or every clip's duration. For **Smallest** it is also **cannot decide**: ArchiveBench does not convert bytes saved into time or money.
 
-The project here is only the sampled clips, video encoding only. It leaves out other footage, setup, verification and transfer. The model has few observations. A stop does not mean every setting was tested.
+By default the project is only the sampled clips. Give the footage of the whole project with `archivebench bench ... --search bayesian --project-hours 12`; this changes the advice only. It counts video encoding time and leaves out transfer. When no setup time was recorded, the advice says that it is unknown and leaves it out. The model has few observations. A stop does not mean every setting was tested.
 
 ## Did the extra testing pay off?
 

@@ -45,6 +45,8 @@ archivebench --json cleanup --output "E:\Archive\Launch" > cleanup.json
 archivebench --json client check cleanup.json --rules client-a.json
 ```
 
+The `cleanup` line only makes a preview. If the job itself has `keep_originals`, it stops there.
+
 | `verdict` | Meaning |
 | --- | --- |
 | `fits` | No rule is broken and none is unknown |
@@ -56,7 +58,26 @@ The command ends with exit code 1 unless the verdict is `fits`.
 - `minimum_vmaf` needs a preset with a finished validation. A starter preset, or a picture size that nobody measured, gives `unknown`. A pass covers the preset's test footage only, not this client's clips.
 - A cleanup preview does not hold the encoder settings, so with `minimum_vmaf` or `no_fewer_pixels` it gives `unknown`. Check the job of that archive for these.
 
-**This is a check, not a lock.** `job run`, `cleanup` and the Web UI do not read the rules. Run the check before you approve either one.
+**This is a check, not a lock.** It approves nothing and stops nothing. To hold a job to the rules, make them part of it.
+
+## Make the rules part of a job
+
+```powershell
+archivebench job create project-job.json --source footage --output archive-output --preset accepted-preset.json --client-rules client-a.json
+```
+
+The job then holds the strictest value of each rule. It does not hold the client's name or the path of your file, and later edits to that file do not reach it.
+
+- **`job inspect`** shows the result under `client_rules`.
+- **`job run --execute`** stops before it encodes anything when a rule is broken or unknown, and names it. With `minimum_vmaf`, that includes every preset without a finished validation.
+- **Cleanup** refuses at the preview and again at execution when the job has `keep_originals`, in the command line and the Web UI. You can still record what you saw in a review, but no acceptance makes the originals eligible.
+
+No option overrides a rule. To change one, create a new job with another destination.
+
+- Rules cannot be added to an archive that started without them, or changed in one that has others.
+- **An edited job is refused.** The rules are sealed together with the rest of the job, and cleanup obeys `keep_originals` in either `archive-manifest.json` or `archive-job.json`. This catches mistakes, not a person who removes the rules from both files.
+- An ArchiveBench version without this feature ignores the rules. Update every computer that opens these archives.
+- Jobs created without `--client-rules`, and in the Web UI or desktop app, have no rules.
 
 ## Share reviewed observations
 

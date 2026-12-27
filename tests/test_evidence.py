@@ -13,6 +13,7 @@ import pytest
 from archivebench import cli, evidence
 from archivebench.core import fingerprint, save
 from archivebench.presets import make_preset
+from archivebench.progressive import fast_source_fingerprint
 
 CLIENT_A, CLIENT_B = "Smith Wedding", "Acme Launch"
 PRIVATE = r"D:\Clients\SmithSecret"
@@ -1697,3 +1698,48 @@ def test_a_number_too_large_to_hold_is_an_ordinary_error(run_a, monkeypatch, cap
         )
     error = json.loads(capsys.readouterr().err.splitlines()[-1])
     assert error["reason"] == "invalid_input"
+
+
+def test_marks_copies_repeats_and_other_setups(tmp_path):
+    first = write_run(tmp_path / "first", run_record([trial("a", 1.0)]))
+    again = write_run(tmp_path / "again", run_record([trial("b", 2.0)], note="rerun"))
+    newer = write_run(tmp_path / "newer", run_record([trial("c", 3.0)], build="ffmpeg two"))
+    deeper = write_run(tmp_path / "deeper", run_record([trial("a", 1.0)], note="deeper"))
+    evidence.import_evidence(CLIENT_A, [first, again, newer, deeper])
+    [scope] = evidence.export([CLIENT_A])["scopes"]
+    rows = [scope["marks"][f"{d['document']}/trials/1"] for d in scope["documents"]]
+    one, two, other, copied = rows
+    assert len(one["copy_of"]) == 1 and len(one["repeat_of"]) == 1
+    assert [found["differs"] for found in one["other_setup"]] == [["build"]]
+    assert len(two["repeat_of"]) == 2 and "copy_of" not in two
+    assert "repeat_of" not in other and len(other["other_setup"]) == 3
+    assert not any("stale" in row for row in rows)
+
+
+def test_a_changed_or_proxy_source_marks_every_observation_of_it(tmp_path):
+    clip, proxy = tmp_path / "clip.mov", tmp_path / "Proxies" / "clip.mov"
+    proxy.parent.mkdir()
+    clip.write_bytes(b"first take")
+    proxy.write_bytes(b"small copy")
+
+    def run_of(name, path, **changes):
+        prints = {str(path): fast_source_fingerprint(path)}
+        record = run_record([trial(name, 1.0)], source_fingerprints=prints, **changes)
+        record["config"] = {"samples": [{"path": str(path), "start": 3.0}]}
+        return write_run(tmp_path / name, record)
+
+    folder, small = run_of("a", clip), run_of("p", proxy)
+
+    def stale():
+        [scope] = evidence.export([CLIENT_A])["scopes"]
+        keys = [f"{d['document']}/trials/1" for d in scope["documents"]]
+        return [scope["marks"].get(key, {}).get("stale") for key in keys]
+
+    evidence.import_evidence(CLIENT_A, [folder, small])
+    assert stale() == [None, ["proxy"]]
+
+    clip.write_bytes(b"second take")
+    again = evidence.import_evidence(CLIENT_A, [folder])
+    assert again["results"] == {"imported": 1}
+    assert stale() == [["source-changed"], ["proxy"], ["source-changed"]]
+    assert str(tmp_path).encode() not in evidence.index_path().read_bytes()

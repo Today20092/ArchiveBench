@@ -290,6 +290,9 @@ def export_inventory(
             if not path.is_file() or name.casefold() in copies:
                 raise ValueError("Select distinct regular companion files")
             copies[name.casefold()] = (name, path)
+    from . import problems  # here, because problems.py builds on this module
+
+    reports = problems.recovery_copy(root, data["files"])
     data.update(type="archive-recovery", version=2, project=project, companions=[])
     bundle.mkdir(parents=True)
     for name, path in copies.values():
@@ -299,6 +302,8 @@ def export_inventory(
         with path.open("rb") as src, target.open("xb") as dst:
             shutil.copyfileobj(src, dst)
         data["companions"].append({"output": name, "hash": expected})
+    if reports:
+        problems.save_reports(bundle, reports)
     sums = {} if sha256_list else None
     result = _check(data, root, bundle, sums)
     if any(

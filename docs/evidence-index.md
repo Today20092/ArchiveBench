@@ -39,11 +39,33 @@ A benchmark document also keeps `rec709_policy`, which names how Rec.709 footage
 
 It stores text only from a fixed list of technical words, such as encoder names and statuses. Any other text becomes `other` or is left out. So the index holds no frames, prompts, paths, file names, labels, notes, reviewer names, variant names, processor names or error text. An error becomes a short reason code. References such as `trials/2` or `records/3` are positions in the original record. The scope name is stored as you typed it, so the file itself is private.
 
+## Repeats and stale sources
+
+`inspect` and `export` add `marks` beside the documents, keyed by the observation (`export` prefixes its document id). They are worked out at each read and change no document. Trials with the same section and setting are related:
+
+| Mark | Meaning |
+| --- | --- |
+| `copy_of` | The same encode, saved again or copied into a deeper run. |
+| `repeat_of` | Another encode on the same FFmpeg build and machine: a true repeat. |
+| `other_setup` | The same setting under another FFmpeg `build` or `machine`; `differs` says which. |
+| `unknown_relation` | The records do not prove either. |
+
+`stale` marks every observation of a source that an import found to be a `proxy` (in a `Proxy` or `Proxies` folder, or named like `clip_proxy`) or `source-changed`. Stale observations stay in the history.
+
+- The check happens at import only, on the path the record names. The path is not stored. Import a run again to check its sources again.
+- A benchmark source is compared by its quick fingerprint. An archive original is compared by size only, so a change that keeps the size is not seen.
+- A missing or unreadable file is unknown, not changed. Another file put at the same path, such as the same name on a reused card, reads as changed.
+- The mark stays after the file is restored.
+
+## Problem reports
+
+Importing an archive folder also reads its [problem reports](problem-reports.md): the setting, reason, attribution, first report date and whether it was retracted. Notes and other typed text are not copied. A corrected or retracted report becomes a new document when you import again; the earlier one stays.
+
 ## Import again
 
 Importing the same record again, also from a moved or copied folder, gives `unchanged`. Any other content gives `imported` and becomes another document, even for the same run. Nothing is replaced, and the import time does not say which record is newer.
 
-`list --scope` shows each document with its kind, status, import time and number of observations. The index does not compare documents. It does not say which encodes repeat each other or which copies belong to one run.
+`list --scope` shows each document with its kind, status, import time and number of observations. The documents are not merged, and the index does not say which copies belong to one run.
 
 It keeps the facts that such a comparison needs. Each measurement has these identities:
 

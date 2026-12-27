@@ -1,10 +1,11 @@
 """What to do with each file of a finished project, and what each option would give.
 
-One project choice with exceptions per group and per file. The preview, the job and later the
+One project choice with exceptions per group and per file. The preview, the job and the
 Web UI read the same facts from here. Nothing in this module writes, encodes or deletes a file.
 """
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -177,6 +178,7 @@ def effects(
     presets: dict[str, dict[str, Any]],
     failed: dict[str, str],
     ffprobe: str,
+    recall: Callable[..., Any] = lambda _kind, read: read(),
 ) -> dict[str, dict[str, Any]]:
     """What each option would do to one readable video, or why it would stay unchanged.
 
@@ -186,7 +188,8 @@ def effects(
     if not presets:
         return {}
     try:
-        video = inspect_source(path, 0, min(1, float(info["format"]["duration"])), ffprobe)
+        seconds = min(1, float(info["format"]["duration"]))
+        video = recall("inspect", lambda: inspect_source(path, 0, seconds, ffprobe))
     except (ValueError, KeyError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         reason = str(error) if isinstance(error, ValueError) else "ffprobe could not check it"
         return {option: {"kept_because": reason} for option in presets}
@@ -285,6 +288,20 @@ def kept_facts(settings: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def lost_facts(settings: dict[str, Any]) -> list[str]:
+    """The `kept_facts` that this preset removes or converts."""
+    policy = retention(settings)
+    lost = {
+        "audio": policy["audio_mode"] != "copy" or bool(policy["drop_audio_tracks"]),
+        "captions": policy["subtitles"] != "copy",
+        "color": settings["pixel_format"] != "source",
+        "timecode": settings.get("timecode_mode") == "drop",
+        "camera_data": settings.get("data_mode") == "drop",
+        "metadata": policy["metadata"] != "copy",
+    }
+    return [name for name, is_lost in lost.items() if is_lost]
+
+
 def options_report(
     rows: list[dict[str, Any]],
     found: dict[str, dict[str, dict[str, Any]]],
@@ -340,6 +357,7 @@ def options_report(
             else None,
             "groups": groups,
             "keeps": kept_facts(settings),
+            "loses": lost_facts(settings),
             "playback": [
                 {
                     "device": choices["device"],

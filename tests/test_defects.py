@@ -169,3 +169,64 @@ def test_command_prints_one_read_only_document(tmp_path: Path) -> None:
 
     assert result["comparison"] == "compared" and "Advisory" in result["advisory"]
     assert sorted(tmp_path.iterdir()) == [source]
+
+
+def test_lost_detail_is_told_from_a_clean_encode_and_a_soft_source(tmp_path: Path) -> None:
+    sharp = make(tmp_path / "sharp.mkv")
+    soft = encode(sharp, "soft.mkv", "-vf", "gblur=sigma=3", *FFV1)
+
+    def lost(source: Path, name: str, *args: str) -> float:
+        signal = signals(source, encode(source, name, *args))["detail"]
+        return signal["added"] / signal["source"]
+
+    assert abs(lost(sharp, "clean.mkv")) < 0.03
+    assert lost(sharp, "blurred.mkv", "-vf", "gblur=sigma=1", *FFV1) < -0.2
+    assert abs(lost(soft, "softclean.mkv")) < 0.03
+
+
+def test_views_show_the_damaged_place_and_saved_values_say_what_was_measured(
+    tmp_path: Path,
+) -> None:
+    source = make(tmp_path / "a & 'b'.mkv", "testsrc2=s=1280x720:r=25:d=0.4")
+    damaged = encode(
+        source,
+        "e.mkv",
+        "-vf",
+        "drawbox=x=1100:y=600:w=80:h=60:c=white:t=fill:enable='eq(n,3)'",
+        *FFV1,
+    )
+    folder, saved = tmp_path / "views", tmp_path / "values.json"
+
+    result = compare(source, damaged, views=folder, save=saved)
+
+    page = (folder / "index.html").read_text(encoding="utf-8")
+    assert "A person has to look" in page and "a &amp; &#x27;b&#x27;.mkv" in page
+    assert str(tmp_path) not in page and "http://www.w3" not in page.split("<main>")[1]
+    # The crop follows the damage into the lower right corner.
+    moment = page.split("<h2>Frame 3,")[1].split("</section>")[0]
+    assert "Crop 640x360 at x=640, y=360." in moment
+    picture = (folder / "0-0-source.png").read_bytes()
+    assert (int.from_bytes(picture[16:20]), int.from_bytes(picture[20:24])) == (640, 360)
+    assert result["views"]["moments_shown"] >= 1
+    record = json.loads(saved.read_text(encoding="utf-8"))
+    assert record["source"]["sha256"] == digest(source)
+    assert record["encode"]["sha256"] == digest(damaged)
+    assert record["method"]["ffprobe"].startswith("ffprobe version")
+
+    before = digest(folder / "index.html"), digest(saved)
+    with pytest.raises(FileExistsError):
+        compare(source, damaged, views=folder)
+    for taken in (saved, source):
+        with pytest.raises(FileExistsError):
+            compare(source, damaged, save=taken)
+    assert (digest(folder / "index.html"), digest(saved)) == before
+
+
+def test_blocking_covers_the_section_and_names_no_moment(tmp_path: Path) -> None:
+    source = make(tmp_path / "source.mkv")
+
+    blocking = signals(source, encode(source, "b.mkv", "-c:v", "mpeg4", "-q:v", "31"))["blocking"]
+
+    # FFmpeg's blockdetect adds every frame to the ones before it.
+    assert blocking["added"] > 0.5 and blocking["worst"] == []
+    assert blocking["frames_measured"] == 25

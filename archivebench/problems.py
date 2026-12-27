@@ -49,7 +49,7 @@ def _folder(output_root: Path) -> Path:
     return root
 
 
-def _load(root: Path) -> list[dict[str, Any]]:
+def load_reports(root: Path) -> list[dict[str, Any]]:
     path = safe(root / FILE, root)
     if not path.exists():
         return []
@@ -117,7 +117,7 @@ def add_report(output_root: Path, clip: str, kind: str = "problem", **fields) ->
     root = _folder(output_root)
     identity = _identity(root, clip)
     with locked(root):
-        reports = _load(root)
+        reports = load_reports(root)
         report = {"id": len(reports) + 1, **identity, "history": [entry]}
         _save(root, [*reports, report])
     return report
@@ -127,7 +127,7 @@ def _append(output_root: Path, number: int, change) -> dict[str, Any]:
     """Add a state to one report; earlier states are never rewritten."""
     root = _folder(output_root)
     with locked(root):
-        reports = _load(root)
+        reports = load_reports(root)
         report = next((item for item in reports if item["id"] == number), None)
         if report is None:
             raise ValueError(f"No report {number} here")
@@ -162,7 +162,7 @@ def retract_report(output_root: Path, number: int, note: str | None = None) -> d
 
 def list_reports(output_root: Path) -> dict[str, Any]:
     """Every report with its history, and how many distinct clips have a standing one."""
-    reports = _load(_folder(output_root))
+    reports = load_reports(_folder(output_root))
     clips = {kind: set() for kind in KINDS}
     for report in reports:
         current = report["history"][-1]
@@ -173,6 +173,32 @@ def list_reports(output_root: Path) -> dict[str, Any]:
         "clips": {kind: len(found) for kind, found in clips.items()},
         "caveat": CAVEAT,
     }
+
+
+def recovery_copy(root: Path, files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The reports about the files of a recovery inventory, matched by hash and without typed text.
+
+    A recovery folder holds no notes or labels, so the free text stays beside the archive.
+    """
+    names: dict[str, str] = {}
+    for key in ("source_hash", "hash"):  # an encoded file's own hash wins over its original's
+        names |= {row[key]: row["output"] for row in files if key in row}
+    kept = []
+    for report in load_reports(root):
+        clip = names.get(report["output_hash"]) or names.get(report["source_hash"])
+        if clip is None:
+            continue
+        fields = ("id", "output_hash", "source_hash", "copy_at_report")
+        history = [
+            {key: value for key, value in entry.items() if key not in TEXTS}
+            for entry in report["history"]
+        ]
+        kept.append({key: report[key] for key in fields} | {"clip": clip, "history": history})
+    return kept
+
+
+def save_reports(folder: Path, reports: list[dict[str, Any]]) -> None:
+    _save(folder, reports)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
