@@ -208,15 +208,27 @@ def inspect_source(path: Path, start: float, seconds: float, ffprobe: str) -> di
     return video
 
 
-# Older references could contain an implicit matrix conversion, even if their
-# codec was lossless and their hashes still match.
-REC709_POLICY = "native-samples-v2"
+# Older references could contain a matrix conversion or a mismatched range
+# declaration, even if their codec was lossless and their hashes still match.
+REC709_POLICY = "native-samples-v3"
 
 
 def declares_rec709(video: dict[str, Any]) -> bool:
     return all(
         video.get(key) == "bt709" for key in ("color_primaries", "color_transfer", "color_space")
     )
+
+
+def encoding_filter(video: dict[str, Any], codec: str, target: dict[str, Any] | None = None) -> str:
+    # A bitstream filter alone can leave the container describing a different
+    # range. Label frames without converting samples, before any scale or upload.
+    filters = []
+    declared = video.get("color_range")
+    if codec in ("h264", "hevc") and declares_rec709(video) and declared in ("tv", "pc"):
+        filters.append(f"setparams=range={declared}")
+    if target is not None and (scale := scale_filter(video, target)):
+        filters.append(scale)
+    return ",".join(filters)
 
 
 def color_args(video: dict[str, Any], codec: str | None = None) -> list[str]:
@@ -349,9 +361,11 @@ def sample_reference_with_sha(
     ]
     used_x264 = False
     if pix_fmt in LOSSLESS_X264_PIX_FMTS and pix_fmt in x264_lossless_pix_fmts(ffmpeg):
+        filters = encoding_filter(video, "h264")
         try:
             run(
                 base_cmd
+                + (["-vf", filters] if filters else [])
                 + [
                     "-c:v",
                     "libx264",
@@ -431,7 +445,7 @@ def encode_args(
             encoder,
             quality,
             pixel_format,
-            scale_filter(video, target or video),
+            encoding_filter(video, SPECS[encoder][0], target),
             effort=effort,
         ),
         "-g",

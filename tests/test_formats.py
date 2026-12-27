@@ -501,6 +501,41 @@ def test_preflight_probe_runs_the_archive_command_cut_short():
         )
 
 
+@pytest.mark.parametrize("encoder", ["libx264", "libx265", "hevc_vaapi"])
+def test_full_range_metadata_does_not_replace_scaling_or_hardware_upload(encoder):
+    from archivebench.archive import encode_command
+    from archivebench.core import encode_args
+
+    video: dict[str, Any] = dict(
+        index=0,
+        codec_type="video",
+        width=1920,
+        height=1080,
+        fps="30/1",
+        pix_fmt="yuv420p10le",
+        color_primaries="bt709",
+        color_transfer="bt709",
+        color_space="bt709",
+        color_range="pc",
+    )
+    settings = dict(
+        version=2, encoder=encoder, quality=24, pixel_format="source", resolution="720p"
+    )
+    source, output = Path("in.mkv"), Path("out.mkv")
+    target = output_video(video, settings)
+    sample = encode_args(
+        "ffmpeg", source, 0, 10, output, encoder, 24, video["pix_fmt"], video, target
+    )
+    full = encode_command("ffmpeg", source, {"streams": [video]}, video, settings, output)
+    for command in (sample, full):
+        assert command.count("-vf") == 1
+        filters = command[command.index("-vf") + 1].split(",")
+        assert filters[:2] == ["setparams=range=pc", "scale=1280:720:flags=lanczos"]
+        if encoder == "hevc_vaapi":
+            assert filters[2:] == ["format=p010le", "hwupload"]
+        assert "video_full_range_flag=1" in command[command.index("-bsf:v:0") + 1]
+
+
 def test_no_invented_color_tags():
     from archivebench.core import color_args
 

@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from archivebench.core import inspect_source, reference_sha, run, sample_reference
@@ -28,6 +30,20 @@ def test_container_color_declaration_survives_without_changing_reference_pixels(
     def pixels(path):
         return run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "hash", "-"])
 
+    def check_frame_tags(path):
+        # Container and bitstream declarations can disagree. Check the frames a
+        # decoder actually hands to the scorer as well as the stream summary.
+        fields = "frame=" + ",".join(tags)
+        frames = json.loads(
+            run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames"]
+                + ["-show_entries", fields, "-of", "json", str(path)]
+            )
+        )["frames"]
+        assert len(frames) == 10
+        for frame in frames:
+            assert {key: frame.get(key) for key in tags} == tags
+
     original = pixels(source)
     for codec in ("h264", "ffv1"):
         if codec == "ffv1":
@@ -36,13 +52,15 @@ def test_container_color_declaration_survives_without_changing_reference_pixels(
         reference = sample_reference(directory, source, 0, video, "ffmpeg", 60)
         stored = primary(probe(reference))
         assert stored["codec_name"] == codec and stored["pix_fmt"] == pix_fmt
-        assert all(stored.get(key) == value for key, value in tags.items())
+        assert {key: stored.get(key) for key in tags} == tags
+        check_frame_tags(reference)
         assert original == pixels(reference)
         assert sample_reference(directory, source, 0, video, "ffmpeg", 60) == reference
     for encoder in ("libx264", "libx265"):
         output = tmp_path / f"{encoder}.mkv"
         run(encode_args("ffmpeg", source, 0, 10, output, encoder, 24, video["pix_fmt"], video))
         validate_output(output, video, encoder, video["pix_fmt"], "ffprobe")
+        check_frame_tags(output)
         with pytest.raises(ValueError, match="color_transfer"):
             validate_output(
                 output,
@@ -53,7 +71,8 @@ def test_container_color_declaration_survives_without_changing_reference_pixels(
             )
 
 
-def test_rec709_legacy_reference_is_readable_but_cannot_seed_new_scores(tmp_path):
+@pytest.mark.parametrize("old_policy", [None, "native-samples-v2"])
+def test_rec709_legacy_reference_is_readable_but_cannot_seed_new_scores(tmp_path, old_policy):
     from archivebench import core
 
     directory = tmp_path / "sample"
@@ -61,7 +80,10 @@ def test_rec709_legacy_reference_is_readable_but_cannot_seed_new_scores(tmp_path
     clip = directory / "reference.mkv"
     clip.write_bytes(b"intact")
     sha = core.digest(clip)
-    core.save(clip.with_suffix(".json"), {"sha256": sha})
+    marker = {"sha256": sha}
+    if old_policy:
+        marker["rec709_policy"] = old_policy
+    core.save(clip.with_suffix(".json"), marker)
     video = dict(color_primaries="bt709", color_space="bt709", color_transfer="bt709")
     assert reference_sha(clip) == sha
     with pytest.raises(ValueError, match="new output folder"):
