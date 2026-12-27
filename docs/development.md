@@ -27,6 +27,8 @@ The bundle diff check matches CI: a changed bundle must be included with its sou
 
 The `linux-install` CI job runs [tests/linux_install_check.sh](../tests/linux_install_check.sh) in clean containers. It installs into the home folder, so do not run it on your own machine. The FFmpeg pin and hashes in `scripts/install.sh` follow the same expiry as the Linux pin in the setup action.
 
+[`tests/moved_archives/`](../tests/moved_archives) holds one small generated archive made on Windows and one made on Linux. Each system's tests check both. To replace one, run `uv run tests/create_moved_archive.py NEW_FOLDER ARCHIVE.zip` on a GitHub runner, not on your own computer: an archive manifest records its hardware and folders.
+
 During iteration, run a focused test file, for example:
 
 ```powershell

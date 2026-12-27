@@ -6,7 +6,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.15"
-dependencies = []
+dependencies = ["blake3>=1.0.12,<2"]
 
 [project.urls]
 Source = "https://github.com/Today20092/ArchiveBench"

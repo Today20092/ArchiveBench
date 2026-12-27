@@ -15,9 +15,10 @@ from .archive import (
     shares_file,
     verify_archive,
 )
-from .core import digest, fingerprint, probe, save
+from .core import fingerprint, probe, save
 from .presets import resolve_settings
 from .formats import retention
+from .hashes import matches
 from .locks import locked
 from .mux import suffix
 
@@ -95,7 +96,7 @@ def inspect_acceptance(
         if relative in seen or output != root / (relative + suffix(settings)):
             raise ValueError("Duplicate record or mapping mismatch")
         seen.add(relative)
-        if digest(source) != record["source_hash"] or digest(output) != record["output_hash"]:
+        if not (matches(source, record["source_hash"]) and matches(output, record["output_hash"])):
             raise ValueError("Source/output changed; acceptance invalid")
         # A disk that ignores letter case opens a renamed file, or one file for two records.
         if not named(Path(record["source"]), source_root) or shares_file(output, relative, outputs):

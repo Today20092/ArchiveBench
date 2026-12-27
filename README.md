@@ -36,7 +36,7 @@ Camera footage is large. Compressing it again saves space, but every encoder and
 - **Makes verified copies.** Archive jobs encode a project folder, check every output and resume after an interruption.
 - **Keeps originals.** Nothing is deleted until you accept the copies and approve the exact list of files to delete.
 
-Windows is the tested platform. macOS, Linux and their hardware encoders are experimental. Automated checks on x86_64 Linux cover the Python tests, reports, the Web UI in a headless browser and the installed package, all with generated footage. Linux desktops, GPU encoders and real footage are untested there. HDR, interlaced and variable-frame-rate footage are not supported.
+Windows is the tested platform. macOS, Linux and their hardware encoders are experimental. Automated checks on x86_64 Linux cover the Python tests, reports, the Web UI in a headless browser, the installed package and archives moved between Windows and Linux, all with generated footage. Linux desktops, GPU encoders and real footage are untested there. HDR, interlaced and variable-frame-rate footage are not supported.
 
 ## Install
 
@@ -137,7 +137,7 @@ Keep the `review/` folder beside the report for stills and playback. Before you 
 Start from a preset you measured, or from a built-in starter (`archivebench preset list`). Starter labels describe intent, not measured quality.
 
 - **Preflight.** `job inspect` [estimates project space](docs/archiving.md#plan-project-space) including retained streams and files you keep.
-- **Recovery.** [Export an inventory](docs/archiving.md#check-a-moved-archive), check a moved archive without the source drive and relink a copy of the editing project.
+- **Recovery.** [Export an inventory](docs/archiving.md#check-a-moved-archive), check a moved archive without the source drive, also between Windows and Linux, and relink a copy of the editing project.
 - **Resume.** Run the same `job run` command again. Verified files are skipped, and an interrupted file starts again.
 - **Files that don't fit.** A file that cannot be preserved, or would not get smaller, keeps its original.
 - **Look first.** `archivebench contents FOLDER` [shows what a finished project holds](docs/project-contents.md) and what a smaller copy would really free. It changes nothing.
