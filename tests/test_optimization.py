@@ -144,3 +144,56 @@ def test_separate_formats_and_frozen_goal():
     result["discovery"] = {"winner": result["validation_shortlist"][1]}
     assert analyze(result)["frozen"]
     assert not analyze(result)["variants"]["legacy"]["validated"]["options"]
+
+
+def uncertainty(result):
+    return explore(result)["storage"]["frontier"][1]["uncertainty"]
+
+
+def test_paired_median_uses_independent_sources_and_duration_rates():
+    result = run((90, 92), seconds=(1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
+    for i, trial in enumerate(result["trials"][10:], 1):
+        trial["encode_seconds"] = 30 + i * i
+        trial["bytes"] = GIB + i * GIB
+    paired = uncertainty(result)
+    assert paired["sources"] == 10
+    assert paired["weakest_vmaf"] == {"median": 2, "ci95": [2, 2], "inconclusive": False}
+    assert paired["hours_per_source_hour"] == {"median": 5.5, "ci95": [2, 9], "inconclusive": False}
+    assert paired["gib_per_source_hour"]["ci95"] == [3600, 3600]
+    result["trials"].reverse()
+    assert uncertainty(result) == paired
+
+
+def test_thin_or_unknown_pairs_and_timing_noise():
+    result = run((90, 92), seconds=(1,) * 6)
+    result["samples"][0]["source_id"] = "source-2"
+    for t in result["trials"][:6]:
+        t["timings"] = [27, 30, 33]
+    step = explore(result)["time"]["frontier"]
+    assert step[0]["timing_noise"] == {"repeated_sections": 6, "timings": 18, "median_cv_pct": 10}
+    assert step[1]["timing_noise"]["median_cv_pct"] is None
+    assert uncertainty(result)["sources"] == 5 and uncertainty(result)["reason"]
+    result["samples"][0].pop("source_id")
+    assert uncertainty(result)["sources"] == 0 and uncertainty(result)["reason"]
+
+
+def test_sections_share_one_source_observation():
+    result = run((90, 92), seconds=(1, 9, 10, 10, 10, 10, 10))
+    result["samples"][0]["source_id"] = "source-2"
+    result["trials"][7]["encode_seconds"] = 40
+    paired = uncertainty(result)
+    assert paired["sources"] == 6
+    # First source costs (10 + 30) / (1 + 9) more hours per hour.
+    assert paired["hours_per_source_hour"]["ci95"] == [3, 4]
+
+
+def test_source_noise_does_not_change_the_weakest_section_gate():
+    result = run((90, 92), seconds=(10,) * 6)
+    for trial, score in zip(result["trials"], [90, 90, 92, 92, 93, 94]):
+        trial["vmaf"] = score
+        trial["encode_seconds"] = 60
+    paired = uncertainty(result)
+    assert paired["weakest_vmaf"] == {"median": 0, "ci95": [-2, 2], "inconclusive": True}
+    assert paired["hours_per_source_hour"]["ci95"] == [0, 0]
+    assert paired["hours_per_source_hour"]["inconclusive"]
+    assert len(explore(result, quality_floor=91)["options"]) == 1

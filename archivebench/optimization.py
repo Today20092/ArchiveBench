@@ -3,6 +3,7 @@
 from collections import Counter
 import math
 import re
+import statistics
 from typing import Any
 
 from .encoders import EFFORTS
@@ -23,6 +24,7 @@ _FIELDS = (
     "validation_vmaf",
     "validation_coverage",
     "validation_expected",
+    "timing_noise",
 )
 
 
@@ -73,6 +75,72 @@ def _eligible(rows: list[Row], floor: float) -> list[Row]:
     return sorted(eligible, key=_key)
 
 
+def _source_rates(row: Row, samples: Row) -> dict[str, tuple[float, float, float]]:
+    """One observation per source, on the same complete tuning sections for each setting."""
+    groups: dict[str, list[Row]] = {}
+    for trial in row["trials"]:
+        source = samples[trial["sample"]].get("source_id")
+        if not isinstance(source, str) or not source:
+            return {}
+        groups.setdefault(source, []).append(trial)
+    rates = {}
+    for source, trials in groups.items():
+        seconds = sum(samples[t["sample"]]["seconds"] for t in trials)
+        rates[source] = (
+            min(t["vmaf"] for t in trials),
+            math.fsum(t["encode_seconds"] for t in trials) / seconds,
+            sum(t["bytes"] for t in trials) * 3600 / (seconds * _GIB),
+        )
+    return rates
+
+
+def _timing_noise(row: Row) -> Row:
+    cvs = []
+    count = 0
+    for trial in row["trials"]:
+        repeats = trial.get("timings")
+        if (
+            isinstance(repeats, list)
+            and len(repeats) >= 2
+            and all(_finite(n) and n > 0 for n in repeats)
+        ):
+            cvs.append(statistics.stdev(repeats) / statistics.fmean(repeats))
+            count += len(repeats)
+    return {
+        "repeated_sections": len(cvs),
+        "timings": count,
+        "median_cv_pct": 100 * statistics.median(cvs) if cvs else None,
+    }
+
+
+def _paired(a: Row, b: Row) -> Row:
+    """Invert a two-sided binomial sign test for a distribution-free median interval."""
+    left, right = a["_sources"], b["_sources"]
+    n = len(left)
+    if not n or left.keys() != right.keys():
+        return {"sources": 0, "reason": "Missing matching source identities."}
+    if n < 6:
+        return {
+            "sources": n,
+            "reason": "At least six independent sources are needed for 95% intervals.",
+        }
+    # Drop k observations from either end while each Binomial(n, 1/2) tail is <= 1/40.
+    k = tail = 0
+    while 40 * (tail + math.comb(n, k)) <= 2**n:
+        tail += math.comb(n, k)
+        k += 1
+    out = {"sources": n, "reason": None}
+    for i, metric in enumerate(("weakest_vmaf", "hours_per_source_hour", "gib_per_source_hour")):
+        values = sorted(right[s][i] - left[s][i] for s in left)
+        low, high = values[k - 1], values[-k]
+        out[metric] = {
+            "median": statistics.median(values),
+            "ci95": [low, high],
+            "inconclusive": low <= 0 <= high,
+        }
+    return out
+
+
 def _delta(a: Row, b: Row) -> Row:
     """Signed changes from a to b, with no rounding before ratios or gates."""
     dt = b["encode_seconds"] - a["encode_seconds"]
@@ -91,6 +159,7 @@ def _delta(a: Row, b: Row) -> Row:
         "vmaf_per_10pct_size": dv * 10 / size_pct if size_pct else None,
         "vmaf_per_10pct_time": dv * 10 / time_pct if time_pct else None,
         "minutes_per_gib_saved": -dt * _GIB / (60 * db) if db < 0 else None,
+        **({"uncertainty": _paired(a, b)} if "_sources" in a else {}),
     }
 
 
@@ -98,10 +167,11 @@ def _curve(rows: list[Row], cost: str, domain: str) -> Row:
     """Maximum positive distance above the normalized endpoint chord."""
     other = "bytes" if cost == "encode_seconds" else "encode_seconds"
     ordered = sorted(rows, key=lambda r: (r[cost], -r["vmaf"], r[other]))
-    frontier: list[Row] = []
+    efficient: list[Row] = []
     for row in ordered:
-        if not frontier or row["vmaf"] > frontier[-1]["vmaf"]:
-            frontier.append(_point(row))
+        if not efficient or row["vmaf"] > efficient[-1]["vmaf"]:
+            efficient.append(row)
+    frontier = [_point(row) for row in efficient]
     label = "storage" if cost == "bytes" else "time"
     reason = "Fewer than three efficient settings."
     knee = None
@@ -114,7 +184,7 @@ def _curve(rows: list[Row], cost: str, domain: str) -> Row:
         )
         point.update(normalized_cost=x, normalized_vmaf=y, chord_distance=(y - x) / math.sqrt(2))
         if i:
-            point.update(_delta(frontier[i - 1], point))
+            point.update(_delta(efficient[i - 1], efficient[i]))
     if len(frontier) >= 3:
         peak = max(p["chord_distance"] for p in frontier)
         # Differences within 1% of the normalized chart are not a distinct bend.
@@ -201,6 +271,9 @@ def analyze(result: Row, *, quality_floor: float | None = None) -> Row:
     floor = _floor(config, quality_floor)
     frozen = bool(config.get("goal"))
     winner = result.get("discovery", {}).get("winner")
+    samples = {
+        s["id"]: s for s in result.get("samples", []) if s.get("stage", "tuning") == "tuning"
+    }
     groups: dict[str, list[Row]] = {v["id"]: [] for v in config.get("variants", [])}
     for row in aggregate_configs(result):
         groups.setdefault(row["variant"], []).append(row)
@@ -209,6 +282,9 @@ def analyze(result: Row, *, quality_floor: float | None = None) -> Row:
         if not isinstance(variant, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", variant):
             raise ValueError("Invalid format id")
         eligible = _eligible(rows, floor)
+        for row in eligible:
+            row["_sources"] = _source_rates(row, samples)
+            row["timing_noise"] = _timing_noise(row)
         validated = [
             r
             for r in eligible
@@ -222,4 +298,14 @@ def analyze(result: Row, *, quality_floor: float | None = None) -> Row:
             "exploration": _domain(eligible, "Tuning only"),
             "validated": _domain(validated, "Validated"),
         }
-    return {"quality_floor": floor, "frozen": frozen, "variants": variants}
+    return {
+        "quality_floor": floor,
+        "frozen": frozen,
+        "variants": variants,
+        "uncertainty": {
+            "method": "Paired median change across sources, exact two-sided sign intervals (at least 95%).",
+            "units": "Weakest tuning VMAF within each source, encoding hours and video GiB per source hour.",
+            "limits": "Assumes independent representative sources. Pointwise only. No inference about a global minimum, future footage or model predictions.",
+            "timing_noise": "Median within-section coefficient of variation (%) across sections with repeated encodes. Repeats never increase the source count.",
+        },
+    }
