@@ -353,16 +353,16 @@ def test_interrupted_cleanup_names_what_it_deleted(tmp_path, monkeypatch, capsys
 
     source, output, settings = make_archive(tmp_path)
     module.archive(source, output, settings, True)
-    real, seen = module.digest, []
+    real, seen = module.matches, []
 
-    def locked_second_file(path):
+    def locked_second_file(path, recorded):
         seen.append(path)
         # Four hashes check the whole list first, two more precede each deletion.
         if len(seen) == 7:
             raise PermissionError(13, "in use", str(path))
-        return real(path)
+        return real(path, recorded)
 
-    monkeypatch.setattr(module, "digest", locked_second_file)
+    monkeypatch.setattr(module, "matches", locked_second_file)
     error = cli_error(
         monkeypatch, capsys, "cleanup", "--output", str(output), "--execute", "--reviewed"
     )

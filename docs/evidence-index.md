@@ -60,10 +60,10 @@ archivebench --json evidence forget --scope "Client A" --execute --preview-id ID
 
 The first command is a preview. The second removes the scope and refuses it later, even after a rebuild or under another scope name, until you import it with `--readd`. If another scope also holds some of this evidence, its stored copy stays, but importing it there again needs `--readd` too.
 
-This covers every SHA-256 value anywhere in the imported records, such as those of footage, encodes and experiments. A later import that contains one of them is refused. Hashes of the FFmpeg programs and the computer do not count, because every client shares them.
+This covers every SHA-256 and BLAKE3 value anywhere in the imported records, such as those of footage, encodes and experiments. A later import that contains one of them is refused. Hashes of the FFmpeg programs and the computer do not count, because every client shares them.
 
 - A job that uses a preset made from a forgotten client's benchmark is refused too, because the preset names that benchmark. Add `--readd` if you want it.
-- ArchiveBench cannot recognize the footage if the later record shares no hash with a forgotten one. For example, fixed and target-tuned runs save no hash of their source files.
+- ArchiveBench cannot recognize the footage if the later record shares no hash with a forgotten one. For example, fixed and target-tuned runs save no hash of their source files. The same clip archived before and after the change to BLAKE3 also has two unrelated hashes, so forgetting one archive does not block the other. Import and forget both.
 
 The index keeps only keyed hashes of what you forgot, not the name. Someone who has the file and guesses the exact name can still check the guess.
 
