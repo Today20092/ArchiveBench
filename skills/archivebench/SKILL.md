@@ -40,6 +40,7 @@ Run commands as `archivebench --json <command> ...`.
 - `scan SOURCE --limit 200` returns `{clips, count, truncated}`; without `--limit` it is a bare array of every clip.
 - `bench` leaves out parts of `preset_pack` that repeat other fields and says where they are in `omitted`; `--full` keeps them.
 - `job create|inspect|run` print `job`/`next` from create, `summary`, `settings` and suitability from inspect/run, `records` statuses after `--execute`, and per-file rows only with `--files`.
+- `evidence import SOURCE --scope NAME` copies facts from saved runs and jobs into a private local index; `list`, `inspect` and `export` read one scope at a time. Import only when the user asks, and take the client or project name from them. `forget` and `rebuild` print a preview; run the `--execute` command only after the user approves it. Use `--readd` only when the user wants a forgotten client back.
 
 ## Steps
 
