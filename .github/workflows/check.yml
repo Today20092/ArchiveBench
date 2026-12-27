@@ -72,10 +72,12 @@ jobs:
   tests:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
+        os: [windows-latest, ubuntu-latest]
         part: [0, 1, 2]
     steps:
       - uses: actions/checkout@v7
@@ -85,7 +87,7 @@ jobs:
         run: |
           $all = @(Get-ChildItem tests/test_*.py | Sort-Object Name)
           $files = @(0..($all.Count - 1) | Where-Object { $_ % 3 -eq ${{ matrix.part }} } | ForEach-Object { $all[$_].FullName })
-          uv run pytest -q @files
+          uv run pytest -q -rsx @files
   ci-ok:
     if: always()
     needs: [changes, source, tests]
