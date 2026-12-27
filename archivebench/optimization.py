@@ -1,7 +1,10 @@
 """Read-only comparisons of matched, measured settings. Holdouts only gate validation."""
 
 from collections import Counter
+import json
 import math
+import os
+from pathlib import Path
 import re
 import statistics
 from typing import Any
@@ -25,7 +28,62 @@ _FIELDS = (
     "validation_coverage",
     "validation_expected",
     "timing_noise",
+    "hours_per_source_hour",
+    "gib_per_source_hour",
+    "saving_pct",
+    "extra_minutes_per_gib",
 )
+
+PRIORITIES = ("balanced", "quality", "time", "storage")
+
+
+def _preferences_path(purpose: str) -> Path:
+    from .calibration import PURPOSES
+
+    if purpose not in PURPOSES:
+        raise ValueError("Unknown optimization purpose")
+    base = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".config"))
+    return base / "ArchiveBench" / f"optimization-{purpose}.json"
+
+
+def _check_preferences(values: Row) -> None:
+    if not isinstance(values, dict) or values.get("priority") not in PRIORITIES:
+        raise ValueError("Choose balanced, quality, time or storage priority")
+    bounds = {
+        "quality_floor": 100,
+        "tolerance": 100,
+        "min_saving_pct": 100,
+        "max_hours_per_hour": math.inf,
+        "max_minutes_per_gib": math.inf,
+    }
+    if values.keys() != {*bounds, "priority"}:
+        raise ValueError("Invalid optimization preferences")
+    for key, maximum in bounds.items():
+        value = values[key]
+        if value is None and key != "tolerance":
+            continue
+        if (
+            not _finite(value)
+            or not 0 <= value <= maximum
+            or (key in ("quality_floor", "max_hours_per_hour") and value == 0)
+        ):
+            raise ValueError(f"Invalid {key.replace('_', ' ')}")
+
+
+def load_preferences(purpose: str) -> Row:
+    path = _preferences_path(purpose)
+    if not path.is_file():
+        raise ValueError(f"No saved optimization preferences for {purpose}")
+    values = json.loads(path.read_text(encoding="utf-8"))
+    _check_preferences(values)
+    return values
+
+
+def save_preferences(purpose: str, values: Row) -> None:
+    from .core import save
+
+    _check_preferences(values)
+    save(_preferences_path(purpose), values)
 
 
 def _key(row: Row) -> tuple:
@@ -45,9 +103,13 @@ def _finite(n: Any) -> bool:
 
 
 def _floor(config: Row, requested: float | None) -> float:
-    required = config.get("quality_floor") or config.get("target_vmaf")
-    if required is None and config.get("strategy") != "progressive" and config.get("target_vmafs"):
-        required = max(config["target_vmafs"])
+    from .validation import quality_targets
+
+    required = config.get("quality_floor")
+    if required is None:
+        required = config.get("target_vmaf")
+    if required is None and config.get("strategy") not in ("progressive", "fixed") and config:
+        required = max(quality_targets(config))
     for n in (required, requested):
         if n is not None and not (_finite(n) and 0 < n <= 100):
             raise ValueError("Quality floor must be greater than 0 and at most 100")
@@ -124,7 +186,7 @@ def _paired(a: Row, b: Row) -> Row:
             "sources": n,
             "reason": "At least six independent sources are needed for 95% intervals.",
         }
-    # Drop k observations from either end while each Binomial(n, 1/2) tail is <= 1/40.
+    # Use the largest 1-based rank k with P(Binomial(n, 1/2) < k) <= 1/40.
     k = tail = 0
     while 40 * (tail + math.comb(n, k)) <= 2**n:
         tail += math.comb(n, k)
@@ -139,6 +201,10 @@ def _paired(a: Row, b: Row) -> Row:
             "inconclusive": low <= 0 <= high,
         }
     return out
+
+
+def _minutes_per_gib(dt: float, db: float) -> float | None:
+    return -dt * _GIB / (60 * db) if db < 0 else None
 
 
 def _delta(a: Row, b: Row) -> Row:
@@ -158,7 +224,7 @@ def _delta(a: Row, b: Row) -> Row:
         "vmaf_per_gib": dv * _GIB / db if db else None,
         "vmaf_per_10pct_size": dv * 10 / size_pct if size_pct else None,
         "vmaf_per_10pct_time": dv * 10 / time_pct if time_pct else None,
-        "minutes_per_gib_saved": -dt * _GIB / (60 * db) if db < 0 else None,
+        "minutes_per_gib_saved": _minutes_per_gib(dt, db),
         **({"uncertainty": _paired(a, b)} if "_sources" in a else {}),
     }
 
@@ -254,52 +320,205 @@ def nondominated(rows: list[Row]) -> list[Row]:
     ]
 
 
-def _domain(rows: list[Row], label: str) -> Row:
-    options = nondominated(rows)
+def _fastest(row: Row) -> tuple:
+    return row["encode_seconds"], row["bytes"], -row["vmaf"]
+
+
+def _smallest(row: Row) -> tuple:
+    return row["bytes"], row["encode_seconds"], -row["vmaf"]
+
+
+def _rank(options: list[Row], priority: str) -> list[Row]:
+    if priority == "time":
+        return sorted(options, key=_fastest)
+    if priority == "storage":
+        return sorted(options, key=_smallest)
+    if priority == "quality":
+        return sorted(options, key=lambda r: (-r["vmaf"], _smallest(r)))
+    # Equal weight to the fraction of each available range sacrificed.
+    ideal = {
+        "vmaf": max(r["vmaf"] for r in options),
+        "bytes": min(r["bytes"] for r in options),
+        "encode_seconds": min(r["encode_seconds"] for r in options),
+    }
+    spans = {k: max(abs(r[k] - v) for r in options) for k, v in ideal.items()}
+
+    def regret(row: Row) -> tuple:
+        loss = sum(abs(row[k] - v) / spans[k] for k, v in ideal.items() if spans[k])
+        return loss, -row["vmaf"], _smallest(row)
+
+    return sorted(options, key=regret)
+
+
+def _choices(options: list[Row], preferences: Row, reason: str) -> Row:
+    ranked = _rank(options, preferences["priority"]) if options else []
+    # Keep the tuning ranking fixed. A failed check cannot promote the runner-up.
+    if ranked and ranked[0]["evidence_status"] in ("failed", "incomplete"):
+        reason = (
+            f"The tuning leader {_name(ranked[0])} has {ranked[0]['evidence_status']} validation."
+        )
+        ranked = []
+    if not ranked:
+        return {
+            "fastest": None,
+            "smallest": None,
+            "personal": None,
+            "alternative": None,
+            "best_vmaf": None,
+            "reason": reason,
+            "summary": f"No winner. {reason}",
+        }
+    best = max(r["vmaf"] for r in options)
+    near = [r for r in options if r["vmaf"] >= best - preferences["tolerance"]]
+    pick = ranked[0]
+    alternative = None
+    summary = (
+        f"{preferences['priority'].capitalize()} priority gives {_name(pick)} "
+        f"({pick['evidence_status']}, weakest VMAF {pick['vmaf']:.3f}, "
+        f"{pick['encode_seconds']:.3g} s and {pick['bytes'] / _GIB:.3g} GiB on tuning samples)."
+    )
+    if len(ranked) > 1:
+        second = ranked[1]
+        alternative = {**_point(second), **_delta(pick, second)}
+        summary += (
+            f" Next is {_name(second)} ({second['evidence_status']}) at {alternative['delta_vmaf']:+.3g} VMAF, "
+            f"{alternative['delta_encode_seconds']:+.3g} s and "
+            f"{alternative['delta_bytes'] / _GIB:+.3g} GiB."
+        )
+    else:
+        summary += " No other efficient setting meets the limits."
+    return {
+        "fastest": _point(min(near, key=_fastest)),
+        "smallest": _point(min(near, key=_smallest)),
+        "personal": _point(pick),
+        "alternative": alternative,
+        "best_vmaf": best,
+        "reason": None,
+        "summary": summary,
+    }
+
+
+def _domain(rows: list[Row], label: str, preferences: Row, reason: str) -> Row:
+    hours, saving, cap = (
+        preferences[k] for k in ("max_hours_per_hour", "min_saving_pct", "max_minutes_per_gib")
+    )
+    if rows and hours is not None:
+        rows = [r for r in rows if r["hours_per_source_hour"] <= hours]
+        reason = "No setting meets the encoding time limit."
+    if rows and saving is not None:
+        reason = (
+            "Missing original video rates for the savings check."
+            if rows[0]["saving_pct"] is None
+            else "No setting meets the minimum video savings."
+        )
+        rows = [r for r in rows if r["saving_pct"] is not None and r["saving_pct"] >= saving]
+    baseline = min(rows, key=_fastest, default=None)
+    affordable = []
+    if baseline:
+        for row in rows:
+            extra = row["encode_seconds"] - baseline["encode_seconds"]
+            rate = _minutes_per_gib(extra, row["bytes"] - baseline["bytes"])
+            if cap is None or not extra or (rate is not None and rate <= cap):
+                affordable.append({**row, "extra_minutes_per_gib": rate})
+    options = nondominated(affordable)
     return {
         "options": [_point(r) for r in options],
         "time": _curve(options, "encode_seconds", label),
         "storage": _curve(options, "bytes", label),
+        "choices": {
+            **_choices(options, preferences, reason),
+            "baseline": _point(baseline) if baseline else None,
+        },
     }
 
 
-def analyze(result: Row, *, quality_floor: float | None = None) -> Row:
+def analyze(
+    result: Row,
+    *,
+    quality_floor: float | None = None,
+    tolerance: float = 0.5,
+    priority: str = "balanced",
+    max_hours_per_hour: float | None = None,
+    min_saving_pct: float | None = None,
+    max_minutes_per_gib: float | None = None,
+) -> Row:
     """Rebuild both domains from canonical trials, never a saved pack or recommendation."""
     from .progressive import aggregate_configs
 
+    preferences = {
+        "quality_floor": quality_floor,
+        "tolerance": tolerance,
+        "priority": priority,
+        "max_hours_per_hour": max_hours_per_hour,
+        "min_saving_pct": min_saving_pct,
+        "max_minutes_per_gib": max_minutes_per_gib,
+    }
+    _check_preferences(preferences)
     config = result.get("config", {})
     floor = _floor(config, quality_floor)
     frozen = bool(config.get("goal"))
+    size_limit = config.get("max_gib_hour")
+    if size_limit is not None and not (_finite(size_limit) and size_limit > 0):
+        raise ValueError("Invalid run GiB per source hour limit")
     winner = result.get("discovery", {}).get("winner")
     samples = {
         s["id"]: s for s in result.get("samples", []) if s.get("stage", "tuning") == "tuning"
     }
+    original = None
+    if samples and all(
+        _finite(s.get("original_bps")) and s["original_bps"] > 0 and _finite(s.get("seconds"))
+        for s in samples.values()
+    ):
+        original = sum(s["original_bps"] * s["seconds"] / 8 for s in samples.values())
     groups: dict[str, list[Row]] = {v["id"]: [] for v in config.get("variants", [])}
     for row in aggregate_configs(result):
         groups.setdefault(row["variant"], []).append(row)
+    if not groups:
+        groups["legacy"] = []
     variants = {}
     for variant, rows in groups.items():
         if not isinstance(variant, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", variant):
             raise ValueError("Invalid format id")
         eligible = _eligible(rows, floor)
+        reason = "No complete tuning measurements meet the quality floor."
+        if frozen:
+            reason = "The frozen setting is missing, incomplete or below the quality floor."
+            eligible = [
+                r
+                for r in eligible
+                if winner
+                and variant == winner.get("variant", variant)
+                and all(r[k] == winner.get(k) for k in ("encoder", "effort", "quality"))
+            ]
         for row in eligible:
             row["_sources"] = _source_rates(row, samples)
             row["timing_noise"] = _timing_noise(row)
-        validated = [
-            r
-            for r in eligible
-            if r["evidence_status"] == "validated"
-            and (
-                not frozen
-                or (winner and all(r[k] == winner.get(k) for k in ("encoder", "effort", "quality")))
-            )
-        ]
+            row["hours_per_source_hour"] = row["encode_seconds_per_second"]
+            row["gib_per_source_hour"] = row["bytes"] * 3600 / row["sample_seconds"] / _GIB
+            row["saving_pct"] = 100 * (original - row["bytes"]) / original if original else None
+        if size_limit is not None and eligible:
+            eligible = [r for r in eligible if r["gib_per_source_hour"] <= size_limit]
+            reason = "No setting meets the run's GiB per source hour limit."
+        validated = [r for r in eligible if r["evidence_status"] == "validated"]
         variants[variant] = {
-            "exploration": _domain(eligible, "Tuning only"),
-            "validated": _domain(validated, "Validated"),
+            "exploration": _domain(eligible, "Tuning only", preferences, reason),
+            "validated": _domain(
+                validated,
+                "Validated",
+                preferences,
+                "No eligible setting passed every fresh section." if eligible else reason,
+            ),
         }
     return {
         "quality_floor": floor,
+        "max_gib_hour": size_limit,
+        "preferences": preferences,
+        "basis": (
+            "Measured tuning samples only. Savings use duration-weighted original video rates. "
+            "The baseline is the fastest setting meeting the other limits. Slower settings must "
+            "save space against it when extra minutes per GiB are capped. Balanced priority "
+            "weights the observed quality, time and size ranges equally."
+        ),
         "frozen": frozen,
         "variants": variants,
         "uncertainty": {
@@ -309,3 +528,37 @@ def analyze(result: Row, *, quality_floor: float | None = None) -> Row:
             "timing_noise": "Median within-section coefficient of variation (%) across sections with repeated encodes. Repeats never increase the source count.",
         },
     }
+
+
+def describe(analysis: Row) -> str:
+    lines = [analysis["basis"], f"Minimum VMAF {analysis['quality_floor']:g}."]
+    if analysis["max_gib_hour"] is not None:
+        lines.append(f"Run limit {analysis['max_gib_hour']:g} GiB per source hour.")
+    if analysis["frozen"]:
+        lines.append("Only the frozen selection can qualify.")
+    for variant, domains in analysis["variants"].items():
+        for key, title in (("exploration", "Exploration only"), ("validated", "Validated")):
+            domain = domains[key]
+            choices = domain["choices"]
+            lines.extend([f"{variant} / {title}", choices["summary"]])
+            if not choices["personal"]:
+                continue
+            lines.extend(domain[axis]["summary"] for axis in ("time", "storage"))
+            lines.append(
+                f"Within {analysis['preferences']['tolerance']:g} VMAF of {choices['best_vmaf']:g}, "
+                f"fastest is {_name(choices['fastest'])} ({choices['fastest']['evidence_status']}) "
+                f"and smallest is {_name(choices['smallest'])} ({choices['smallest']['evidence_status']})."
+            )
+            if other := choices["alternative"]:
+                paired = other["uncertainty"]
+                if paired["reason"]:
+                    lines.append(paired["reason"])
+                else:
+                    change = paired["weakest_vmaf"]
+                    low, high = change["ci95"]
+                    lines.append(
+                        f"Median weakest VMAF change across {paired['sources']} sources "
+                        f"{change['median']:+.3g} (95% interval {low:+.3g} to {high:+.3g})."
+                        + (" Inconclusive." if change["inconclusive"] else "")
+                    )
+    return "\n".join(lines)

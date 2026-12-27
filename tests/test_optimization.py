@@ -1,9 +1,11 @@
 from copy import deepcopy
 import json
+import sys
 
 import pytest
 
-from archivebench.optimization import analyze
+from archivebench.cli import main
+from archivebench.optimization import analyze, load_preferences
 from archivebench.progressive import build_preset_pack
 
 GIB = 2**30
@@ -144,6 +146,17 @@ def test_separate_formats_and_frozen_goal():
     result["discovery"] = {"winner": result["validation_shortlist"][1]}
     assert analyze(result)["frozen"]
     assert not analyze(result)["variants"]["legacy"]["validated"]["options"]
+    assert explore(result)["choices"]["personal"] is None
+    assert "failed" in explore(result)["choices"]["reason"]
+
+
+def test_old_target_runs_keep_their_default_floor():
+    result = run()
+    validate(result, [94, 94, 94])
+    result["config"].pop("target_vmaf")
+    result["config"].pop("strategy")
+    assert analyze(result)["quality_floor"] == 95
+    assert not analyze(result)["variants"]["legacy"]["validated"]["options"]
 
 
 def uncertainty(result):
@@ -197,3 +210,141 @@ def test_source_noise_does_not_change_the_weakest_section_gate():
     assert paired["hours_per_source_hour"]["ci95"] == [0, 0]
     assert paired["hours_per_source_hour"]["inconclusive"]
     assert len(explore(result, quality_floor=91)["options"]) == 1
+
+
+def test_exact_tolerance_and_deterministic_ties():
+    result = run((90, 95.5, 96))
+    result["trials"].append({**result["trials"][1], "quality": 20})
+    choices = explore(result)["choices"]
+    assert choices["fastest"]["quality"] == choices["smallest"]["quality"] == 20
+    assert choices["best_vmaf"] == 96
+    result["trials"].reverse()
+    assert explore(result)["choices"] == choices
+    assert explore(result, tolerance=0.49999)["choices"]["fastest"]["quality"] == 30
+    assert explore(result, tolerance=0)["choices"]["fastest"]["quality"] == 30
+
+
+def test_time_cap_quality_and_personal_priorities():
+    result = run()
+    assert explore(result, priority="quality")["choices"]["personal"]["quality"] == 30
+    capped = explore(result, max_hours_per_hour=6, priority="time")["choices"]
+    assert capped["personal"]["quality"] == 32
+    assert capped["alternative"]["quality"] == 31
+    assert capped["alternative"]["delta_encode_seconds"] == 30
+    assert capped["best_vmaf"] == 95
+    impossible = explore(result, max_hours_per_hour=2.9999)["choices"]
+    assert impossible["personal"] is None and "time" in impossible["reason"]
+    assert not explore(result, quality_floor=95, max_hours_per_hour=3)["options"]
+    result["trials"][0].pop("encode_seconds")
+    assert not explore(result, max_hours_per_hour=3)["options"]
+
+
+def test_cost_of_extra_time_and_run_size_cap():
+    result = run()
+    result["trials"][0]["bytes"] = 3 * GIB
+    limits = {"priority": "storage", "max_minutes_per_gib": 0.5}
+    choices = explore(result, **limits)["choices"]
+    assert choices["baseline"]["quality"] == 32
+    assert choices["personal"]["quality"] == 31
+    assert choices["personal"]["extra_minutes_per_gib"] == 0.5
+    assert choices["alternative"]["quality"] == 32
+    assert len(explore(result, max_minutes_per_gib=0.499999)["options"]) == 1
+    result["config"]["max_gib_hour"] = 720
+    assert explore(result)["choices"]["baseline"]["quality"] == 31
+    result["config"]["max_gib_hour"] = 719.999
+    assert not explore(result)["options"]
+
+
+def test_savings_are_duration_weighted_and_require_all_source_rates():
+    result = run(seconds=(1, 3))
+    result["samples"][0]["original_bps"] = 2 * GIB * 8
+    result["samples"][1]["original_bps"] = 6 * GIB * 8
+    assert explore(result, min_saving_pct=90)["choices"]["personal"]["saving_pct"] == 90
+    assert not explore(result, min_saving_pct=90.001)["options"]
+    result["samples"][0].pop("original_bps")
+    assert explore(result)["choices"]["personal"]["saving_pct"] is None
+    assert "Missing" in explore(result, min_saving_pct=0)["choices"]["reason"]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"priority": "cheap"},
+        {"quality_floor": 0},
+        {"quality_floor": 101},
+        {"tolerance": float("nan")},
+        {"tolerance": -1},
+        {"tolerance": None},
+        {"max_hours_per_hour": False},
+        {"max_hours_per_hour": 0},
+        {"max_minutes_per_gib": float("inf")},
+        {"max_minutes_per_gib": -1},
+        {"min_saving_pct": 101},
+        {"min_saving_pct": "20"},
+    ],
+)
+def test_invalid_preferences(values):
+    with pytest.raises(ValueError):
+        analyze(run(), **values)
+
+
+def test_frozen_setting_cannot_be_replaced_by_preferences():
+    result = run()
+    validate(result, [99, 95, 99])
+    result["config"].update(goal="check", quality_floor=93)
+    result["discovery"] = {"winner": result["validation_shortlist"][1], "frozen": True}
+    before = deepcopy(result)
+    domain = analyze(result, priority="quality")["variants"]["legacy"]
+    assert domain["validated"]["choices"]["personal"]["quality"] == 31
+    higher = analyze(result, quality_floor=96)["variants"]["legacy"]
+    assert not higher["validated"]["choices"]["personal"]
+    assert not higher["exploration"]["choices"]["personal"]
+    assert result == before
+
+
+def test_cli_profiles_are_explicit_private_and_read_only(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "prefs"))
+    folder = tmp_path / "run"
+    folder.mkdir()
+    data = run()
+    data["samples"][0]["label"] = "private-test-path"
+    data["config"]["samples"][0]["path"] = "private-test-path"
+    data["trials"][0]["output"] = "private-test-path"
+    path = folder / "results.json"
+    path.write_text(json.dumps(data))
+    before = path.read_bytes()
+
+    def invoke(*args):
+        monkeypatch.setattr(sys, "argv", ["archivebench", *args])
+        main()
+        output = capsys.readouterr().out
+        assert "private-test-path" not in output
+        return output
+
+    text = invoke("optimize", str(folder))
+    assert "Exploration only" in text and "No winner" in text and "baseline" in text
+    assert not (tmp_path / "prefs").exists()
+    result = json.loads(
+        invoke("--json", "optimize", str(path), "--save-preferences", "keep", "--priority", "time")
+    )
+    assert result["preferences"]["priority"] == "time"
+    invoke("optimize", str(folder), "--priority", "quality", "--save-preferences", "client")
+    assert load_preferences("client")["priority"] == "quality"
+    loaded = json.loads(
+        invoke("optimize", str(folder), "--json", "--load-preferences", "keep", "--tolerance", "0")
+    )
+    assert loaded["preferences"] == {**result["preferences"], "tolerance": 0}
+    assert load_preferences("keep") == result["preferences"]
+    assert (
+        json.loads(invoke("optimize", str(folder), "--json"))["preferences"]["priority"]
+        == "balanced"
+    )
+    with pytest.raises(ValueError):
+        load_preferences("edit")
+    with pytest.raises(SystemExit):
+        invoke(
+            "optimize", str(folder), "--json", "--tolerance", "nan", "--save-preferences", "keep"
+        )
+    assert json.loads(capsys.readouterr().err)["reason"] == "invalid_input"
+    assert load_preferences("keep") == result["preferences"]
+    assert list(folder.iterdir()) == [path] and path.read_bytes() == before

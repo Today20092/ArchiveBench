@@ -29,6 +29,8 @@ from .review import inspect_review, launch_review, prepare_review, record_review
 from .acceptance import inspect_acceptance, record_acceptance
 from . import recovery as archive_recovery
 from .hardware_limits import check_capability, LAYOUTS
+from . import optimization
+from .calibration import PURPOSES
 
 
 def wizard(config_path: Path, comparison: str = "initial", strategy: str = "tune") -> None:
@@ -821,6 +823,31 @@ def build_parser() -> argparse.ArgumentParser:
     pbench.add_argument(
         "--refine",
         help="Refine one point in an existing progressive run: variant:encoder:effort:quality",
+    )
+    optimize = commands.add_parser(
+        "optimize", help="Compare measured tradeoffs without changing a run"
+    )
+    optimize.add_argument("run", type=Path, help="Run directory or results.json")
+    optimize.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    optimize.add_argument("--quality-floor", type=float, help="Minimum VMAF on every section")
+    optimize.add_argument("--tolerance", type=float, help="Near-best VMAF gap (default 0.5)")
+    optimize.add_argument("--priority", choices=optimization.PRIORITIES)
+    optimize.add_argument("--max-hours-per-hour", type=float, help="Encoding hours per source hour")
+    optimize.add_argument(
+        "--min-saving-pct", type=float, help="Minimum estimated video savings vs original (percent)"
+    )
+    optimize.add_argument(
+        "--max-minutes-per-gib",
+        type=float,
+        help="Extra minutes per GiB saved vs the fastest eligible setting",
+    )
+    optimize.add_argument(
+        "--load-preferences",
+        choices=PURPOSES,
+        help="Use this purpose's local limits and priorities",
+    )
+    optimize.add_argument(
+        "--save-preferences", choices=PURPOSES, help="Save only these preferences locally"
     )
     pack = commands.add_parser(
         "pack",
@@ -1748,6 +1775,41 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                             f"  {attempt['encoder']} {attempt['effort']} q{attempt['quality']} — {attempt['status']} ({scores})"
                         )
                 print(args.output / "report.html")
+        elif args.command == "optimize":
+            path = args.run / "results.json" if args.run.is_dir() else args.run
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("config"), dict)
+                or not all(isinstance(data.get(k), list) for k in ("samples", "trials"))
+            ):
+                raise ValueError("Expected a benchmark run directory or results.json")
+            values = (
+                optimization.load_preferences(args.load_preferences)
+                if args.load_preferences
+                else {}
+            )
+            for key in (
+                "quality_floor",
+                "priority",
+                "tolerance",
+                "max_hours_per_hour",
+                "min_saving_pct",
+                "max_minutes_per_gib",
+            ):
+                if (setting := getattr(args, key)) is not None:
+                    values[key] = setting
+            try:
+                analysis = optimization.analyze(data, **values)
+            except (KeyError, TypeError, AttributeError, OverflowError) as error:
+                raise ValueError("Invalid benchmark measurements or configuration") from error
+            if args.save_preferences:
+                optimization.save_preferences(args.save_preferences, analysis["preferences"])
+            print(
+                json.dumps(analysis, allow_nan=False)
+                if args.json
+                else optimization.describe(analysis)
+            )
         elif args.command == "pack":
             from .progressive import build_preset_pack, saved_floor, save_pack_to_library
 
