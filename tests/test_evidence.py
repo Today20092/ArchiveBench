@@ -1249,6 +1249,8 @@ def test_a_forgotten_archived_file_stays_forgotten_with_any_algorithm(tmp_path, 
         manifest["records"][0][field] = value
 
     row = archive_rows(folder, change)["records/1"]
+    # An unknown algorithm leaves that one hash unknown and keeps the rest of the record.
+    assert row["status"] == "verified" and len(row["facts"]["values"]) == 3
     found = {"": f"sha256:{value}", "blake3:": value}.get(name)
     if field == "source_hash":
         assert row["source"] == found
