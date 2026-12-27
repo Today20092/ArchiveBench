@@ -928,7 +928,7 @@ def test_partial_upgrade_retains_matched_scores_at_any_depth(ranked_run, monkeyp
 
 @pytest.mark.parametrize("first_mode, second_mode", [("auto", "vmaf"), ("vmaf", "auto")])
 def test_dropped_encoder_does_not_choose_the_scoring_group(
-    cached_run, synthetic_thorough, monkeypatch, first_mode, second_mode
+    cached_run, synthetic_thorough, monkeypatch, tmp_path, first_mode, second_mode
 ):
     from archivebench.optimization import analyze
 
@@ -958,6 +958,17 @@ def test_dropped_encoder_does_not_choose_the_scoring_group(
     notes = analyze(result)["scoring_notes"]
     backend = "libvmaf_cuda" if second_mode == "auto" else "libvmaf"
     assert f"backend {backend}." in next(iter(notes.values()))
+    monkeypatch.setattr(progressive.core, "reference_sha", lambda _: "sample-1")
+    for quality in (22, 20):
+        refined = refine_progressive(
+            tmp_path / "a",
+            variant_id=result["config"]["variants"][0]["id"],
+            encoder="libx265",
+            quality=quality,
+            cache_dir=tmp_path / "cache",
+        )
+        assert refined["added"][0]["scoring_backend"] == backend
+        assert refined["preset_pack"]["slots"][1]["encoder"] == "libx265"
 
 
 @pytest.mark.parametrize("expired", [False, True])
