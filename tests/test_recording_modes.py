@@ -1,4 +1,4 @@
-"""Every camera case here is constructed from the research note. No real camera file was probed."""
+"""Every camera case here is constructed. The Lumix note copies the shape of a real one."""
 
 import copy
 import json
@@ -178,12 +178,57 @@ def test_a_vlog_tag_is_proof_and_a_different_statement_is_a_disagreement():
     assert said["user_states"]["disagreements"]
 
 
-def test_a_model_tag_can_contradict_the_stated_camera_but_never_supply_one():
+def lumix_note(codec="H264_422_LongGOP", mbps=150, gamma="V-Log", model="DC-S5M2X"):
+    """The parts of the camera's note that matter here, with details that must not leak."""
+    return {
+        "com.panasonic.Semi-Pro.metadata.xml": f"""<?xml version="1.0"?><ClipMain><Video>
+        <Codec BitRate="{mbps}">{codec}</Codec></Video><Device>
+        <Manufacturer>Panasonic</Manufacturer><ModelName>{model}</ModelName>
+        <SerialNo.>SECRET</SerialNo.></Device><Location>SECRET</Location>
+        <CaptureGamma>{gamma}</CaptureGamma><CaptureGamut>V-Gamut</CaptureGamut></ClipMain>"""
+    }
+
+
+def test_the_cameras_own_note_names_the_camera_mode_and_log_profile():
+    clip = facts(*UHD_422, color_transfer="bt709", audio="pcm_s24be", tags=lumix_note())
+    result = identify(clip)
+    assert modes(clip) == ("match", ["B2"])  # Its nominal bitrate settles B2 against B4.
+    assert (result["log_profile"]["name"], result["log_profile"]["source"]) == (
+        "V-Log",
+        "camera note",
+    )
+    assert "not ruled out" in result["log_profile"]["reason"]
+    assert "SECRET" not in json.dumps(result)
+    assert modes(facts(*UHD_422, tags=lumix_note("H264_422_Intra", 400))) == ("match", ["B4"])
+    assert modes(clip, "GH7") == ("conflict", ["B2"])
+    assert identify(clip, {"log_profile": "vlog"})["user_states"]["disagreements"] == []
+    assert identify(clip, {"log_profile": "ARRI LogC3"})["user_states"]["disagreements"]
+    assert identify(clip, {"camera": "S5M2X", "mode": "B4"})["user_states"]["disagreements"]
+
+
+@pytest.mark.parametrize("size", [(4096, 2160), (1920, 1080)])
+def test_the_modes_found_in_real_projects_are_listed(size):
+    c4k = size[0] == 4096
+    clip = facts("h264", *size, *UHD_422[3:], tags=lumix_note(mbps=150 if c4k else 100))
+    assert modes(clip) == ("match", ["B18" if c4k else "B19"])
+    if not c4k:
+        intra = facts("h264", *size, *UHD_422[3:], tags=lumix_note("H264_422_Intra", 200))
+        assert modes(intra) == ("match", ["B20"])
+
+
+@pytest.mark.parametrize(
+    "text", ["", "not xml", "<ModelName></ModelName>", f"<ModelName>{'x' * 99}</ModelName>"]
+)
+def test_an_unusable_camera_note_supplies_nothing(text):
+    clip = facts(*UHD_422, tags={"com.panasonic.Semi-Pro.metadata.xml": text})
+    assert clip["camera_note"] is None and modes(clip) == ("unknown", [])
+
+
+def test_a_model_tag_names_the_camera_and_can_contradict_the_stated_one():
     tags = {"com.apple.quicktime.model": "DC-GH7"}
     clip = facts(*UHD_422, gop=LONG, tags=tags)
     assert modes(clip, "S5M2") == ("conflict", ["B2"])
-    assert modes(clip, "GH7") == ("match", ["B2"])
-    assert modes(clip) == ("unknown", [])
+    assert modes(clip, "GH7") == modes(clip) == ("match", ["B2"])
 
 
 def test_a_catalog_change_leaves_an_old_result_alone():
@@ -209,8 +254,8 @@ def test_a_catalog_change_leaves_an_old_result_alone():
 def test_catalog_revision_changes_with_its_content():
     # Changing the catalog must also change `revision`; then update both values here.
     assert (catalog()["revision"], fingerprint(catalog())[:16]) == (
-        "2026-12-27",
-        "b7e10909f03d98c4",
+        "2026-12-27.2",
+        "85637f0b32a55e85",
     )
 
 
@@ -248,12 +293,15 @@ def test_catalog_agrees_with_the_research_note():
         assert {"HQ": True, "Standard": False}.get(entry["profile"]) in (None, "HQ" in codec)
         assert entry["container"] in (None, container.rstrip("²"))
         assert entry["nominal_mbps"] in (None, 1100) or str(entry["nominal_mbps"]) == mbps
-        assert entry["status"] == "from the manual, not checked against a real file"
+        assert entry["status"] in (
+            "from the manual, not checked against a real file",
+            "from the manual, agrees with original camera files; their firmware is not recorded",
+        )
         seen.setdefault(entry["id"], []).append(key)
     assert {key: sorted(set(re.findall("S2|SX|G7", row[1]))) for key, row in rows.items()} == {
         key: sorted(value) for key, value in seen.items()
     }
-    assert sum(entry["id"][0] in "ABCDE" for entry in catalog()["modes"]) == 70
+    assert sum(entry["id"][0] in "ABCDE" for entry in catalog()["modes"]) == 73
 
 
 def clip(path, *codec, seconds="3"):

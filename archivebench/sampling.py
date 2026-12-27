@@ -4,6 +4,9 @@ import math
 import statistics
 import subprocess
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -15,6 +18,9 @@ from .validation import validation_sections
 MAX_SCENES = 6
 # A sixth of a Scout run's three minutes. Past it, no further window is opened.
 SCAN_LIMIT_SECONDS = 30.0
+# One look at a 4K clip takes about 2 seconds, mostly to start and open the file.
+LOOKS_AT_ONCE = 4
+LATE: Any = object()
 # Smallest difference from the group's middle worth naming, in 8-bit luma steps.
 OUTLIER_SIGNALS = {
     "brightness": ("brightness", 40),
@@ -94,7 +100,7 @@ def observe(ffmpeg: str, path: Path, start: float) -> dict[str, float] | None:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=True,
-            timeout=timeout(5),
+            timeout=timeout(10),
         ).stdout
     except OSError, subprocess.SubprocessError:
         return None
@@ -140,11 +146,25 @@ def grain(ffmpeg: str, path: Path, start: float) -> float | None:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=True,
-            timeout=timeout(5),
+            timeout=timeout(10),
         ).stdout
     except OSError, subprocess.SubprocessError:
         return None
     return round(statistics.mean(data), 2) if data else None
+
+
+def look(started: float, read: Callable[..., Any], jobs: list[tuple]) -> list[Any]:
+    """`read` each job, a few at once and in order; `LATE` where the scan's time ran out."""
+
+    def one(job: tuple) -> Any:
+        if time.monotonic() - started > SCAN_LIMIT_SECONDS:
+            return LATE
+        return read(*job)
+
+    with ThreadPoolExecutor(LOOKS_AT_ONCE) as pool:
+        # A thread starts without the caller's benchmark deadline, so pass it on.
+        waiting = [pool.submit(copy_context().run, one, job) for job in jobs]
+        return [item.result() for item in waiting]
 
 
 def rank_windows(
@@ -284,13 +304,13 @@ def add_grainiest(
     images = [w for w in windows if w["selection_method"] == "images"]
     skipped = []
     if count > 1:
-        for window in images:
-            if time.monotonic() - started > SCAN_LIMIT_SECONDS:
+        jobs = [(ffmpeg, Path(window["path"]), window["start"]) for window in images]
+        for window, value in zip(images, look(started, grain, jobs)):
+            if value is LATE:
                 skipped.append(
                     {"path": window["path"], "start": window["start"], "signal": "grain"}
                 )
                 continue
-            value = grain(ffmpeg, Path(window["path"]), window["start"])
             if value is not None:
                 window["grain"] = value
     seen = [w for w in images if w.get("grain")]

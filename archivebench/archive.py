@@ -33,6 +33,7 @@ from .formats import output_video, retention, validate_formats
 from .hashes import check_hash, file_hash, matches
 from .job_summary import refresh_summary
 from .locks import locked
+from .recording_modes import camera_note
 from .hardware_limits import check_capability, require_capability
 
 EXTENSIONS = {".mov", ".mp4", ".mkv", ".mxf", ".avi", ".mts", ".m2ts", ".webm", ".m4v"}
@@ -503,11 +504,12 @@ def source_facts(info: dict[str, Any]) -> dict[str, str | None]:
         for part in (info["format"], video)
         for key, value in part.get("tags", {}).items()
     }
+    note = camera_note(tags) or {}
     make, model = (
-        next((tags[key] for key in keys if tags.get(key)), "")
-        for keys in (
-            ("com.apple.quicktime.make", "make", "com.android.manufacturer"),
-            ("com.apple.quicktime.model", "model", "com.android.model"),
+        next((tags[key] for key in keys if tags.get(key)), note.get(name) or "")
+        for name, keys in (
+            ("make", ("com.apple.quicktime.make", "make", "com.android.manufacturer")),
+            ("model", ("com.apple.quicktime.model", "model", "com.android.model")),
         )
     )
     if model.casefold().startswith(make.casefold()):
