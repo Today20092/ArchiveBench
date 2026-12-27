@@ -5,6 +5,7 @@ owner record and the recovery live here.
 """
 
 import ctypes
+import errno
 import json
 import os
 import platform
@@ -18,7 +19,17 @@ from . import core
 
 OWNER = ".lock-owner"
 RECOVERY = ".lock-recovery"
-HELD: set[Path] = set()
+take_lock = core.locked
+# What a drive or folder answers when it can never be held. Linux itself reports a full lock
+# table as ENOMEM; ENOLCK comes from a network drive without a lock service.
+UNSUPPORTED = {
+    errno.EACCES,
+    errno.EBADF,
+    errno.EINVAL,
+    errno.ENOLCK,
+    errno.ENOSYS,
+    errno.EOPNOTSUPP,
+}
 # The kernel gives the first process ID namespace, the one outside every container, this fixed name.
 HOST_PID_NAMESPACE = "pid:[4026531836]"
 
@@ -70,7 +81,8 @@ def linux_owner_alive(pid: int, owner: Any) -> bool | None:
         if then["boot"] == now["boot"]:
             return process_alive(pid, 0, then["started"])
         # A restart ends every process, but only if this is the same machine: another one can
-        # share the name and folder. Containers can share a machine ID too, so they prove nothing.
+        # share the name and folder. Containers often share a machine ID too, so the main process
+        # ID namespace must have written the lock. Cloned machines sharing both still look alike.
         same_machine = now["machine"] and then["machine"] == now["machine"]
         return False if same_machine and now["pid_namespace"] == HOST_PID_NAMESPACE else None
     except KeyError, TypeError:
@@ -158,13 +170,6 @@ def benchmark_blocker(root: Path, status: str | None = None) -> str | None:
     return None
 
 
-def clear_dead_lock(root: Path) -> None:
-    pid, running = lock_owner(root)
-    if running is False:
-        (root / ".lock").unlink()
-        print(f"Recovered {root}: process {pid} stopped without unlocking.", file=sys.stderr)
-
-
 def release_stale_lock(root: Path) -> None:
     """Remove a lock only when this computer wrote it and that process is gone."""
     if lock_owner(root)[1] is not False:
@@ -178,7 +183,10 @@ def release_stale_lock(root: Path) -> None:
     except FileExistsError, PermissionError:
         return
     try:
-        clear_dead_lock(root)
+        pid, running = lock_owner(root)
+        if running is False:
+            (root / ".lock").unlink()
+            print(f"Recovered {root}: process {pid} stopped without unlocking.", file=sys.stderr)
     finally:
         os.close(handle)
         guard.unlink(missing_ok=True)
@@ -190,57 +198,71 @@ def hold_folder(root: Path) -> int | None:
     The kernel drops the hold with its process. It need not reach other computers on a network
     drive: only the machine that wrote `.lock` can prove its owner gone. NFS and SMB pass on locks
     on files, with limits on how they are opened, but leave a folder's to this kernel.
-    None when the drive refuses. The caller then writes no owner record, so the lock reads as
-    uncertain and the user is told to check it, not that it clears itself.
+    None when the drive does not support this.
     """
     assert sys.platform == "linux"
     import fcntl
 
+    handle = None
     try:
         handle = os.open(root, os.O_RDONLY)
-    except OSError:
-        return None
-    try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return handle
     except OSError as error:
-        os.close(handle)
+        if handle is not None:
+            os.close(handle)
         if isinstance(error, BlockingIOError):
             raise FileExistsError(17, "A run is using this folder", str(root / ".lock")) from None
-        return None
-    return handle
+        if error.errno in UNSUPPORTED:
+            return None
+        raise
+
+
+def clear_dead_lock(root: Path, held: bool) -> None:
+    pid, running = lock_owner(root)
+    lock = root / ".lock"
+    # The record goes first, or it could describe the next lock, even another computer's.
+    # Without the hold the lock must stay, and without its record it reads as uncertain.
+    if running is False or not lock.exists():
+        (root / OWNER).unlink(missing_ok=True)
+    if running is False and held:
+        lock.unlink()
+        print(f"Recovered {root}: process {pid} stopped without unlocking.", file=sys.stderr)
+
+
+@contextmanager
+def linux_locked(root: Path) -> Generator[None]:
+    root.mkdir(parents=True, exist_ok=True)
+    owner = root / OWNER
+    handle = hold_folder(root)
+    try:
+        clear_dead_lock(root, held=handle is not None)
+        with take_lock(root):
+            try:
+                if handle is not None:
+                    core.save(owner, owner_record())
+                    (root / RECOVERY).unlink(missing_ok=True)  # Left by an older version.
+                yield
+            finally:
+                owner.unlink(missing_ok=True)
+    finally:
+        if handle is not None:
+            os.close(handle)
 
 
 @contextmanager
 def recoverable(root: Path) -> Generator[None]:
-    """Clear a crashed run's lock and record this owner, around code that takes `core.locked`."""
-    if sys.platform != "linux":
-        release_stale_lock(root)
-        with recorded(root):
+    """Make a crashed run's lock recoverable around code that takes `core.locked` itself."""
+    if sys.platform == "linux":
+        # shortcut: swaps a module attribute, so only the single-threaded CLI may use this; when
+        # core.py and fixed.py may change, let them call `locked` here.
+        setattr(core, "locked", locked)
+        try:
             yield
+        finally:
+            setattr(core, "locked", take_lock)
         return
-    root.mkdir(parents=True, exist_ok=True)
-    folder = root.resolve()
-    if folder in HELD:  # This process's outer call already did the work.
-        yield
-        return
-    handle = hold_folder(root)
-    if handle is None:
-        yield
-        return
-    HELD.add(folder)
-    try:
-        clear_dead_lock(root)
-        (root / RECOVERY).unlink(missing_ok=True)  # Left by an older version.
-        with recorded(root):
-            yield
-    finally:
-        HELD.discard(folder)
-        os.close(handle)
-
-
-@contextmanager
-def recorded(root: Path) -> Generator[None]:
-    """Keep this process's owner record beside a lock it is about to take."""
+    release_stale_lock(root)
     owner = root / OWNER
     mine = owner_record()
     writes = not (root / ".lock").exists()
@@ -259,5 +281,9 @@ def recorded(root: Path) -> Generator[None]:
 @contextmanager
 def locked(root: Path) -> Generator[None]:
     """Hold the folder as its single writer; raises FileExistsError while another run holds it."""
-    with recoverable(root), core.locked(root):
-        yield
+    if sys.platform == "linux":
+        with linux_locked(root):
+            yield
+    else:
+        with recoverable(root), take_lock(root):
+            yield

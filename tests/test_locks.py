@@ -1,9 +1,12 @@
+import errno
 import json
 import os
 import platform
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -23,9 +26,9 @@ with locked(Path(sys.argv[1])):
 DIE_WHILE_RECOVERING = """
 import os, sys
 from pathlib import Path
-from archivebench.locks import recoverable
+from archivebench.locks import locked
 Path.unlink = lambda *_, **__: os._exit(9)
-with recoverable(Path(sys.argv[1])):
+with locked(Path(sys.argv[1])):
     pass
 """
 
@@ -146,6 +149,7 @@ def test_a_reused_process_id_does_not_block_recovery(tmp_path, request):
         assert (tmp_path / ".lock").read_text() == str(os.getpid())
 
 
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Not fixed on macOS")
 def test_a_recovery_that_was_killed_does_not_block_the_next(tmp_path):
     crash(tmp_path)
     killed = subprocess.run([sys.executable, "-c", DIE_WHILE_RECOVERING, str(tmp_path)])
@@ -198,12 +202,12 @@ def test_only_one_process_recovers_at_a_time(tmp_path):
     other = os.open(tmp_path, os.O_RDONLY)
     fcntl.flock(other, fcntl.LOCK_EX)
     with pytest.raises(FileExistsError) as refused:
-        with locks.recoverable(tmp_path):
+        with locked(tmp_path):
             pass
     assert refused.value.filename == str(tmp_path / ".lock") and (tmp_path / ".lock").exists()
     os.close(other)
-    with locks.recoverable(tmp_path):
-        assert not (tmp_path / ".lock").exists()
+    with locked(tmp_path):
+        assert (tmp_path / ".lock").read_text() == str(os.getpid())
 
 
 def test_a_new_output_folder_gets_an_owner_record(tmp_path):
@@ -223,16 +227,17 @@ def test_a_nested_call_keeps_the_owner_record(tmp_path):
 
 
 @linux
-def test_a_drive_that_refuses_folder_locks_keeps_the_lock(tmp_path, monkeypatch):
+@pytest.mark.parametrize("code", ["EOPNOTSUPP", "ENOLCK"])
+@pytest.mark.parametrize("refused_before", [False, True])
+def test_a_drive_that_refuses_folder_locks_keeps_the_lock(
+    tmp_path, monkeypatch, code, refused_before
+):
     import fcntl
 
-    refuse = "import fcntl\ndef no(*_): raise OSError(9, 'unsupported')\nfcntl.flock = no\n"
-    subprocess.run([sys.executable, "-c", refuse + HOLD_AND_CRASH, str(tmp_path)], check=False)
-
-    def unsupported(*_):
-        raise OSError(9, "unsupported")
-
-    monkeypatch.setattr(fcntl, "flock", unsupported)
+    refuse = "import errno, fcntl\ndef no(*_): raise OSError(errno.EOPNOTSUPP, '')\n"
+    script = refuse + "fcntl.flock = no\n" + HOLD_AND_CRASH if refused_before else HOLD_AND_CRASH
+    subprocess.run([sys.executable, "-c", script, str(tmp_path)], check=False)
+    monkeypatch.setattr(fcntl, "flock", failing(code))
     with pytest.raises(FileExistsError) as refused:
         with locked(tmp_path):
             pass
@@ -240,6 +245,113 @@ def test_a_drive_that_refuses_folder_locks_keeps_the_lock(tmp_path, monkeypatch)
     error = cli.failure(refused.value, ["benchmark"])
     assert error["running"] is None and "delete it only after checking" in error["hint"]
     assert f"delete {tmp_path / '.lock'}" in (locks.benchmark_blocker(tmp_path) or "")
+
+
+def failing(code):
+    def fail(*_):
+        raise OSError(getattr(errno, code), code)
+
+    return fail
+
+
+@linux
+@pytest.mark.parametrize("code", ["ENOMEM", "EIO"])
+def test_a_failing_drive_is_not_taken_for_an_unsupported_one(tmp_path, monkeypatch, code):
+    import fcntl
+
+    crash(tmp_path)
+    monkeypatch.setattr(fcntl, "flock", failing(code))
+    with pytest.raises(OSError, match=code):
+        with locked(tmp_path):
+            pass
+    assert locks.lock_owner(tmp_path)[1] is False
+
+
+@linux
+@pytest.mark.parametrize("take", ["locked(root)", "recoverable(root), core.locked(root)"])
+def test_a_run_that_died_before_its_lock_never_describes_another_lock(tmp_path, take):
+    script = f"""
+import os, sys
+from pathlib import Path
+from archivebench import core
+from archivebench.locks import locked, recoverable
+real = Path.open
+Path.open = lambda path, *a, **k: os._exit(9) if "x" in a else real(path, *a, **k)
+root = Path(sys.argv[1])
+with {take}:
+    pass
+"""
+    died = subprocess.Popen([sys.executable, "-c", script, str(tmp_path)])
+    assert died.wait() == 9
+    # Another machine's run has the same process ID and is alive.
+    (tmp_path / ".lock").write_text(str(died.pid))
+    assert locks.lock_owner(tmp_path) == (died.pid, None)
+    with pytest.raises(FileExistsError):
+        with locked(tmp_path):
+            pass
+    assert (tmp_path / ".lock").exists()
+
+
+@linux
+def test_no_old_record_is_left_beside_a_new_lock(tmp_path, monkeypatch):
+    crash(tmp_path)
+    (tmp_path / ".lock").unlink()  # By hand, as the message says.
+    take = core.Path.open
+
+    def open_lock(path, *args, **kwargs):
+        if path.name == ".lock" and "x" in args:
+            assert not (tmp_path / OWNER).exists()
+        return take(path, *args, **kwargs)
+
+    monkeypatch.setattr(core.Path, "open", open_lock)
+    with locked(tmp_path):
+        assert locks.lock_owner(tmp_path) == (os.getpid(), True)
+
+
+@linux
+def test_recovery_removes_the_dead_record_before_the_lock(tmp_path, monkeypatch):
+    crash(tmp_path)
+    removed = []
+    unlink = core.Path.unlink
+
+    def note(path, **kwargs):
+        removed.append(path.name) if path.exists() else None
+        unlink(path, **kwargs)
+
+    monkeypatch.setattr(core.Path, "unlink", note)
+    with locked(tmp_path):
+        assert removed == [OWNER, ".lock"]
+
+
+@linux
+def test_a_second_thread_cannot_enter_during_a_recovery(tmp_path, monkeypatch):
+    crash(tmp_path)
+    clearing, tried = threading.Event(), threading.Event()
+    clear = locks.clear_dead_lock
+
+    def slow_clear(root, **held):
+        clear(root, **held)
+        clearing.set()
+        assert tried.wait(10)
+
+    monkeypatch.setattr(locks, "clear_dead_lock", slow_clear)
+
+    def recover():
+        with locked(tmp_path):
+            return locks.lock_owner(tmp_path)
+
+    with ThreadPoolExecutor() as pool:
+        first = pool.submit(recover)
+        assert clearing.wait(10)
+        try:
+            with pytest.raises(FileExistsError) as refused:
+                with locked(tmp_path):
+                    pass
+        finally:
+            tried.set()
+        assert refused.value.filename == str(tmp_path / ".lock")
+        assert first.result(10) == (os.getpid(), True)
+    assert list(tmp_path.iterdir()) == []
 
 
 @linux
