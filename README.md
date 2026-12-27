@@ -140,6 +140,7 @@ Start from a preset you measured, or from a built-in starter (`archivebench pres
 - **Recovery.** [Export an inventory](docs/archiving.md#check-a-moved-archive), check a moved archive without the source drive and relink a copy of the editing project.
 - **Resume.** Run the same `job run` command again. Verified files are skipped, and an interrupted file starts again.
 - **Files that don't fit.** A file that cannot be preserved, or would not get smaller, keeps its original.
+- **Look first.** `archivebench contents FOLDER` [shows what a finished project holds](docs/project-contents.md) and what a smaller copy would really free. It changes nothing.
 - **Send to.** In Windows Explorer, right-click footage and choose **Send to > Archive footage**. See [Windows Send to](docs/windows-send-to.md).
 - **Workspace folder.** `archivebench workspace init "D:\ArchiveBench Workspace"` creates one folder for your cameras, presets, benchmarks and projects. It holds plain Markdown notes that you or an agent can read.
 
