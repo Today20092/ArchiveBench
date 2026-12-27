@@ -33,7 +33,7 @@ Before creating or merging any pull request, complete the [documentation review]
 
 ### Issue tracker
 
-For planning, creating or implementing tickets, use the local Markdown tracker described in [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md).
+For planning, creating or implementing tickets, use GitHub Issues as described in [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md).
 
 ### Triage labels
 
