@@ -694,6 +694,7 @@ def test_upgrade_keeps_prior_formats_without_scheduling_unrequested_lanes(
 
 def test_cli_next_depth_preserves_lanes_and_explicit_choices(tmp_path, monkeypatch, capsys):
     clip = tmp_path / "source with spaces.mp4"
+    clip.touch()
     output = tmp_path / "output folder"
     monkeypatch.setattr(
         progressive,

@@ -259,6 +259,7 @@ EXAMPLES = {
     "matrix": "archivebench --json matrix D:/Footage/clip.mov",
     "scenes": "archivebench --json scenes D:/Footage/clip.mov --count 3",
     "bench": "archivebench --json bench D:/Footage/clip.mov --output runs/scout --depth scout",
+    "optimize": "archivebench --json optimize runs/scout --priority time",
     "pack": "archivebench --json pack runs/scout/results.json --save D:/ArchivePresets",
     "calibrate": "archivebench --json calibrate apply runs/scout/results.json --floor 90",
     "workspace": "archivebench --json workspace init D:/ArchiveWorkspace",
@@ -668,21 +669,25 @@ def build_parser() -> argparse.ArgumentParser:
     recover = commands.add_parser("recovery", help="Export, recheck or search portable inventories")
     actions = recover.add_subparsers(dest="operation", required=True, help="Inventory action")
     export = actions.add_parser("export", help="Create a new recovery folder beside your archives")
-    export.add_argument("archive", type=Path)
-    export.add_argument("bundle", type=Path)
-    export.add_argument("--project", required=True)
+    export.add_argument("archive", type=Path, help="Root of the finished archive")
+    export.add_argument("bundle", type=Path, help="New recovery folder")
+    export.add_argument("--project", required=True, help="Project name for local searches")
     export.add_argument("--assets-from", type=Path, help="Root for explicitly listed companions")
     export.add_argument(
         "--asset", action="append", default=[], help="One relative file, repeatable"
     )
     check = actions.add_parser("check", help="Check inventoried files on this or another drive")
-    check.add_argument("bundle", type=Path)
-    check.add_argument("archive", type=Path)
+    check.add_argument("bundle", type=Path, help="Existing recovery folder")
+    check.add_argument("archive", type=Path, help="Current root of the archived files")
     history = actions.add_parser(
         "history", help="Search recovery folders directly under a directory"
     )
-    history.add_argument("directory", type=Path)
-    history.add_argument("--search", default="")
+    history.add_argument("directory", type=Path, help="Parent of the recovery folders")
+    history.add_argument("--search", default="", help="Filter by project name")
+    for action in actions.choices.values():
+        action.add_argument(
+            "--json", action="store_true", default=argparse.SUPPRESS, help="Machine output"
+        )
     acceptance = commands.add_parser(
         "acceptance", help="Inspect job mapping or record review/quality-tradeoff acceptance"
     )
@@ -843,14 +848,15 @@ def build_parser() -> argparse.ArgumentParser:
         "optimize", help="Compare measured tradeoffs without changing a run"
     )
     optimize.add_argument("run", type=Path, help="Run directory or results.json")
-    optimize.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     optimize.add_argument("--quality-floor", type=float, help="Minimum VMAF on every section")
     optimize.add_argument(
         "--tolerance",
         type=float,
         help="Maximum VMAF loss from the best eligible setting for all choices (default 0.5)",
     )
-    optimize.add_argument("--priority", choices=optimization.PRIORITIES)
+    optimize.add_argument(
+        "--priority", choices=optimization.PRIORITIES, help="How to rank eligible settings"
+    )
     optimize.add_argument("--max-hours-per-hour", type=float, help="Encoding hours per source hour")
     optimize.add_argument(
         "--min-saving-pct", type=float, help="Minimum estimated video savings vs original (percent)"
@@ -1747,9 +1753,9 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                             upgrade.extend([flag, choice])
                     if args.all_encoders:
                         upgrade.append("--all-encoders")
-                    for key, default in (("sample_seconds", 5.0), ("scenes", None), ("budget", None), ("scoring", "auto")):
+                    for key in ("sample_seconds", "scenes", "budget", "scoring"):
                         setting = getattr(args, key)
-                        if setting != default:
+                        if setting is not None:
                             upgrade.extend(["--" + key.replace("_", "-"), str(setting)])
                     next_cmds.append(shlex.join(upgrade))
                 pack_out, omitted = value.get("preset_pack"), {}
@@ -1861,11 +1867,10 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 raise ValueError("Invalid benchmark measurements or configuration") from error
             if args.save_preferences:
                 optimization.save_preferences(args.save_preferences, analysis["preferences"])
-            print(
-                json.dumps(analysis, allow_nan=False)
-                if args.json
-                else optimization.describe(analysis)
-            )
+            if args.json:
+                emit(analysis)
+            else:
+                print(optimization.describe(analysis))
         elif args.command == "pack":
             from .progressive import build_preset_pack, saved_floor, save_pack_to_library
 

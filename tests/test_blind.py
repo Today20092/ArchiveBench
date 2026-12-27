@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import platform
 import shutil
 
 import pytest
@@ -285,6 +286,22 @@ def test_writer_during_vote_invalidates_recording(run, monkeypatch, change):
     with pytest.raises(ValueError, match="changed"):
         request(ui, run, "vote", session=token, choice="tie")
     assert not (run.parent / "private" / "blind").exists()
+
+
+def test_dead_local_locks_allow_read_only_preview_and_recover_vote_history(run, monkeypatch):
+    from archivebench import locks
+
+    history = run.parent / "private" / "blind"
+    history.mkdir(parents=True)
+    for directory in (run, history):
+        (directory / ".lock").write_text("123")
+        core.save(directory / locks.OWNER, {"pid": 123, "host": platform.node()})
+    monkeypatch.setattr(locks, "process_alive", lambda *_: False)
+    vote(BlindComparison(), run)
+    assert (run / ".lock").read_text() == "123"
+    assert (run / locks.OWNER).is_file()
+    assert not (history / ".lock").exists() and not (history / locks.OWNER).exists()
+    assert len(list(history.glob("*.json"))) == 1
 
 
 def test_busy_run_rejects_vote(run):

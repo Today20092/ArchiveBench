@@ -18,6 +18,7 @@ from .archive import safe
 from .budget import deadline
 from .calibration import CLIP_SECONDS, _profile_file, _render_stops, _slider_stops, preference_scope
 from .encoders import SPECS, available_efforts
+from .locks import lock_owner, locked
 
 type Row = dict[str, Any]
 type Counts = dict[str, dict[str, int]]
@@ -258,7 +259,12 @@ class BlindComparison:
     def _compare(self, root: Path, body: Row) -> Row:
         # A preview is a reader. Taking the run's exclusive lock would fail a concurrent upgrade.
         lock = root / ".lock"
-        if lock.exists():
+
+        def busy() -> bool:
+            # Only a writer can reclaim the run. Respect live and unknown owners.
+            return lock.exists() and lock_owner(root)[1] is not False
+
+        if busy():
             raise ValueError("Wait for the benchmark to finish")
         results = root / "results.json"
         snapshot = results.read_bytes()
@@ -285,7 +291,7 @@ class BlindComparison:
                 _history(path, scope, gaps) != counts
                 or any(core.file_version(p) != version for p, version in files.items())
                 or results.read_bytes() != snapshot
-                or lock.exists()
+                or busy()
             ):
                 raise ValueError(_STALE)
 
@@ -297,7 +303,7 @@ class BlindComparison:
             raise ValueError(_STALE)
         if action == "reset":
             path.parent.mkdir(parents=True, exist_ok=True)
-            with core.locked(path.parent):
+            with locked(path.parent):
                 check_current()
                 self._discard()
                 path.unlink(missing_ok=True)
@@ -370,7 +376,7 @@ class BlindComparison:
                 self._discard()
                 raise ValueError(_STALE)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with core.locked(path.parent):
+        with locked(path.parent):
             check_current()
             counts.setdefault(key, dict.fromkeys(_OUTCOMES, 0))[outcome] += 1
             core.save(path, {"scope": scope, "counts": counts})

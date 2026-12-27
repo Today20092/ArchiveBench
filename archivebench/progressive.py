@@ -1275,7 +1275,8 @@ def save_pack_to_library(
                 path = dest_dir / f"{stem}-{suffix_num}.json"
                 suffix_num += 1
         saved_at = time.monotonic()
-        core.save(path, preset)
+        if overwrite or not path.exists():
+            core.save(path, preset)
         resolve_settings(json.loads(path.read_text(encoding="utf-8")))
         saved.append(
             {
