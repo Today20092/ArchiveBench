@@ -858,6 +858,9 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument(
         "--asset", action="append", default=[], help="One relative file, repeatable"
     )
+    export.add_argument(
+        "--sha256-list", action="store_true", help="Also write SHA-256 lists for built-in tools"
+    )
     check = actions.add_parser("check", help="Check inventoried files on this or another drive")
     check.add_argument("bundle", type=Path, help="Existing recovery folder")
     check.add_argument("archive", type=Path, help="Current root of the archived files")
@@ -1285,7 +1288,12 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
         if args.command == "recovery":
             if args.operation == "export":
                 result = archive_recovery.export_inventory(
-                    args.archive, args.bundle, args.project, args.assets_from, args.asset
+                    args.archive,
+                    args.bundle,
+                    args.project,
+                    args.assets_from,
+                    args.asset,
+                    args.sha256_list,
                 )
             elif args.operation == "check":
                 result = archive_recovery.recheck(args.bundle, args.archive)

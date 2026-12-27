@@ -1,0 +1,18 @@
+DaVinci Resolve recovery
+Keep the original project and media. Work only in a separate project copy.
+Run archivebench recovery check BUNDLE ARCHIVE against the restored folders.
+Use only matching files. Restore missing or changed items from a trusted copy.
+Match each Media Pool File Path by its full relative path below. Replace the
+clip with the mapped file under ARCHIVE. Folder relinking alone may miss
+changed names or containers. Keep originals for items without replacements.
+Restore selected project files and sidecars from companions/ separately.
+Save, close and reopen the copy. Check paths, online status, edits, duration,
+grades, metadata, subclips, multicam, effects, proxies, audio tracks and sync.
+These checks grant no editor acceptance or permission to delete originals.
+
+Original -> archive (or recorded status)
+day1/C0001.mov -> day1/C0001.mov.archive.mkv
+day2/C0001.mov -> day2/C0001.mov.archive.mkv
+day1/C0002.mov -> day1/C0002.mov.archive.mkv
+day2/C0002.mov -> keep_original
+day2/C0003.mov -> pending

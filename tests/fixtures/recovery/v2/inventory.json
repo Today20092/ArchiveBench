@@ -1,0 +1,104 @@
+{
+  "settings": {
+    "audio_mode": "copy",
+    "drop_audio_tracks": [],
+    "audio_kbps_per_channel": 192,
+    "subtitles": "copy",
+    "attachments": "copy",
+    "metadata": "copy",
+    "encoder": "libx264",
+    "quality": 30,
+    "pixel_format": "source",
+    "resolution": "original"
+  },
+  "files": [
+    {
+      "source": "day1/C0001.mov",
+      "status": "verified",
+      "output": "day1/C0001.mov.archive.mkv",
+      "hash": "blake3:29ff69a99090aac76617d72e4e08bf280b096decae8e597c6e9aef9d3141007f",
+      "source_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "settings": {
+        "audio_mode": "copy",
+        "drop_audio_tracks": [],
+        "audio_kbps_per_channel": 192,
+        "subtitles": "copy",
+        "attachments": "copy",
+        "metadata": "copy",
+        "encoder": "libx264",
+        "quality": 30,
+        "pixel_format": "source",
+        "resolution": "original"
+      },
+      "at_export": "match"
+    },
+    {
+      "source": "day2/C0001.mov",
+      "status": "verified",
+      "output": "day2/C0001.mov.archive.mkv",
+      "hash": "b53ebc6d63b8e47d4e3a8a4c09bfba5be60d93fe90d83ddcf396bc67a12cd5b6",
+      "source_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "settings": {
+        "audio_mode": "copy",
+        "drop_audio_tracks": [],
+        "audio_kbps_per_channel": 192,
+        "subtitles": "copy",
+        "attachments": "copy",
+        "metadata": "copy",
+        "encoder": "libx264",
+        "quality": 30,
+        "pixel_format": "source",
+        "resolution": "original"
+      },
+      "at_export": "match"
+    },
+    {
+      "source": "day1/C0002.mov",
+      "status": "original_deleted",
+      "output": "day1/C0002.mov.archive.mkv",
+      "hash": "blake3:5489aa4c954182affa0c611c9493daff5156d7caa1bb8bc6b1f1077cfa5818e5",
+      "source_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "settings": {
+        "audio_mode": "copy",
+        "drop_audio_tracks": [],
+        "audio_kbps_per_channel": 192,
+        "subtitles": "copy",
+        "attachments": "copy",
+        "metadata": "copy",
+        "encoder": "libx264",
+        "quality": 30,
+        "pixel_format": "source",
+        "resolution": "original"
+      },
+      "at_export": "match"
+    },
+    {
+      "source": "day2/C0002.mov",
+      "status": "keep_original"
+    },
+    {
+      "source": "day2/C0003.mov",
+      "status": "pending"
+    }
+  ],
+  "selection_known": true,
+  "saved_bytes": 2916,
+  "type": "archive-recovery",
+  "version": 2,
+  "project": "Fixture shoot",
+  "companions": [
+    {
+      "output": "edit.drp",
+      "hash": "blake3:32c424eed6fafa5bbd24f286979e99e0adf077a08dae960fe0121c082393fc96"
+    }
+  ],
+  "checked_at": "2026-12-27T08:17:55.756132+00:00",
+  "counts": {
+    "match": 4,
+    "keep_original": 1,
+    "pending": 1
+  },
+  "ok": true,
+  "complete": false,
+  "binding": "6fe4784dbe91d94823f0f618fd1cb4e65406b5429d0c4ca7094fa11e4d963499"
+}

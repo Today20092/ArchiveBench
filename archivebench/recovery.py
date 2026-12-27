@@ -1,5 +1,6 @@
 """Portable hash evidence. Nothing here imports job or cleanup decisions."""
 
+import hashlib
 import json
 import ntpath
 import shutil
@@ -144,7 +145,10 @@ def _snapshot(root: Path) -> tuple[Path, dict]:
     }
 
 
-def _check(data: dict, root: Path, bundle: Path) -> dict[str, Any]:
+def _check(
+    data: dict, root: Path, bundle: Path, sums: dict[str, list[str]] | None = None
+) -> dict[str, Any]:
+    """Check every listed file. `sums` collects SHA-256 list lines of the matching ones."""
     results = []
     duplicates = []
     originals = set()
@@ -173,8 +177,14 @@ def _check(data: dict, root: Path, bundle: Path) -> dict[str, Any]:
             path = safe(folder / name, folder)
             status = "missing"
             if path.is_file():
-                actual = file_hash(path, expected)
+                also = None
+                if sums is not None and expected.startswith("blake3:"):
+                    also = hashlib.sha256()
+                actual = file_hash(path, expected, also)
                 status = "match" if actual == expected else "changed"
+                if sums is not None and status == "match":
+                    value = also.hexdigest() if also else actual
+                    sums.setdefault(group, []).append(f"{value}  {name}\n")
                 # shortcut: equal files hashed with different algorithms are not reported as
                 # duplicates; hash both ways if a mixed archive ever needs that.
                 if actual in hashes:
@@ -206,6 +216,7 @@ def export_inventory(
     project: str,
     assets_from: Path | None = None,
     assets: tuple[str, ...] | list[str] = (),
+    sha256_list: bool = False,
 ) -> dict[str, Any]:
     """Write only to a new folder. Publish the inventory after companion verification."""
     root, bundle = safe(archive), safe(bundle)
@@ -236,11 +247,22 @@ def export_inventory(
         with path.open("rb") as src, target.open("xb") as dst:
             shutil.copyfileobj(src, dst)
         data["companions"].append({"output": name, "hash": expected})
-    result = _check(data, root, bundle)
+    sums = {} if sha256_list else None
+    result = _check(data, root, bundle, sums)
     if any(
         row.get("group") == "companions" and row["status"] != "match" for row in result["results"]
     ):
         raise ValueError("Companion verification failed. Discard this incomplete recovery folder.")
+    if sha256_list and (result["counts"].get("missing") or result["counts"].get("changed")):
+        # A shorter list would pass `sha256sum -c` and hide the damaged file.
+        raise ValueError(
+            "A listed file is missing or changed, so no complete SHA-256 list is possible. "
+            "Discard this recovery folder, then restore the file or export without --sha256-list."
+        )
+    for group, lines in (sums or {}).items():
+        name = "archive.sha256" if group == "files" else "companions.sha256"
+        with (bundle / name).open("x", encoding="utf-8", newline="\n") as stream:
+            stream.writelines(lines)
     data.update(
         checked_at=result["checked_at"],
         counts=result["counts"],
