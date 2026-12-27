@@ -423,3 +423,14 @@ def test_job_with_both_options_encodes_and_cleans_up(tmp_path):
     assert len(cleanup(output, True, True)["deleted"]) == 2
     job = json.loads(config.read_text(encoding="utf-8"))
     assert len(inspect_job(job, hardware={})["completed_deletions"]) == 2
+
+
+def test_second_name_of_the_same_data_holds_no_bytes_of_its_own(project):
+    clip = project.add("DCIM/C0001.MP4", 5 * GB, tags=CAMERA)
+    link = project.add("DCIM/C0002.MP4", 5 * GB, tags=CAMERA)
+    link.unlink()
+    link.hardlink_to(clip)
+    presets = option_presets(preset(), None)
+    [kept] = preview_contents(project.root, prefer="smaller", presets=presets)["chosen_but_kept"]
+    assert "Shares its data" in kept["example"]
+    assert (kept["files"], kept["bytes"]) == (1, 0)

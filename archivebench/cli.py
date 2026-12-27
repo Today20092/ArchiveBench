@@ -27,10 +27,10 @@ from .presets import inspect_preset, make_preset, resolve_settings, starter_path
 from .programs import identified
 from .experiments import experiment_plan
 from .jobs import create_job, discover_job, plan_report, resume_destination, run_job
-from .selection import selected_job
-from .choices import OPTIONS, USES, job_parts, option_presets
+from .selection import chosen_job, selected_job
+from .choices import OPTIONS, USES, option_presets
 from .contents import contents_text, preview_contents, shorten
-from .copies import copies_text, find_copies
+from .copies import copies_text, find_copies, job_copies, job_copies_lines
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
 from . import clients, health, problems
@@ -275,6 +275,7 @@ EXAMPLES = {
     "scenes": "archivebench --json scenes D:/Footage/clip.mov --count 3",
     "bench": "archivebench --json bench D:/Footage/clip.mov --output runs/scout --depth scout",
     "optimize": "archivebench --json optimize runs/scout --priority time",
+    "timing": "archivebench --json timing runs/scout",
     "pack": "archivebench --json pack runs/scout/results.json --save D:/ArchivePresets",
     "calibrate": "archivebench --json calibrate apply runs/scout/results.json --floor 90",
     "workspace": "archivebench --json workspace init D:/ArchiveWorkspace",
@@ -623,6 +624,11 @@ def failure(error: BaseException, argv: list[str]) -> dict[str, Any]:
             details = {"missing_tools": tools}
             hint = "Install FFmpeg (with libvmaf) and put it on PATH, then check with doctor."
             next_steps = ["archivebench doctor"]
+    elif details.get("cause") == "size_limit":
+        hint = (
+            "Ask the person to choose. The same command with a larger --size-limit-bytes, or "
+            "without it, continues; finished files are rechecked and reused."
+        )
     elif command == "cleanup" and "--output" in retry:
         hint = "Originals not listed in `deleted` are still there. Preview again before deleting."
         folder = retry[retry.index("--output") + 1 :][:1]
@@ -928,6 +934,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="create: JSON list of {path, action: keep-original|stronger-setting} file exceptions",
     )
+    job.add_argument(
+        "--client-rules",
+        type=Path,
+        metavar="RULES.json",
+        help="create: make one client's rules part of the job; nothing overrides them later",
+    )
     add_policy_arguments(job, "create: ")
     add_choice_arguments(job, "create: ")
     job.add_argument(
@@ -946,6 +958,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--accept-uncertain-suitability",
         action="store_true",
         help="Explicitly accept untested preset suitability for the preflighted job; no visual or deletion approval",
+    )
+    job.add_argument(
+        "--records",
+        type=Path,
+        action="append",
+        metavar="FOLDER",
+        help="create/inspect: archive elsewhere that may know a selected file as its compressed "
+        "copy, repeatable; only for a warning",
+    )
+    job.add_argument(
+        "--size-limit-bytes",
+        type=int,
+        metavar="BYTES",
+        help="run: stop before the next file when the finished archive files plus the estimate for "
+        "the rest pass this size. Run again with another limit, or none, to continue",
     )
     review = commands.add_parser(
         "review", help="Launch exact native comparison or save user visual decisions"
@@ -1001,6 +1028,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--record", action="store_true", help="Add a dated record to the recovery folder"
     )
     state.add_argument("--next-review", metavar="YYYY-MM-DD", help="With --record: check again by")
+    state.add_argument(
+        "--decode", action="store_true", help="Also decode every archived file with FFmpeg"
+    )
+    state.add_argument("--copy", metavar="NAME", help='Your own name for this copy, e.g. "Drive B"')
     rehearsal = actions.add_parser(
         "rehearse", help="Copy chosen files to a new folder and check their hashes there"
     )
@@ -1208,6 +1239,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--refine",
         help="Refine one point in an existing progressive run: variant:encoder:effort:quality",
     )
+    pbench.add_argument(
+        "--project-hours",
+        type=float,
+        help="Bayesian only. Hours of footage in the whole project, for the payback advice",
+    )
+    timed = commands.add_parser(
+        "timing", help="Check past time predictions and read stage times from saved runs"
+    )
+    timed.add_argument("runs", type=Path, nargs="*", help="Run folders or results.json files")
     optimize = commands.add_parser(
         "optimize", help="Compare measured tradeoffs without changing a run"
     )
@@ -1409,6 +1449,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Apply a technical LUT to a source you stated as graded",
     )
+    for command in (defects, look):
+        command.add_argument(
+            "--views",
+            type=Path,
+            help="New folder for an offline page of source and encode at the worst moments",
+        )
+        command.add_argument(
+            "--save", type=Path, help="New file for the values, with file hashes and tool versions"
+        )
     ui = commands.add_parser(
         "ui",
         help="Launch the local ArchiveBench Web UI",
@@ -1455,6 +1504,15 @@ def add_suggest_parser(commands: Any) -> None:
     action.add_argument("--floor", type=float, default=93, help="Minimum VMAF (default 93)")
     action.add_argument("--preset", type=Path, help="Your own saved preset; it is listed first")
     action.add_argument("--as-of", help="Ignore evidence imported after this ISO time")
+    action.add_argument(
+        "--10-bit", dest="ten_bit", action="store_true", help="Only settings that write 10-bit"
+    )
+    action.add_argument(
+        "--this-computer",
+        action="store_true",
+        help="Only encoders that pass a short test encode here",
+    )
+    action.add_argument("--purpose", choices=PURPOSES, help="Only results for this purpose")
     action.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable")
     action.add_argument("--ffprobe", default="ffprobe", help="ffprobe executable")
 
@@ -1463,6 +1521,7 @@ def run_suggest(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
     from .suggest import suggest
 
     names = ("goal", "floor", "preset", "as_of", "ffmpeg", "ffprobe")
+    names += ("ten_bit", "this_computer", "purpose")
     emit(suggest(args.clip, args.scope, **{name: getattr(args, name) for name in names}))
 
 
@@ -1621,7 +1680,14 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             elif args.operation == "check":
                 result = archive_recovery.recheck(args.bundle, args.archive)
             elif args.operation == "health":
-                result = health.check(args.bundle, args.archive, args.record, args.next_review)
+                result = health.check(
+                    args.bundle,
+                    args.archive,
+                    args.record,
+                    args.next_review,
+                    args.decode,
+                    args.copy,
+                )
             elif args.operation == "rehearse":
                 result = health.rehearse(args.bundle, args.archive, args.target, args.file)
             else:
@@ -1666,6 +1732,14 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 emit(report)
             else:
                 print(archive_overview.overview_text(report))
+        elif args.command == "timing":
+            from . import timing
+
+            found = timing.report(args.runs)
+            if args.json:
+                emit(found)
+            else:
+                print(timing.report_text(found))
         elif args.command == "plan":
             config = json.loads(args.config.read_text(encoding="utf-8"))
             validate_config(config)
@@ -1719,15 +1793,17 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             emit(value)
         elif args.command == "job":
             create_flags = ("source", "output", "preset", "exceptions", "container")
-            create_flags += ("timecode", "data", "audio", "drop_audio_track")
+            create_flags += ("timecode", "data", "audio", "drop_audio_track", "client_rules")
             choice_flags = ("prefer", "group", "pick")
             choice_flags += ("fewer_pixels", "use", "device", "playback_check", "playback_evidence")
             choice_flags += ("preview_id",)
             create_flags += choice_flags
             unused = (
-                ("execute", "files", "accept_uncertain_suitability")
+                ("execute", "files", "accept_uncertain_suitability", "size_limit_bytes")
                 if args.operation == "create"
-                else create_flags + (("execute",) if args.operation == "inspect" else ())
+                else create_flags
+                + (("execute", "size_limit_bytes") if args.operation == "inspect" else ())
+                + (("records",) if args.operation == "run" and args.execute else ())
             )
             ignored = [
                 f"--{name.replace('_', '-')} has no effect on job {args.operation} and was ignored"
@@ -1741,6 +1817,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             ]
             for warning in ignored:
                 print(f"Warning: {warning}", file=sys.stderr)
+            require_sources(args.records or [])
             if args.operation == "create":
                 if args.config.exists():
                     raise FileExistsError(errno.EEXIST, "Job file exists", str(args.config))
@@ -1757,6 +1834,9 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     else []
                 )
                 policies = job_policies(args)
+                rules = (
+                    clients.load_rules(args.client_rules)["rules"] if args.client_rules else None
+                )
                 if choosing:
                     # The preview decides, so the job holds exactly the files it showed.
                     inputs = choice_inputs(args)
@@ -1768,33 +1848,41 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                             "The chosen files or their settings changed since the preview; run "
                             "archivebench contents again, check it and use its new command"
                         )
-                    main, files, others = job_parts(preview, inputs["presets"])
-                    seen = {row["path"]: row.get("identity") for row in preview["files"]}
-                    value = selected_job(
-                        *(args.source, args.output, main, files, {}, others),
-                        choices=preview["choices"],
-                        identities=seen,
+                    value = chosen_job(
+                        *(args.source, args.output, preview, inputs["presets"]),
+                        client_rules=rules,
                     )
                 elif policies:
                     # Same job the desktop app builds: every candidate file, the chosen policies.
                     root = args.source.resolve()
                     files = [p.relative_to(root).as_posix() for p in candidates(root)]
                     value = selected_job(
-                        args.source, args.output, args.preset, files, policies, exceptions
+                        *(args.source, args.output, args.preset, files, policies, exceptions),
+                        client_rules=rules,
                     )
                 else:
-                    value = resume_destination(
-                        create_job(args.source, args.output, args.preset, exceptions)
-                    )
+                    value = create_job(args.source, args.output, args.preset, exceptions)
+                    if rules is not None:
+                        clients.bind(value, rules)
+                    value = resume_destination(value)
                 resumed = discover_job(args.output) is not None
                 if resumed and not args.json:
                     print(
                         "Resuming destination's saved job; immutable settings and selection retained"
                     )
+                known = job_copies_lines(job_copies(value, args.records))
                 save(args.config, value)
+                for line in known:
+                    print(line, file=sys.stderr)
                 if args.json:
                     inspect = ["archivebench", "--json", "job", "inspect", str(args.config)]
-                    created = {"job": str(args.config), "resumed": resumed, "warnings": ignored}
+                    inspect += [
+                        part for item in args.records or [] for part in ("--records", str(item))
+                    ]
+                    created = {"job": str(args.config), "resumed": resumed}
+                    created["warnings"] = ignored + known
+                    if known:
+                        created["untrusted_fields"] = ["warnings"]
                     emit({**created, "next": [shell_join(inspect)]})
                 else:
                     print(args.config)
@@ -1804,6 +1892,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     args.config,
                     execute,
                     accept_uncertain_suitability=args.accept_uncertain_suitability,
+                    size_limit=args.size_limit_bytes if args.operation == "run" else None,
+                    records=args.records,
                 )
                 job_value = json.loads(args.config.read_text(encoding="utf-8"))
                 report = plan_report(job_value, plan, args.files)
@@ -2387,6 +2477,10 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     selected_encoders = bench_config.get("encoders", [])
                     if args.purpose:
                         bench_config["purpose"] = args.purpose
+                    if args.project_hours is not None:
+                        if not args.search or not 0 < args.project_hours < 1e6:
+                            raise ValueError("--project-hours needs --search and a positive number")
+                        bench_config["project_footage_seconds"] = args.project_hours * 3600
                     if args.prior_run:
                         bench_config["prior_seed"] = prior_suggestion(args.prior_run, bench_config)
                 footage = sum(float(s["seconds"]) for s in scenes)
@@ -2712,7 +2806,16 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
         elif args.command == "defects":
             from .defects import compare
 
-            emit(compare(args.source, args.encode, args.start, args.seconds))
+            emit(
+                compare(
+                    args.source,
+                    args.encode,
+                    args.start,
+                    args.seconds,
+                    views=args.views,
+                    save=args.save,
+                )
+            )
         elif args.command == "look":
             from .looks import check
 
@@ -2729,6 +2832,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     args.matrix,
                     args.range,
                     args.allow_double_transform,
+                    views=args.views,
+                    save=args.save,
                 )
             )
         elif args.command == "ownership":

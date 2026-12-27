@@ -3,7 +3,7 @@ from typing import Any
 import pytest
 
 from archivebench.discovery import search
-from archivebench.worth import Chance, ExpectedSaving, worth
+from archivebench.worth import Chance, ExpectedSaving, from_search, worth
 
 # One encode second per source second over 80 source minutes: a 50% saving is 40 minutes.
 BASE: dict[str, Any] = dict(
@@ -95,3 +95,43 @@ def test_search_shows_advice_without_changing_the_trials():
     told = [a["worth"] for a in smallest["attempts"] if "worth" in a]
     told += [s["worth"] for s in smallest["stops"] if "worth" in s]
     assert told and all(a["verdict"] == "cannot decide" for a in told)
+
+
+def test_advice_counts_the_whole_project_and_recorded_setup():
+    samples = [dict(id="s", source_id="A", seconds=5, source_seconds=60)]
+    prediction = dict(expected_improvement_pct=10, evaluation_seconds=dict(mean=20.0))
+    best = dict(encode_seconds=5.0)
+
+    def told(**kw):
+        return from_search("fastest", prediction, best, samples, 600, 3, 9, **kw)
+
+    short = told()
+    assert short["verdict"] == "stop" and short["setup_and_verification_seconds"] is None
+    assert "unknown" in short["basis"]
+    whole = told(setup_seconds=7.0, project_seconds=36000)
+    assert whole["verdict"] == "continue" and whole["trial_seconds"] == 27
+    assert "10 h" in whole["basis"] and "7.0s per test" in whole["basis"]
+
+
+def test_search_takes_setup_from_the_fresh_trials_it_measured():
+    samples = [dict(id="s", source_id="A", seconds=5, source_seconds=3600)]
+    config = dict(
+        goal="fastest",
+        quality_floor=93,
+        search="bayesian",
+        samples=samples,
+        efforts=["balanced"],
+        min_improvement_pct=5,
+        project_footage_seconds=36000,
+    )
+
+    def measure(s, e, f, q):
+        vmaf = 96 if q <= 30 else 92
+        times = dict(encode_seconds=40 - q, scoring_seconds=1.0, work_seconds=40 - q + 4.0)
+        return dict(vmaf=vmaf, bytes=100, subsample=1, **times)
+
+    found = search(config, samples, ["libx265"], measure, lambda: False, seconds_left=lambda: 600.0)
+    advice = [a["worth"] for a in found["attempts"] if "worth" in a]
+    advice += [s["worth"] for s in found["stops"] if "worth" in s]
+    assert advice and all(a["setup_and_verification_seconds"] == 3.0 for a in advice)
+    assert all("10 h" in a["basis"] for a in advice)

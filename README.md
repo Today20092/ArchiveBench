@@ -140,7 +140,7 @@ Start from a preset you measured, or from a built-in starter (`archivebench pres
 - **Recovery.** [Export an inventory](docs/archiving.md#check-a-moved-archive), check a moved archive without the source drive, also between Windows and Linux, and relink a copy of the editing project.
 - **Resume.** Run the same `job run` command again. Verified files are skipped, and an interrupted file starts again.
 - **Files that don't fit.** A file that cannot be preserved, or would not get smaller, keeps its original.
-- **Look first.** `archivebench contents FOLDER` [shows what a finished project holds](docs/project-contents.md) and what a smaller copy would really free. It changes nothing.
+- **Look first.** `archivebench contents FOLDER` [shows what a finished project holds](docs/project-contents.md) and what a smaller copy would really free. It changes nothing. In the Web UI, scan a project folder under **Archive & Cleanup** to [choose what becomes smaller](docs/web-ui.md#choose-what-becomes-smaller).
 - **Check a camera mode.** `archivebench scan CLIP --identify --camera S5M2X` [lists the Lumix recording modes](docs/recording-modes.md) that could match a clip. The entries come from the manuals and are not yet checked against real files.
 - **Send to.** In Windows Explorer, right-click footage and choose **Send to > Archive footage**. See [Windows Send to](docs/windows-send-to.md).
 - **Workspace folder.** `archivebench workspace init "D:\ArchiveBench Workspace"` creates one folder for your cameras, presets, benchmarks and projects. It holds plain Markdown notes that you or an agent can read.
@@ -156,7 +156,7 @@ These commands only read your files. They change nothing.
 | Will a smaller picture leave room to crop? | [`archivebench reframe`](docs/reframe.md) |
 | What fits in the space I have? | [`archivebench contents --fit-reserve-bytes`](docs/project-contents.md) |
 | Is it cheaper to keep originals or replace them? | [`archivebench ownership`](docs/ownership-costs.md) |
-| Which defects did the encode add? | [`archivebench defects`](docs/added-defects.md) |
+| Which defects did the encode add? | [`archivebench defects`](docs/added-defects.md), with `--views` for side-by-side pictures |
 | How much does the encode differ under my LUT? | [`archivebench look`](docs/look-check.md) |
 
 ### Look after finished archives
@@ -166,9 +166,10 @@ These commands only read your files. They change nothing.
 | Is my archive still intact? | [`archivebench recovery health`](docs/archive-health.md) |
 | Can I really restore from it? | [`archivebench recovery rehearse`](docs/archive-health.md#rehearse-a-restore) |
 | How much space did I gain, and what needs attention? | [`archivebench overview`](docs/overview.md) |
-| Does this plan fit my client's rules? | [`archivebench client check`](docs/client-rules.md) |
+| Does this plan fit my client's rules? | [`archivebench client check`](docs/client-rules.md), or make them binding with `job create --client-rules` |
 | Which setting should I test first for this client? | [`archivebench suggest`](docs/suggestions.md) |
 | Would that order have worked on my earlier projects? | [`archivebench replay`](docs/replay.md) |
+| How good were the time estimates so far? | [`archivebench timing`](docs/timing.md) |
 | Would another computer finish sooner? | [`archivebench offload`](docs/offload.md) |
 | What can I give my client as a report? | [`archivebench overview --redact`](docs/overview.md#a-report-for-a-client) |
 

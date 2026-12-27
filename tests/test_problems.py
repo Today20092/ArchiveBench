@@ -162,3 +162,45 @@ def test_reports_change_neither_acceptance_nor_cleanup(tmp_path, accepted):
     if accepted:
         cleanup(output, True, True)
     assert (source / "clip.mkv").exists() != accepted
+
+
+def test_recovery_folder_keeps_reports_by_hash_without_typed_text(tmp_path):
+    from archivebench.jobs import create_job
+    from archivebench.recovery import export_inventory
+
+    source, root = tmp_path / "originals", tmp_path / "archive"
+    source.mkdir()
+    root.mkdir()
+    settings = {"version": 2, "type": "archive-settings", "encoder": "libx264", "quality": 30}
+    settings |= {"pixel_format": "source", "resolution": "original"}
+    (tmp_path / "preset.json").write_text(json.dumps(settings))
+    output = root / "a.mov.archive.mkv"
+    output.write_bytes(b"encoded")
+    record = {"source": str(source / "a.mov"), "output": str(output), "settings": settings}
+    record |= {"status": "verified", "output_hash": file_hash(output), "source_hash": "a" * 64}
+    manifest = {
+        "version": 1,
+        "source_root": str(source),
+        "output_root": str(root),
+        "job": create_job(source, root, tmp_path / "preset.json"),
+        "records": [record],
+        "settings": settings,
+        "selected_sources": [record["source"]],
+    }
+    (root / "archive-manifest.json").write_text(json.dumps(manifest))
+    export_inventory(root, tmp_path / "without", "Shoot")
+    assert not (tmp_path / "without" / FILE).exists()
+
+    add_report(root, "a.mov.archive.mkv", time=1, reason="banding", note="PRIVATE note")
+    moved = tmp_path / "moved"
+    root.rename(moved)
+    export_inventory(moved, tmp_path / "bundle", "Shoot")
+    assert "PRIVATE" not in (tmp_path / "bundle" / FILE).read_text()
+    [kept] = list_reports(tmp_path / "bundle")["reports"]
+    assert (kept["clip"], kept["output_hash"]) == ("a.mov.archive.mkv", record["output_hash"])
+    assert kept["history"][-1]["reason"] == "banding"
+
+    (moved / FILE).write_text("{")
+    with pytest.raises(ValueError):
+        export_inventory(moved, tmp_path / "damaged", "Shoot")
+    assert not (tmp_path / "damaged").exists()

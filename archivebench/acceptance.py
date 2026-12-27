@@ -170,6 +170,9 @@ def inspect_acceptance(
         gaps.extend(preservation_gaps(source, probe(source, ffprobe), settings))
         mapping.append(_row(str(source), str(output), record, settings))
     binding = fingerprint({"job": job, "mapping": mapping})
+    from .clients import deletion_refusal
+
+    refusal = deletion_refusal(root, manifest)
     decisions = manifest.get("replacement_acceptance", {})
 
     return {
@@ -177,7 +180,8 @@ def inspect_acceptance(
         "mapping": mapping,
         "gaps": gaps,
         "attestations": decisions,
-        "eligible": mapping if _accepts(decisions, binding) and not gaps else [],
+        "eligible": mapping if _accepts(decisions, binding) and not gaps and not refusal else [],
+        **({"client_rule": refusal} if refusal else {}),
         "caveat": "Quality-tradeoff acceptance does not claim visual/editor inspection. "
         "Unknown proprietary metadata and sidecar requirements must be reported as unmet.",
     }

@@ -5,13 +5,14 @@ The inventory and the media are only read. Nothing here approves, repairs or del
 
 import json
 import os
+import re
 import shutil
 from datetime import date
 from pathlib import Path
 from typing import Any
 
-from .archive import safe
-from .core import fingerprint, save
+from .archive import decode, safe
+from .core import fingerprint, probe, run, save
 from .hashes import check_hash, file_hash
 from .locks import locked
 from .problems import list_reports
@@ -21,6 +22,11 @@ FILE = "checks.json"
 # A recorded result of actually reading a file; "not mounted" and "unknown" are not.
 READ = ("match", "changed", "missing")
 LABELS = {"match": "verified now", "changed": "changed or corrupt"}
+NO_DECODER = re.compile(r"(?i)decoder .*not found|no decoder|function not implemented")
+COPIES_NOTE = (
+    "Copy names are your own. ArchiveBench does not know whether two names are two drives "
+    "or whether the copies are independent."
+)
 
 
 def _records(bundle: Path, binding: str) -> list[dict[str, Any]]:
@@ -58,8 +64,40 @@ def _reports(root: Path) -> dict[str, list[dict[str, Any]]]:
     return found
 
 
+def _decodable(ffmpeg: str) -> set[str]:
+    """The codecs this FFmpeg can decode."""
+    lines = (line.split() for line in run([ffmpeg, "-v", "error", "-codecs"]).splitlines())
+    return {w[1] for w in lines if len(w) > 1 and len(w[0]) == 6 and w[0].startswith("D")}
+
+
+def _decoding(path: Path, codecs: set[str]) -> dict[str, str]:
+    """Decode one file. The reason carries no folder, since it may be saved."""
+    try:
+        streams = probe(path, "ffprobe")["streams"]
+        video = [s for s in streams if s.get("codec_type") == "video"][:1]
+        audio = [s for s in streams if s.get("codec_type") == "audio"]
+        missing = sorted({s.get("codec_name", "unknown") for s in video + audio} - codecs)
+        if missing:
+            reason = f"No decoder for {', '.join(missing)}"
+            return {"result": "cannot check here", "reason": reason}
+        errors = decode(path, "ffmpeg").strip()
+    except (RuntimeError, ValueError, OSError) as error:
+        errors = str(error).strip() or type(error).__name__
+    if not errors:
+        return {"result": "decodes now"}
+    reason = errors.replace(str(path), path.name).replace(path.as_posix(), path.name)
+    reason = re.sub(r" @ (0x)?[0-9a-fA-F]+\]", "]", reason.splitlines()[-1])[:200]
+    result = "cannot check here" if NO_DECODER.search(errors) else "fails"
+    return {"result": result, "reason": reason}
+
+
 def check(
-    bundle: Path, archive: Path, record: bool = False, next_review: str | None = None
+    bundle: Path,
+    archive: Path,
+    record: bool = False,
+    next_review: str | None = None,
+    decode_files: bool = False,
+    copy: str | None = None,
 ) -> dict[str, Any]:
     """Read the files now and compare with earlier records. Writes only when `record` is true."""
     bundle, root = safe(bundle), safe(archive)
@@ -68,6 +106,12 @@ def check(
             raise ValueError("A review date is kept in the check record; add --record")
         if date.fromisoformat(next_review) <= date.today():
             raise ValueError("Choose a review date after today")
+    if copy is not None and (not copy.strip() or "/" in copy or "\\" in copy):
+        raise ValueError("Give the copy a short name of your own, not a path")
+    version, codecs = "", set()
+    if decode_files:
+        version = run(["ffmpeg", "-version"]).splitlines()[0]
+        codecs = _decodable("ffmpeg")
     data = _load(bundle)
     binding = fingerprint(data)
     state = _mounted(root)
@@ -75,7 +119,9 @@ def check(
     records = _records(bundle, binding)
     reports = _reports(root) if state == "mounted" else {}
 
-    readings, files = {}, []
+    names = [old["copy"] for old in records if "copy" in old]
+    names = list(dict.fromkeys(names + ([copy] if copy else [])))
+    readings, decodings, files = {}, {}, []
     for row in now["results"]:
         if "output" not in row:
             files.append(row)
@@ -84,9 +130,15 @@ def check(
         key = f"{group}/{name}"
         reading = state if group == "files" and state != "mounted" else row["status"]
         readings[key] = reading
-        history = [(old["checked_at"], old["files"].get(key)) for old in records]
-        history.append((now["checked_at"], reading))
-        reads = [item for item in history if item[1] in READ]
+        history = [(old["checked_at"], old["files"].get(key), old.get("copy")) for old in records]
+        history.append((now["checked_at"], reading, copy))
+        read = [item for item in history if item[1] in READ]
+        # A named copy borrows no success from another; an unnamed difference still counts.
+        reads = [
+            (at, s)
+            for at, s, name_ in read
+            if copy is None or name_ == copy or (name_ is None and s == "changed")
+        ]
         status = LABELS.get(reading, reading)
         if reading not in READ and reads:
             if reads[-1][1] == "match":
@@ -94,8 +146,30 @@ def check(
             elif reads[-1][1] == "changed":
                 status = "changed or corrupt"
         found = reports.get(row.get("found_as", name), []) if group == "files" else []
+        more: dict[str, Any] = {}
+        if decode_files:
+            result = {"result": "not checked"}
+            if group == "files" and reading in ("match", "changed"):
+                result = _decoding(safe(root / row.get("found_as", name), root), codecs)
+            more["decoding"] = decodings[key] = result
+        if names and group == "files":
+            copies = {}
+            for other in names:
+                own = [(at, s) for at, s, name_ in read if name_ == other]
+                copies[other] = {
+                    "last_read": own[-1][1] if own else None,
+                    "last_verified": next((at for at, s in reversed(own) if s == "match"), None),
+                }
+            more["copies"] = copies
+            if status in ("changed or corrupt", "missing"):
+                more["last_matched_in"] = [
+                    other
+                    for other, seen in copies.items()
+                    if other != copy and seen["last_read"] == "match"
+                ]
         files.append(
             row
+            | more
             | {
                 "status": status,
                 "now": reading,
@@ -112,6 +186,10 @@ def check(
         entry = {"checked_at": now["checked_at"], "inventory": binding, "files": readings}
         if next_review:
             entry["next_review"] = next_review
+        if copy:
+            entry["copy"] = copy
+        if decode_files:
+            entry |= {"ffmpeg": version, "decoding": decodings}
         with locked(bundle):
             # Read again under the lock, so that a second run's record is kept.
             save(
@@ -132,15 +210,43 @@ def check(
         completeness = "complete"
     matched = all(value == "match" for value in reading)
     review = next((old["next_review"] for old in reversed(records) if "next_review" in old), None)
-    return {
+    decoded = [
+        row["decoding"]["result"] for row in listed if "decoding" in row and row["group"] == "files"
+    ]
+    decoding = next(
+        (value for value in ("fails", "cannot check here", "not checked") if value in decoded),
+        "decodes now" if decoded else "not checked",
+    )
+    extra: dict[str, Any] = {"ffmpeg": version} if decode_files else {}
+    if names:
+        # A copy is verified on a date when every listed archived file matched in that check.
+        every = [f"files/{row['output']}" for row in listed if row["group"] == "files"]
+        checks = [(old["checked_at"], old["files"], old.get("copy")) for old in records]
+        if not record:
+            checks.append((now["checked_at"], readings, copy))
+        extra["copies"] = {
+            name: {
+                "last_verified": next(
+                    (
+                        at
+                        for at, seen, other in reversed(checks)
+                        if other == name and all(seen.get(key) == "match" for key in every)
+                    ),
+                    None,
+                )
+            }
+            for name in names
+        }
+        extra["copies_note"] = COPIES_NOTE
+    return extra | {
         "project": now["project"],
         "checked_at": now["checked_at"],
         "recorded": record,
         "archive": state,
-        "ok": now["ok"] and matched,
+        "ok": now["ok"] and matched and "fails" not in decoded,
         "integrity": "failed" if failed else "verified now" if matched else "unknown",
         "completeness": completeness,
-        "decoding": "not checked",
+        "decoding": decoding,
         "playback": "problem reported"
         if any(row["playback"] == "problem reported" for row in listed)
         else "unknown",

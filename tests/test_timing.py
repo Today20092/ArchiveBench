@@ -33,6 +33,8 @@ def test_range_from_repeated_runs_and_unknown_when_too_few(tmp_path):
     found = timing.estimate(runs(context, 20, 40, 30), "encode", context, 100)
     assert (found["low_seconds"], found["median_seconds"], found["high_seconds"]) == (200, 300, 400)
     assert found["runs"] == 3
+    text = timing.prediction_text({"encode": found})
+    assert "median" in text and "from 3 runs" in text
     other_stage = runs(context, 1, 1, 1, stage="scoring")
     assert timing.estimate(other_stage, "encode", context, 100)["status"] == "unknown"
     assert timing.estimate(runs(context, 1, 1, 1), "encode", None, 100)["status"] == "unknown"
@@ -101,6 +103,7 @@ def test_project_eta_needs_every_pending_file_and_skips_finished_ones(tmp_path):
     total = timing.project(rows, tmp_path)
     assert (total["status"], total["files"]) == ("predicted", 2)
     assert (total["low_seconds"], total["high_seconds"]) == (220, 660)
+    assert total["runs"] == 3 and "median" in timing.project_text(total)
     rows[0]["timing"] = timing.predict([], None, 100)
     unknown = timing.project(rows, tmp_path)
     assert (unknown["status"], unknown["unknown_files"]) == ("unknown", 1)
@@ -210,6 +213,61 @@ def test_history_is_read_once_per_plan_and_per_archive_run(tmp_path, monkeypatch
     monkeypatch.setattr(timing, "history", lambda: reads.append(1) or read())
     jobs.run_job(path, execute=True, accept_uncertain_suitability=True, log=quiet)
     assert len(reads) == 2  # One plan, one archive run.
+
+
+def test_report_scores_only_predictions_saved_before_finished_work(tmp_path):
+    context = facts(tmp_path)
+    observed = [timing.observe("encode", seconds, 10, context) for seconds in (10, 20, 30)]
+    for _ in range(3):
+        with timing.measured("encode", context, 10, quiet, observed[:3]):
+            saved = timing.history(timing.predictions_path())
+        assert saved[-1]["median_seconds"] == 20  # Already saved while the work runs.
+    with pytest.raises(KeyboardInterrupt), timing.measured("encode", context, 10, quiet, observed):
+        raise KeyboardInterrupt
+    found = timing.accuracy(timing.history(), timing.history(timing.predictions_path()))
+    # The work here takes no time, so it is far outside the range.
+    assert (found["encode"]["predictions"], found["encode"]["without_actual"]) == (3, 1)
+    assert found["encode"]["inside_range"] == 0 and found["encode"]["typical_error"] > 1
+    assert found["verification"]["status"] == "cannot decide"
+    assert "cannot decide" in timing.report_text(timing.report([]))
+
+
+def test_saved_runs_give_stage_times_that_never_mix_conditions(tmp_path):
+    def saved(name, tool, **trial):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "one.mkv").touch()
+        row: dict = {"sample": "s", "encoder": "libx265", "effort": "balanced", "quality": 28}
+        row |= {"output": str(folder / "one.mkv"), "encode_seconds": 4.0, "scoring_seconds": 2.0}
+        result = {
+            "config": {},
+            "environment": {"hardware_identity": "m" * 64},
+            "tools": {"ffmpeg": {"version": "8.1", "sha256": tool * 64}},
+            "samples": [{"id": "s", "seconds": 5, "video": VIDEO}],
+            "trials": [row | trial, row | {"cache_hit": "cache"}],
+        }
+        save(folder / "results.json", result)
+        return folder
+
+    runs = [saved("a", "a"), saved("b", "a", encode_seconds=8.0), saved("c", "b")]
+    found = timing.benchmark_stages(runs)
+    encodes = [g for g in found["groups"] if g["stage"] == "encode"]
+    assert [(g["runs"], g["median_seconds"]) for g in encodes] == [(2, 6.0), (1, 4.0)]
+    assert [g["runs"] for g in found["groups"] if g["stage"] == "scoring"] == [2, 1]
+    assert "libx265" in timing.report_text(timing.report(runs))
+    assert timing.benchmark_stages([saved("d", "a", sample="gone")])["groups"] == []
+    with pytest.raises(ValueError, match="readable saved run"):
+        timing.benchmark_stages([tmp_path / "missing"])
+
+
+def test_timing_file_from_before_opens_unchanged(tmp_path):
+    context = facts(tmp_path)
+    old = runs(context, 20, 30, 40)
+    text = "".join(json.dumps(row) + "\n" for row in old)
+    timing.history_path().write_text(text, encoding="utf-8")
+    assert timing.history() == old
+    assert timing.report([])["predictions"]["encode"]["predictions"] == 0
+    assert timing.history_path().read_text(encoding="utf-8") == text
 
 
 def test_unreadable_duration_or_drive_does_not_stop_the_batch(tmp_path, monkeypatch):

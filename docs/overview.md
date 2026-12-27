@@ -34,7 +34,7 @@ A folder that cannot be read, a damaged manifest or report file, a missing size 
 
 The same totals are broken down by archive date, drive kind, camera and footage format. Each breakdown adds up to the totals. An original with copies in two groups is listed once, as `A + B`.
 
-Archive records hold no archive date, camera or footage format yet, so those three show `not recorded`. Drive kind is read from the folders you name, at the time you run the command. It is known on Windows only.
+Archive date (by month), camera and footage format come from each archive record. A record without them, such as one from an older version, shows `not recorded`. Drive kind is read from the folders you name, at the time you run the command. It is known on Windows only.
 
 To group by client, name a client for each folder in a small JSON file of your own. Relative folders start beside the file. Keep it private. A folder it does not list is `not named`.
 

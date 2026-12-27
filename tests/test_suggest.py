@@ -7,10 +7,18 @@ import subprocess
 from typing import Any
 
 import pytest
-from test_evidence import private_folder, run_record, sha, trial, write_run  # noqa: F401
+from test_evidence import (  # noqa: F401
+    private_folder,
+    run_record,
+    sha,
+    trial,
+    write_job,
+    write_run,
+)
 
 from archivebench import cli, evidence, suggest
 from archivebench.presets import make_preset
+from archivebench.problems import add_report, retract_report
 
 SOURCE = "archivebench-fast-v1:" + "0" * 64
 CLIP = {
@@ -146,3 +154,58 @@ def test_reads_the_facts_of_a_clip(tmp_path, monkeypatch):
     facts = suggest.clip_facts(path, "ffprobe")
     assert (facts["width"], facts["height"], facts["fps"]) == (64, 64, "25")
     assert facts["source"].startswith("archivebench-fast-v1:")
+
+
+def reported_archive(tmp_path, name, quality=24):
+    """An archive job with one report on its first file."""
+    folder = write_job(tmp_path / name, ["verified"])
+    manifest = json.loads((folder / "archive-manifest.json").read_text())
+    manifest["records"][0]["settings"] = {**manifest["settings"], "quality": quality}
+    (folder / "archive-manifest.json").write_text(json.dumps(manifest))
+    (folder / "C0.mov.mkv").write_bytes(b"encoded")
+    add_report(folder, "C0.mov.mkv", time=2, reason="banding", note="PRIVATE note")
+    return folder
+
+
+def test_warns_about_this_clients_reports_without_hiding_or_reordering(tmp_path):
+    add(tmp_path, "one", [trial("a", 1.0, quality=24), trial("b", 2.0, quality=30, bytes=2000)])
+    before = qualities(ask())
+    other = reported_archive(tmp_path, "other client")
+    evidence.import_evidence("Client B", [other])
+    assert all(row["problem_reports"] == [] for row in ask()["suggestions"])
+
+    folder = reported_archive(tmp_path, "mine", quality=25)
+    evidence.import_evidence("Client A", [folder])
+    value = ask()
+    assert qualities(value) == before
+    [warning] = value["suggestions"][0]["problem_reports"]
+    assert (warning["match"], warning["reason"]) == ("similar", "banding")
+    assert warning["setting"]["quality"] == 25 and "quality was 25" in warning["differs"]
+    assert len(warning["reported_on"]) == 10
+    assert value["suggestions"][1]["problem_reports"] == []
+    assert b"PRIVATE note" not in evidence.index_path().read_bytes()
+
+    retract_report(folder, 1)
+    evidence.import_evidence("Client A", [folder])  # the older snapshot stays in the history
+    assert ask()["suggestions"][0]["problem_reports"] == []
+
+
+def test_filters_list_what_they_leave_out_and_why(tmp_path, monkeypatch):
+    rows = [trial("a", 1.0, quality=24), trial("b", 1.0, quality=28, pixel_format="yuv420p")]
+    add(tmp_path, "one", [*rows, trial("c", 1.0, encoder="hevc_nvenc", quality=30)])
+    monkeypatch.setattr(suggest, "inventory", lambda *_: {})
+
+    def probe(_, encoder, quality, target):
+        assert target["width"] == 3840
+        if encoder == "hevc_nvenc":
+            return {"status": "unsupported", "reason": "No capable devices found"}
+        return {"status": "verified"}
+
+    monkeypatch.setattr(suggest, "probe_encode", probe)
+    value = ask(ten_bit=True, this_computer=True)
+    assert qualities(value) == [24]
+    reasons = {row["setting"]["quality"]: row["reasons"] for row in value["filtered_out"]}
+    assert "not 10-bit" in reasons[28][0] and "No capable devices" in reasons[30][0]
+    value = ask(purpose="delivery")
+    assert value["suggestions"] == [] and len(value["filtered_out"]) == 3
+    assert "unknown" in value["filtered_out"][0]["reasons"][0]

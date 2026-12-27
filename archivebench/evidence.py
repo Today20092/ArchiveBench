@@ -29,10 +29,12 @@ from .archive import MANIFEST, DetailedError
 from .calibration import PURPOSES, _profile_file
 from .encoders import EFFORTS, SPECS
 from .formats import PIXEL_FORMATS, RESOLUTIONS, format_variants, retention
+from .contents import _in_proxies
 from .jobs import keep_reason
 from .locks import lock_owner
 from .presets import resolve_settings
-from .progressive import DEPTHS
+from .problems import ATTRIBUTIONS, KINDS, REASONS, load_reports
+from .progressive import DEPTHS, fast_source_fingerprint
 
 Row = dict[str, Any]
 
@@ -143,6 +145,7 @@ WORDS = {
     *"validated incomplete unavailable".split(),
     *("not selected", "not started", "not requested", "no qualifying tuning candidates"),
     "no tier-meeting candidates to validate",
+    *(*KINDS, *REASONS, *ATTRIBUTIONS),
 }
 
 
@@ -351,6 +354,70 @@ def _origin(trial: Row) -> str:
     return "fresh" if "telemetry" in trial else "unknown"
 
 
+def _stale(name: Any, changed: Callable[[Path], bool]) -> list[str]:
+    """Why a source file, as its record names it, no longer stands for an original footage file.
+
+    Read only, and the path is not stored. A file that is gone or unreadable stays unknown.
+    """
+    if not isinstance(name, str):
+        return []
+    path = PureWindowsPath(name)
+    proxy = _in_proxies(Path(path.as_posix())) or re.search(
+        r"[ _.-]proxy$", path.stem, re.IGNORECASE
+    )
+    found = ["proxy"] if proxy else []
+    with suppress(OSError, ValueError):
+        here = Path(name)
+        if here.is_absolute() and here.is_file() and changed(here):
+            found.append("source-changed")
+    return found
+
+
+def _reports(folder: Path) -> tuple[list[Row], list[Row]]:
+    """The owner's problem reports beside an archive: as saved, and as observations.
+
+    Notes and other typed text are left out.
+    """
+    try:
+        saved = _rows(load_reports(folder))
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError(f"Not a readable problem report file in {folder}") from error
+    observations = []
+    for number, report in enumerate(saved, 1):
+        history = _rows(report.get("history"))
+        if not history:
+            continue
+        first, last = history[0], history[-1]
+        output, source = (
+            _file_hash(report.get("output_hash")),
+            _file_hash(report.get("source_hash")),
+        )
+        settings, setting = _archive_setting(_dict(report.get("settings")))
+        facts = {
+            "settings": settings,
+            "reason": _word(last.get("reason")),
+            "attribution": _word(last.get("attribution")),
+            "reported_at": _time(first.get("recorded_at")),
+            "retracted": bool(last.get("retracted")),
+            # A report only gains states, so the longer history is the newer one.
+            "revision": len(history),
+        }
+        # One report, wherever its archive was copied.
+        event = _combined("report", output, facts["reported_at"])
+        observations.append(
+            _observation(
+                f"reports/{number}",
+                "human-judgment",
+                _word(last.get("kind")),
+                facts,
+                event=event,
+                source=source,
+                setting=setting,
+            )
+        )
+    return saved, observations
+
+
 def _benchmark(folder: Path) -> Row:
     result = _record(folder, "results.json", "trials")
     config, environment = _dict(result.get("config")), _dict(result.get("environment"))
@@ -463,6 +530,13 @@ def _benchmark(folder: Path) -> Row:
         decision = _word(review.get("decision"))
         observations.append(_observation(reference, "human-judgment", decision, facts))
 
+    stale = {}
+    for name, value in _dict(result.get("source_fingerprints")).items():
+        if _sha(value):
+            why = _stale(name, lambda path: fast_source_fingerprint(path) != value)
+            if why:
+                stale[f"archivebench-fast-v1:{value}"] = why
+
     purpose = _word(config.get("purpose"))
     policy = result.get("rec709_policy")
     if policy is not None:
@@ -470,9 +544,11 @@ def _benchmark(folder: Path) -> Row:
     return {
         "kind": "benchmark",
         "status": _word(result.get("status")),
-        "raw": [result, reviews],
+        # A source found changed later makes another document; the earlier one stays.
+        "raw": [result, reviews, *([stale] if stale else [])],
         "observations": observations,
         "facts": {
+            **({"stale_sources": stale} if stale else {}),
             "run_identity": run_identity,
             "strategy": _word(result.get("strategy", config.get("strategy", "tune"))),
             "depth": _word(config.get("depth")),
@@ -644,12 +720,24 @@ def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
             "unknown": ["when", "whether it still matches"],
         }
         observations.append(_observation("suitability", "approval", "accept", facts))
+    reports, reported = _reports(folder) if folder else ([], [])
+    observations += reported
+    stale = {}
+    for record in _rows(manifest["records"]):
+        source, size = _file_hash(record.get("source_hash")), _number(record.get("source_bytes"))
+        # shortcut: a change that keeps the size goes unseen; hashing every original again
+        # would read the whole archive source at each import.
+        why = _stale(record.get("source"), lambda p: size is not None and p.stat().st_size != size)
+        if source and why:
+            stale[source] = why
+    raw = [manifest, *([reports] if reports else []), *([stale] if stale else [])]
     return {
         "kind": "archive-job",
         "status": _word(manifest.get("last_run")) if folder else "not started",
-        "raw": [manifest],
+        "raw": raw,
         "observations": observations,
         "facts": {
+            **({"stale_sources": stale} if stale else {}),
             "settings": base[0],
             "tools_of_last_run": _tools(_dict(_dict(manifest.get("hardware")).get("tools")))[0],
             "suitability": _word(suitability.get("status")),
@@ -1114,6 +1202,63 @@ def _with_observations(db: sqlite3.Connection, document: Row, scope: str) -> Row
     return {**document, "observations": observations, "corrections": corrections}
 
 
+def _marks(documents: list[Row]) -> dict[str, Row]:
+    """What repeats what and what is stale in one scope, by "document/reference".
+
+    Computed at each read and kept beside the documents, which never change. Of two results of one
+    setting on one section: the same encode is a copy, another encode on the same build and
+    machine is a repeat, and a proven other build or machine is another setup.
+    """
+    stale: dict[str, set[str]] = {}
+    groups: dict[tuple, list[tuple[str, Row]]] = {}
+    marks: dict[str, Row] = {}
+    for document in documents:
+        for source, why in _dict(document["facts"].get("stale_sources")).items():
+            stale.setdefault(source, set()).update(why)
+    for document in documents:
+        for row in document["observations"]:
+            name = f"{document['document']}/{row['reference']}"
+            if row["source"] in stale:
+                marks[name] = {"stale": sorted(stale[row["source"]])}
+            trial = row["kind"] == "measured" and row["reference"].startswith("trials/")
+            if trial and row["section"] and row["setting"]:
+                groups.setdefault((row["section"], row["setting"]), []).append((name, row))
+    # shortcut: each list names every other member, which grows with the square of the copies.
+    for members in groups.values():
+        for name, row in members:
+            for other, found in members:
+                if other == name:
+                    continue
+                both = [(row[key], found[key]) for key in ("build", "machine")]
+                differs = [
+                    key
+                    for key, (one, two) in zip(("build", "machine"), both)
+                    if one and two and one != two
+                ]
+                entry: Any = other
+                if row["event"] and row["event"] == found["event"]:
+                    relation = "copy_of"
+                elif differs:
+                    relation, entry = "other_setup", {"observation": other, "differs": differs}
+                elif row["event"] and found["event"] and all(all(pair) for pair in both):
+                    relation = "repeat_of"
+                else:
+                    relation = "unknown_relation"
+                marks.setdefault(name, {}).setdefault(relation, []).append(entry)
+    return marks
+
+
+def _scope_documents(db: sqlite3.Connection, name: str, gone: Any = ()) -> list[Row]:
+    """One scope's documents with their observations, without any that holds a mark in `gone`."""
+    digest = _scope_key_digest(db, name)
+    found = []
+    for document in _documents(db, _scope_id(db, name)):
+        marks = db.execute("SELECT digest FROM mark WHERE document_id = ?", (document["id"],))
+        if not gone or not any(mark["digest"] in gone for mark in marks):
+            found.append(_with_observations(db, document, digest))
+    return found
+
+
 def _scope_key_digest(db: sqlite3.Connection, name: str) -> str:
     return _scope_digest(_salt(db), _scope_name(name)[1])
 
@@ -1161,11 +1306,16 @@ def list_documents(scope: str) -> dict[str, Any]:
 def inspect_document(scope: str, key: str) -> dict[str, Any]:
     """Every stored fact of one document in one scope."""
     with _transaction(_existing()) as db:
-        found = _documents(db, _scope_id(db, scope), key)
-        if not found:
+        documents = _scope_documents(db, scope)
+        found = next((d for d in documents if d["document"] == key), None)
+        if found is None:
             raise ValueError("No document with that id in this scope; see `evidence list --scope`")
-        digest = _scope_key_digest(db, scope)
-        return {"scope": _scope_name(scope)[0], **_with_observations(db, found[0], digest)}
+        marks = {
+            name.partition("/")[2]: value
+            for name, value in _marks(documents).items()
+            if name.partition("/")[0] == key
+        }
+        return {"scope": _scope_name(scope)[0], **found, "marks": marks}
 
 
 def export(scopes: list[str] | None) -> dict[str, Any]:
@@ -1174,10 +1324,9 @@ def export(scopes: list[str] | None) -> dict[str, Any]:
         names = [row["scope"] for row in _scopes(db)] if scopes is None else scopes
         exported = []
         for name in names:
-            rows = _documents(db, _scope_id(db, name))
-            digest = _scope_key_digest(db, name)
-            documents = [_with_observations(db, row, digest) for row in rows]
-            exported.append({"scope": _scope_name(name)[0], "documents": documents})
+            documents = _scope_documents(db, name)
+            entry = {"scope": _scope_name(name)[0], "documents": documents}
+            exported.append({**entry, "marks": _marks(documents)})
     return {"type": "archivebench-evidence", "version": SCHEMA_VERSION, "scopes": exported}
 
 
@@ -1191,14 +1340,14 @@ def usable_documents(scope: str) -> list[Row]:
     shares evidence with something forgotten since its import."""
     with _transaction(_existing()) as db:
         _require_list(db)
-        gone = _forgotten().get(_salt(db).hex(), {})
-        digest = _scope_key_digest(db, scope)
-        found = []
-        for document in _documents(db, _scope_id(db, scope)):
-            marks = db.execute("SELECT digest FROM mark WHERE document_id = ?", (document["id"],))
-            if not any(mark["digest"] in gone for mark in marks):
-                found.append(_with_observations(db, document, digest))
-        return found
+        found = _scope_documents(db, scope, _forgotten().get(_salt(db).hex(), {}))
+    marks = _marks(found)
+    for document in found:
+        for row in document["observations"]:
+            mark = marks.get(f"{document['document']}/{row['reference']}", {})
+            if "stale" in mark:
+                row["stale"] = mark["stale"]
+    return found
 
 
 # --- Corrections.

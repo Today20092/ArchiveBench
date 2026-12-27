@@ -18,6 +18,7 @@ import { scaleLinear } from '@tanstack/charts/scales/linear';
 import { pareto } from '../report/math.js';
 import { esc, renderOptimization, searchTrace } from '../report/optimization.js';
 import { blindEvidence, openBlind } from './blind.js';
+import { createProjectFlow } from './project.js';
 
 const $ = (id) => document.getElementById(id);
 const csrfToken = document.querySelector('meta[name="archivebench-csrf"]')?.getAttribute('content') ?? '';
@@ -2160,6 +2161,7 @@ function syncArchivePresetDropdown(selectedPath = null) {
       : '';
   select.innerHTML =
     group('Your saved presets', state.library.user) + group('Built-in starters (unmeasured)', state.library.starters);
+  project.presetsChanged();
 }
 
 $('library-refresh-btn').addEventListener('click', () => refreshLibrary().catch((e) => showToast(e.message)));
@@ -2203,13 +2205,46 @@ $('archive-browse-btn').addEventListener('click', () =>
   }),
 );
 $('archive-scan-btn').addEventListener('click', () => scanArchive());
+$('proj-list-btn').addEventListener('click', () => {
+  project.close();
+  clearPreflight();
+  scanArchive(true);
+});
 
-async function scanArchive() {
+const archivePolicies = () => ({
+  container: $('archive-container').value,
+  timecode_mode: $('archive-timecode').value,
+  data_mode: $('archive-data').value,
+  audio_mode: $('archive-audio').value,
+});
+
+// A plan for earlier choices must not stay next to new ones. A running job keeps its progress.
+function clearPreflight() {
+  if (state.archiveRunning) return;
+  state.archivePreflight = null;
+  $('archive-preflight-card').hidden = true;
+  syncArchive();
+}
+
+const project = createProjectFlow({
+  apiPost,
+  fmtBytes,
+  plural,
+  showToast,
+  showPreflight,
+  clearPreflight,
+  policies: archivePolicies,
+  presets: () => [...state.library.user, ...state.library.starters],
+});
+
+// One folder opens the guided choices; clips, or `asList`, use the plain clip list.
+async function scanArchive(asList = false) {
   const paths = parsePaths($('archive-source-input').value);
   if (!paths.length) {
     showToast('Enter a source folder or clip path.');
     return;
   }
+  if (!asList && paths.length === 1 && (await project.open(paths[0]))) return;
   try {
     const data = await apiPost('/api/archive/scan', {
       paths,
@@ -2230,6 +2265,7 @@ function syncArchive() {
   const preflighted = Boolean(state.archivePreflight);
   setPrimary('archive-scan-btn', !scanned);
   setPrimary('archive-preflight-btn', scanned && !preflighted);
+  setPrimary('proj-create-btn', !preflighted);
   const gated = !$('archive-suitability-box').hidden && !$('archive-accept-suitability').checked;
   $('archive-run-hint').hidden = !gated;
 }
@@ -2302,6 +2338,39 @@ function renderProjectPlan(project) {
     <p class="note">Includes recognized supporting files. Estimates exclude container overhead. Unknown rates and unmeasured verification time are left open. Original removal always requires separate approval.</p>`;
 }
 
+// The real picture size of a copy: an option with fewer pixels keeps a clip that is small enough.
+function pictureSize({ action, footage, output_size: size }) {
+  if (action !== 'encode' || !size || !footage) return '';
+  const [from, to] = [`${footage.width}×${footage.height}`, size.join('×')];
+  return `<span class="note" style="display:block;margin-top:4px">${from === to ? `${to}, same size` : `${from} → ${to}`}</span>`;
+}
+
+// The saved job after its one-frame check: what it will do, and the button that runs it.
+function showPreflight(res) {
+  state.archivePreflight = res;
+  $('archive-preflight-card').hidden = false;
+  $('archive-accept-suitability').checked = false;
+  const needSuitability = res.suitability?.status === 'acceptance-required';
+  $('archive-suitability-box').hidden = !needSuitability;
+  $('archive-run-btn').disabled = needSuitability;
+  $('archive-preflight-summary').textContent = `${res.summary?.encode?.files ?? 0} to encode, ${(res.summary?.keep ?? []).reduce((n, item) => n + item.files, 0)} kept as original. ArchiveBench tested one frame of each clip. No copy was made yet.`;
+  $('archive-preflight-job').textContent = `Job saved at ${res.job_path}`;
+  renderProjectPlan(res.summary?.project);
+  $('archive-preflight-body').innerHTML = (res.files || [])
+    .map(
+      (f) => `<tr>
+        <td class="wrap">${esc(f.relative)}</td>
+        <td><span class="chip ${f.action === 'encode' ? '' : 'warn'}">${f.action === 'encode' ? '' : '! '}${esc(f.action)}</span>${pictureSize(f)}</td>
+        <td class="wrap">${esc(f.compatibility || (f.gaps || []).join('; '))}</td>
+        <td class="num">${f.action === 'encode' ? esc(estimatedSize(f.estimates?.output_bytes)) : '—'}${f.estimates?.likely_small_saving ? '<br><span class="chip warn">Low savings</span>' : ''}</td>
+        <td class="num">${f.estimates?.encode_seconds != null ? esc(fmtDur(f.estimates.encode_seconds)) : '—'}</td>
+      </tr>`,
+    )
+    .join('');
+  renderAdvisories('archive-advisories', res.advisories || [], 'Things to know before archiving');
+  syncArchive();
+}
+
 $('archive-preflight-btn').addEventListener('click', async () => {
   if (!state.archiveScan) {
     showToast('Scan clips first.');
@@ -2314,35 +2383,9 @@ $('archive-preflight-btn').addEventListener('click', async () => {
       output_root: $('archive-output-input').value.trim(),
       preset_path: $('archive-preset-select').value,
       selected_files: [...state.archiveSelected],
-      policies: {
-        container: $('archive-container').value,
-        timecode_mode: $('archive-timecode').value,
-        data_mode: $('archive-data').value,
-        audio_mode: $('archive-audio').value,
-      },
+      policies: archivePolicies(),
     });
-    state.archivePreflight = res;
-    $('archive-preflight-card').hidden = false;
-    $('archive-accept-suitability').checked = false;
-    const needSuitability = res.suitability?.status === 'acceptance-required';
-    $('archive-suitability-box').hidden = !needSuitability;
-    $('archive-run-btn').disabled = needSuitability;
-    $('archive-preflight-summary').textContent = `${res.summary?.encode?.files ?? 0} to encode, ${res.summary?.keep?.files ?? 0} kept as original. Nothing has been encoded yet.`;
-    $('archive-preflight-job').textContent = `Job saved at ${res.job_path}`;
-    renderProjectPlan(res.summary?.project);
-    $('archive-preflight-body').innerHTML = (res.files || [])
-      .map(
-        (f) => `<tr>
-          <td class="wrap">${esc(f.relative)}</td>
-          <td><span class="chip ${f.action === 'encode' ? '' : 'warn'}">${f.action === 'encode' ? '' : '! '}${esc(f.action)}</span></td>
-          <td class="wrap">${esc(f.compatibility || (f.gaps || []).join('; '))}</td>
-          <td class="num">${f.action === 'encode' ? esc(estimatedSize(f.estimates?.output_bytes)) : '—'}${f.estimates?.likely_small_saving ? '<br><span class="chip warn">Low savings</span>' : ''}</td>
-          <td class="num">${f.estimates?.encode_seconds != null ? esc(fmtDur(f.estimates.encode_seconds)) : '—'}</td>
-        </tr>`,
-      )
-      .join('');
-    renderAdvisories('archive-advisories', res.advisories || [], 'Things to know before archiving');
-    syncArchive();
+    showPreflight(res);
     setStatus('Preflight complete.');
   } catch (err) {
     setStatus(err.message, true);
@@ -2365,6 +2408,7 @@ $('archive-run-btn').addEventListener('click', async () => {
   try {
     await apiPost('/api/archive/run', {
       job_path: state.archivePreflight.job_path,
+      job_id: state.archivePreflight.job_id,
       accept_uncertain_suitability: $('archive-accept-suitability').checked,
     });
     state.archiveRunning = true;
@@ -2376,6 +2420,7 @@ $('archive-run-btn').addEventListener('click', async () => {
     $('archive-log-box').textContent = '';
     $('archive-result').hidden = true;
   } catch (err) {
+    setStatus(err.message, true);
     showToast(err.message);
   }
 });
@@ -2619,6 +2664,8 @@ function connectEvents() {
         if (!$('panel-bench').hidden) setStatus(event.error || 'Benchmark failed', true);
         showToast(event.error || 'Benchmark failed');
         await refreshRun(event.run_id, ticket);
+      } else if (event.type === 'contents_progress') {
+        project.progress(event);
       } else if (event.type === 'archive_log') {
         const box = $('archive-log-box');
         box.textContent += `${event.message}\n`;

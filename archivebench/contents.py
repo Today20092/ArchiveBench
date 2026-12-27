@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -203,8 +204,46 @@ def _video_group(path: Path, info: dict[str, Any], usable: list[Path]) -> tuple[
     return "unknown", "Video with no sign of its role"
 
 
+def _cache_key(path: Path, row: dict) -> tuple:
+    return str(path), row["bytes"], row["_modified"]
+
+
+def _recall(cache: dict[tuple, dict] | None, path: Path, row: dict) -> Callable[..., Any]:
+    """Read a file once per size and modification time, so a new choice needs no second probe.
+
+    Every fact is kept with the identity taken just before it; `forget_replaced` compares that.
+    """
+    from .progressive import fast_source_fingerprint
+
+    def recall(kind: str, read: Callable[[], Any]) -> Any:
+        if cache is None:
+            return read()
+        key = _cache_key(path, row)
+        if key not in cache:
+            cache[key] = {"identity": fast_source_fingerprint(path)}
+        facts = cache[key]
+        if kind not in facts:
+            facts[kind] = read()
+        return facts[kind]
+
+    return recall
+
+
+def forget_replaced(cache: dict[tuple, dict]) -> None:
+    """Drop everything known about files whose data changed behind the same size and time."""
+    from .progressive import fast_source_fingerprint
+
+    for key, facts in list(cache.items()):
+        try:
+            same = fast_source_fingerprint(Path(key[0])) == facts["identity"]
+        except OSError:
+            same = False
+        if not same:
+            del cache[key]
+
+
 def _read_video(
-    root: Path, row: dict, ffprobe: str, problems: list[dict]
+    root: Path, row: dict, ffprobe: str, problems: list[dict], cache: dict[tuple, dict] | None
 ) -> tuple[dict[str, Any] | None, str]:
     """ffprobe's result for a file with one usable video stream, or None and the reason."""
     path = root / row["path"]
@@ -215,7 +254,7 @@ def _read_video(
         return None, trouble[1]
     info = None
     try:
-        info = probe(path, ffprobe)
+        info = _recall(cache, path, row)("probe", lambda: probe(path, ffprobe))
         video = primary(info)
         size = f"{video['width']}x{video['height']}" if "width" in video else "unknown"
         row["format"] = "/".join(
@@ -234,15 +273,24 @@ def _read_video(
 
 
 def _classify(
-    root: Path, rows: list[dict], ffprobe: str, problems: list[dict]
+    root: Path,
+    rows: list[dict],
+    ffprobe: str,
+    problems: list[dict],
+    cache: dict[tuple, dict] | None = None,
+    progress: Callable[[str, int, int], None] = lambda *_: None,
 ) -> dict[str, dict[str, Any]]:
     """Group every row; returns ffprobe's result for each readable video."""
     # Proxies are matched against readable clips, so every video is read before any is grouped.
-    read = {
-        row["path"]: _read_video(root, row, ffprobe, problems)
+    videos = [
+        row
         for row in rows
         if Path(row["path"]).suffix.lower() in EXTENSIONS and row["bytes"] and not row["_archive"]
-    }
+    ]
+    read = {}
+    for number, row in enumerate(videos):
+        progress("Reading videos", number, len(videos))
+        read[row["path"]] = _read_video(root, row, ffprobe, problems, cache)
     usable = [Path(name) for name, (info, _) in read.items() if info]
     clips: dict[tuple[Path, str], dict] = {}
     companions = []
@@ -316,14 +364,19 @@ def _choose(rows: list[dict], choices: dict[str, Any], found: dict[str, dict]) -
         )
 
 
-def _identify(root: Path, rows: list[dict], problems: list[dict]) -> None:
+def _identify(
+    root: Path, rows: list[dict], problems: list[dict], cache: dict[tuple, dict] | None
+) -> None:
     """Remember which data each chosen file held, so that a job can refuse a replacement."""
     from .progressive import fast_source_fingerprint
 
     for row in rows:
         if row["in_copy"]:
             try:
-                row["identity"] = fast_source_fingerprint(root / row["path"])
+                path = root / row["path"]
+                row["identity"] = _recall(cache, path, row)(
+                    "identity", lambda path=path: fast_source_fingerprint(path)
+                )
             except OSError as error:
                 detail = error.strerror or str(error)
                 problems.append({"path": row["path"], "problem": "unreadable", "detail": detail})
@@ -505,12 +558,16 @@ def preview_contents(
     fit_delivery: str | None = None,
     fit_position: tuple[float, float] | None = None,
     ffprobe: str = "ffprobe",
+    cache: dict[tuple, dict] | None = None,
+    progress: Callable[[str, int, int], None] = lambda *_: None,
 ) -> dict[str, Any]:
     """Every file under `source` with a suggested group, and what each storage choice would leave.
 
     `prefer` is the project's option, `group_choices` and `file_choices` its NAME=OPTION
     exceptions, and `presets` one preset per option (`choices.option_presets`). Without them
     the copy covers `copy_of`. The choices stay in the result until a job is created.
+    `cache` keeps what was read from unchanged files for the next call. `progress` gets a stage,
+    the files done and their total.
     `fit_reserve_bytes` also proposes one option per group that fits on `destination`.
     Ctrl+C returns what was seen so far with `status` "interrupted" and unknown totals.
     """
@@ -578,9 +635,10 @@ def preview_contents(
     interrupted = False
     try:
         _scan(root, rows, problems)
-        videos = _classify(root, rows, ffprobe, problems)
+        videos = _classify(root, rows, ffprobe, problems, cache, progress)
         eligible = {path.relative_to(root).as_posix() for path in candidates(root)}
-        for row in rows:
+        for number, row in enumerate(rows):
+            progress("Checking what can become smaller", number, len(rows))
             name = row["path"]
             if (
                 name in videos
@@ -589,14 +647,23 @@ def preview_contents(
                 and "same_data_as" not in row
             ):
                 found[name] = effects(
-                    root / name, row["bytes"], videos[name], presets, failed, ffprobe
+                    root / name,
+                    row["bytes"],
+                    videos[name],
+                    presets,
+                    failed,
+                    ffprobe,
+                    _recall(cache, root / name, row),
                 )
         if chosen:
             _choose(rows, choices, found)
-            _identify(root, rows, problems)
+            _identify(root, rows, problems, cache)
         _recheck(root, rows, problems)
     except KeyboardInterrupt:
         interrupted = True
+    if cache is not None and not interrupted:
+        for key in cache.keys() - {_cache_key(root / row["path"], row) for row in rows}:
+            del cache[key]
     complete = not interrupted and not problems
     if unknown := set(choices["files"]) - {row["path"] for row in rows}:
         if not interrupted:
@@ -656,7 +723,11 @@ def preview_contents(
         # Nothing saves these; creating a job from the same options does.
         "choices": choices if chosen else None,
         "chosen_but_kept": grouped_reasons(
-            [(row["bytes"], row["kept_because"]) for row in rows if row.get("kept_because")]
+            [
+                (0 if "same_data_as" in row else row["bytes"], row["kept_because"])
+                for row in rows
+                if row.get("kept_because")
+            ]
         ),
         "selection_id": fingerprint(
             {

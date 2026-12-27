@@ -5,6 +5,7 @@ checks say and never checks, approves or deletes a file. Money belongs to `owner
 """
 
 import json
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -48,7 +49,7 @@ TOTALS = {
 # Below this many copies made with one setting, its reports say nothing about the setting.
 MIN_COPIES = 5
 NOT_RECORDED = "not recorded"
-# Archive records hold no date, camera or footage format yet, so those groups are all "not recorded".
+# Older archive records hold no date, camera or footage format.
 GROUPS = {
     "client": "client",
     "archive_date": "archive date",
@@ -69,6 +70,20 @@ def _bytes(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def _labels(record: dict[str, Any]) -> dict[str, str]:
+    """The group names a record holds; a missing or invalid value gives none."""
+    found = {}
+    for name, field in (("camera", "camera"), ("footage_format", "footage_format")):
+        value = record.get(field)
+        if isinstance(value, str) and value.strip() and value.isprintable():
+            found[name] = value.strip()
+    try:
+        found["archive_date"] = datetime.fromisoformat(record["archived_at"]).strftime("%Y-%m")
+    except KeyError, TypeError, ValueError:
+        pass
+    return found
+
+
 def _read(folder: Path) -> dict[str, Any]:
     """One folder's manifest as rows by recorded source; raises when it cannot be trusted."""
     manifest = read_manifest(folder)
@@ -85,6 +100,7 @@ def _read(folder: Path) -> dict[str, Any]:
         settings = record.get("settings") or manifest.get("settings") or {}
         rows[record["source"]] = {
             "settings": settings,
+            "labels": _labels(record),
             "state": STATES[status],
             "source_hash": record["source_hash"],
             "source_bytes": _bytes(record.get("source_bytes")),
@@ -268,14 +284,15 @@ def overview(folders: list[Path], clients: dict[Path, str] | None = None) -> dic
                         "copies": {},
                         "accepted": False,
                         "settings": {},
-                        "client": set(),
-                        "drive_kind": set(),
+                        **{name: set() for name in GROUPS},
                     },
                 )
                 if snapshot["client"]:
                     item["client"].add(snapshot["client"])
                 if snapshot["drive"] != "unknown":
                     item["drive_kind"].add(snapshot["drive"])
+                for name, label in row.get("labels", {}).items():
+                    item[name].add(label)
                 item["state"] = max(item["state"], row["state"], key=ORDER.index)
                 if item["source_bytes"] is None:
                     item["source_bytes"] = row.get("source_bytes")

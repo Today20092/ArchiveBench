@@ -103,6 +103,9 @@ The model's estimate of the percentage reduction a test could deliver over the b
 **Check record**:
 A dated result of reading the files of a recovery folder. It never replaces a stored hash.
 
+**Copy name**:
+The person's own label for one copy of an archive, such as "Drive B". It says nothing about whether copies are independent.
+
 **Restore rehearsal**:
 A hash-checked copy of chosen archived files into a new folder. It restores the copy, not the original.
 

@@ -26,10 +26,18 @@ Reports are in `problem-reports.json` in the archive folder, apart from the mani
 
 Each report holds the clip's recorded output hash, source hash and settings from the manifest, and whether the copy matched, had changed or was missing when you reported it. `correct` and `retract` add a new state and keep the earlier ones. To change the kind, retract and add again.
 
+## Recovery folders
+
+[`recovery export`](archiving.md#check-a-moved-archive) copies the reports about its files into `problem-reports.json` in the recovery folder, matched by hash. The copy has the reason, attribution, time and dates, but no notes, labels or settings; those stay beside the archive. `archivebench problem list --output RECOVERY_FOLDER` reads it. It is a copy from the day of the export. A damaged report file stops the export.
+
+## Warnings on later projects
+
+Import the archive folder into a client's [evidence index](evidence-index.md). [`suggest`](suggestions.md#problem-reports) then warns when it lists the same or a similar setting for that client.
+
 `list` counts clips, not reports: several standing reports on one clip count once. Retracted reports do not count. A clip with no report is unknown, not good.
 
 ## Not covered
 
-- No warning appears when you start a similar project later.
+- No earlier test is scheduled for a reported setting; the only effect is the warning in `suggest`.
 - ArchiveBench does not keep a private reference section of the footage.
-- The Web UI has no report action, and recovery bundles hold no reports.
+- The Web UI has no report action.
