@@ -1001,6 +1001,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--record", action="store_true", help="Add a dated record to the recovery folder"
     )
     state.add_argument("--next-review", metavar="YYYY-MM-DD", help="With --record: check again by")
+    state.add_argument(
+        "--decode", action="store_true", help="Also decode every archived file with FFmpeg"
+    )
+    state.add_argument("--copy", metavar="NAME", help='Your own name for this copy, e.g. "Drive B"')
     rehearsal = actions.add_parser(
         "rehearse", help="Copy chosen files to a new folder and check their hashes there"
     )
@@ -1631,7 +1635,14 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             elif args.operation == "check":
                 result = archive_recovery.recheck(args.bundle, args.archive)
             elif args.operation == "health":
-                result = health.check(args.bundle, args.archive, args.record, args.next_review)
+                result = health.check(
+                    args.bundle,
+                    args.archive,
+                    args.record,
+                    args.next_review,
+                    args.decode,
+                    args.copy,
+                )
             elif args.operation == "rehearse":
                 result = health.rehearse(args.bundle, args.archive, args.target, args.file)
             else:

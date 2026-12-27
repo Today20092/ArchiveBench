@@ -11,6 +11,7 @@ from typing import Any
 from collections.abc import Callable
 
 from . import timing
+from .budget import capture
 from .core import (
     crop,
     color_args,
@@ -459,7 +460,14 @@ def verify_archive(
             raise ValueError("Archive frame count mismatch")
     elif count(output) != count(source):
         raise ValueError("Archive frame count mismatch")
-    run(
+    decode(output, ffmpeg)
+
+
+def decode(path: Path, ffmpeg: str) -> str:
+    """Decode the first video stream and all audio to nowhere. Raises when FFmpeg fails;
+    returns the errors it printed and passed over.
+    """
+    process = capture(
         [
             ffmpeg,
             "-v",
@@ -467,7 +475,7 @@ def verify_archive(
             "-xerror",
             "-nostdin",
             "-i",
-            str(output),
+            str(path),
             "-map",
             "0:v:0",
             "-map",
@@ -478,6 +486,9 @@ def verify_archive(
         ],
         86400,
     )
+    if process.returncode:
+        raise RuntimeError(process.stderr[-3000:] or "Command failed: ffmpeg")
+    return process.stderr
 
 
 def check_unfinished(output: Path, recorded: str) -> None:
