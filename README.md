@@ -156,7 +156,7 @@ These commands only read your files. They change nothing.
 | Will a smaller picture leave room to crop? | [`archivebench reframe`](docs/reframe.md) |
 | What fits in the space I have? | [`archivebench contents --fit-reserve-bytes`](docs/project-contents.md) |
 | Is it cheaper to keep originals or replace them? | [`archivebench ownership`](docs/ownership-costs.md) |
-| Which defects did the encode add? | [`archivebench defects`](docs/added-defects.md) |
+| Which defects did the encode add? | [`archivebench defects`](docs/added-defects.md), with `--views` for side-by-side pictures |
 | How much does the encode differ under my LUT? | [`archivebench look`](docs/look-check.md) |
 
 ### Look after finished archives
