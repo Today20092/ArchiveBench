@@ -21,6 +21,7 @@ def run(scores=(90, 95, 96), *, seconds=(10,)):
     return {
         "config": {"strategy": "fixed", "samples": [{} for _ in samples]},
         "samples": samples,
+        "skipped": [],
         "trials": [
             {
                 "sample": sample["id"],
