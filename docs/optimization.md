@@ -32,6 +32,8 @@ These are example tuning choices. A score says little about a particular edit or
 
 ArchiveBench compares complete settings within each format. A setting drops off the **3D Pareto frontier** if another matches or improves all three measures and improves at least one. The measures are higher weakest VMAF, fewer video bytes and less encoding time. Exact ties remain.
 
+An upgrade may leave some settings scored on fewer frames. ArchiveBench uses the finest available sampling shared across all tuning sections of a setting. At that sampling rate it uses the largest group scored by the same backend. Scores with an unrecorded backend stay separate. The report and CLI show how many complete settings were left out. The blind test and quality slider also require consistent scoring.
+
 Each chart then keeps only scores that improve as its own cost increases. Time and storage can have different **knees**. Each curve scales both axes from 0 to 1. The knee is the point farthest above the line between the endpoints, measured by `(scaled score − scaled cost) / √2`. It needs at least three points, a distance above 0.01 and no other point within 0.01 of that distance.
 
 In the example, the time knee is 90 seconds before the floor removes two points. At 93, the remaining curve bends at 120 seconds. Your fastest acceptable choice can still be 90 seconds.

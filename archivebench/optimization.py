@@ -120,6 +120,45 @@ def _floor(config: Row, requested: float | None) -> float:
     return max(required or 0, requested or 0)
 
 
+def matched_scoring(rows: list[Row], config: Row) -> tuple[list[Row], str]:
+    """Pick a common VMAF measurement protocol before applying any quality or holdout gate."""
+    # The original target-tuning runner used a fixed cadence without recording it per trial.
+    legacy_quick = config.get("mode") == "quick" and config.get("strategy") not in (
+        "fixed",
+        "progressive",
+    )
+    complete = [row for row in rows if row.get("complete", True)]
+    if not complete:
+        return [], ""
+    groups: dict[tuple[int, str], list[Row]] = {}
+    for row in complete:
+        signature = None
+        for trial in row.get("trials", [row]):
+            step = trial.get("subsample", 2 if legacy_quick else 1)
+            backend = trial.get("scoring_backend")
+            if type(step) is not int or step < 1 or backend not in (None, "libvmaf", "libvmaf_cuda"):
+                break
+            current = (step, backend or "unrecorded")
+            if signature and current != signature:
+                break
+            signature = current
+        else:
+            if signature:
+                groups.setdefault(signature, []).append(row)
+    if not groups:
+        return [], "No complete setting has consistent VMAF scoring across tuning sections."
+    # Prefer the finest sampling, then the largest matching set. Never break ties by score.
+    selected = min(groups, key=lambda key: (key[0], -len(groups[key]), key[1]))
+    matched = groups[selected]
+    step, backend = selected
+    frequency = "every frame" if step == 1 else f"one frame every {step} frames"
+    note = f"VMAF on {frequency}. Scoring backend {backend}."
+    if omitted := len(complete) - len(matched):
+        noun = "setting" if omitted == 1 else "settings"
+        note += f" Excluded {omitted} complete {noun} with different or inconsistent scoring."
+    return matched, note
+
+
 def _eligible(rows: list[Row], floor: float) -> list[Row]:
     from .progressive import _target_status
 
@@ -302,14 +341,17 @@ def storage_summary(
             "reason": "Mixed formats.",
             "summary": "Compare each format separately to find a storage bend.",
         }
-    eligible = _eligible([{"variant": "legacy", "effort": "balanced", **r} for r in rows], floor)
+    matched, note = matched_scoring(rows, config)
+    eligible = _eligible([{"variant": "legacy", "effort": "balanced", **r} for r in matched], floor)
     domain = "Measured tuning"
     if floor:
         domain += f" (floor {floor:g} VMAF)"
     curve = _curve(eligible, "bytes", domain)
-    if all(r["evidence_status"] in ("measured", "measured starting point") for r in eligible):
-        return curve
-    return _checked_curve(curve)
+    if any(r["evidence_status"] not in ("measured", "measured starting point") for r in eligible):
+        curve = _checked_curve(curve)
+    if note:
+        curve["summary"] += f" {note}"
+    return curve
 
 
 def nondominated(rows: list[Row]) -> list[Row]:
@@ -320,6 +362,8 @@ def nondominated(rows: list[Row]) -> list[Row]:
         if not any(
             other["variant"] == row["variant"]
             and other.get("sample") == row.get("sample")
+            and other.get("subsample", 1) == row.get("subsample", 1)
+            and other.get("scoring_backend") == row.get("scoring_backend")
             and other["bytes"] <= row["bytes"]
             and other["encode_seconds"] <= row["encode_seconds"]
             and other["vmaf"] >= row["vmaf"]
@@ -504,10 +548,12 @@ def analyze(
     if not groups:
         groups["legacy"] = []
     variants = {}
+    scoring_notes = {}
     for variant, rows in groups.items():
         if not isinstance(variant, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", variant):
             raise ValueError("Invalid format id")
-        eligible = _eligible(rows, floor)
+        matched, scoring_notes[variant] = matched_scoring(rows, config)
+        eligible = _eligible(matched, floor)
         reason = "No complete tuning measurements meet the quality floor."
         if frozen:
             reason = "The frozen setting is missing, incomplete or below the quality floor."
@@ -543,6 +589,7 @@ def analyze(
         ),
         "frozen": frozen,
         "variants": variants,
+        "scoring_notes": scoring_notes,
         "uncertainty": {
             "method": "Paired median change across sources, exact two-sided sign intervals (at least 95%).",
             "units": "Weakest tuning VMAF within each source, encoding hours and video GiB per source hour.",
@@ -559,6 +606,8 @@ def describe(analysis: Row) -> str:
     if analysis["frozen"]:
         lines.append("Only the frozen selection can qualify.")
     for variant, domains in analysis["variants"].items():
+        if note := analysis.get("scoring_notes", {}).get(variant):
+            lines.append(f"{variant} · {note}")
         for key, title in (("exploration", "Exploration only"), ("validated", "Validated")):
             domain = domains[key]
             choices = domain["choices"]

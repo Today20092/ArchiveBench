@@ -160,6 +160,16 @@ def test_progressive_scout_upgrade_refine_and_pack_library(tmp_path, monkeypatch
     assert scout["preset_pack"]["slots"]
     assert any(e["type"] == "done" for e in events)
 
+    # An identical, verified reference can hit the cross-run cache. The scorer
+    # and sampling cadence must survive as well as the actual measurement.
+    other = tmp_path / "replay"
+    shutil.copytree(run_dir / "sample-1", other / "sample-1")
+    replay = run_progressive(base_cfg, other, cache_dir=cache_dir)
+    for before, after in zip(scout["trials"], replay["trials"], strict=True):
+        assert after["cache_hit"] == "cache"
+        for field in ("quality", "vmaf", "scoring_backend", "subsample"):
+            assert before[field] == after[field]
+
     # Upgrade to quick in the same directory: anchors reused from cache/run!
     quick = run_progressive({**base_cfg, "depth": "quick"}, run_dir, cache_dir=cache_dir)
     assert quick["status"] == "completed"
@@ -583,7 +593,9 @@ def synthetic_thorough(tmp_path, monkeypatch):
     return config
 
 
-@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError, KeyError, TypeError, ZeroDivisionError])
+@pytest.mark.parametrize(
+    "error", [KeyboardInterrupt, RuntimeError, KeyError, TypeError, ZeroDivisionError]
+)
 def test_interrupted_run_preserves_last_checkpoint_and_identity(
     tmp_path, synthetic_thorough, error
 ):

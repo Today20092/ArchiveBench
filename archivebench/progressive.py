@@ -29,7 +29,7 @@ from .formats import VARIANT_PRESETS, format_variants, output_video
 from .hardware import availability, inventory, probe_encode
 from .hardware_limits import check_capability
 from .locks import locked
-from .optimization import nondominated, storage_summary
+from .optimization import matched_scoring, nondominated, storage_summary
 from .presets import make_preset, resolve_settings
 from .scoring import (
     detect_scoring_backends,
@@ -1000,9 +1000,12 @@ def _select_pack_slots(
     rows: list[dict[str, Any]],
     *,
     quality_floor: float | None = None,
+    screening: bool = False,
 ) -> list[dict[str, Any]]:
     complete_rows = [r for r in rows if r["complete"]]
     pool = complete_rows if complete_rows else rows
+    if complete_rows and not screening:
+        pool, _ = matched_scoring(complete_rows, result.get("config", {}))
     if not pool:
         return []
     slots: list[dict[str, Any]] = []
@@ -1449,6 +1452,7 @@ def _measure_trial(
                 "subsample": cached.get("subsample", subsample),
                 "preview": cached.get("preview", ""),
                 "cache_hit": "cache",
+                "scoring_backend": cached.get("scoring_backend"),
                 "vmaf": cached["vmaf"],
                 "vmaf_p5": cached["vmaf_p5"],
                 "ssim": cached.get("ssim"),
@@ -2448,9 +2452,19 @@ def run_progressive(
                     } - attempted
                     if not sparse:
                         break
-                    pack = build_preset_pack(result, quality_floor=saved_floor(result))
+                    # Old sparse scores may nominate an encode for rescoring. The
+                    # public pack only compares settings with matched scoring.
+                    groups: dict[str, list[dict[str, Any]]] = {}
+                    for row in aggregate_configs(result):
+                        groups.setdefault(row["variant"], []).append(row)
+                    screening = {
+                        lane: _select_pack_slots(
+                            result, rows, quality_floor=saved_floor(result), screening=True
+                        )
+                        for lane, rows in groups.items()
+                    }
                     needed = sparse.intersection(
-                        _config_key(c) for c in _validation_candidates(pack)
+                        _config_key(c) for c in _validation_candidates({"variants": screening})
                     )
                     if not needed:
                         break
@@ -2723,13 +2737,7 @@ def run_progressive(
                 }
             )
             return result
-        except (
-            ValueError,
-            RuntimeError,
-            OSError,
-            subprocess.TimeoutExpired,
-            KeyboardInterrupt,
-        ) as error:
+        except (Exception, KeyboardInterrupt) as error:
             result["status"] = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
             if published:
                 # Retain only the last coherent measurements. An early identity mismatch

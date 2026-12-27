@@ -17,6 +17,7 @@ from typing import Any
 from . import core
 from .locks import locked
 from .encoders import SPECS, available_efforts
+from .optimization import matched_scoring
 from .progressive import (
     aggregate_configs,
     build_preset_pack,
@@ -190,9 +191,14 @@ def _slider_stops(result: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str
     # One output format only, so the slider changes the compression and nothing else.
     variants = [row["variant"] for row in rows]
     variant = "match-source" if "match-source" in variants else statistics.mode(variants)
+    matched, note = matched_scoring(
+        [r for r in rows if r["variant"] == variant], result.get("config", {})
+    )
+    if not matched:
+        raise ValueError(note)
     frontier: list[dict[str, Any]] = []
     for row in sorted(
-        (r for r in rows if r["variant"] == variant),
+        matched,
         key=lambda r: (r["video_bytes_per_second"], -r["vmaf"]),
     ):
         if not frontier or row["vmaf"] > frontier[-1]["vmaf"]:
@@ -289,7 +295,13 @@ def prepare_eye_calibration(run_dir: Path, *, seconds: float = 300.0) -> dict[st
         raise ValueError("Sample reference clip missing or modified")
     trials = [next(t for t in row["trials"] if t["sample"] == sample["id"]) for row in rows]
 
-    identity = json.dumps(["slider-1", reference_sha, *(t["sha256"] for t in trials)])
+    identity = json.dumps(
+        [
+            "slider-2",
+            reference_sha,
+            [(t["sha256"], t["vmaf"], t.get("subsample"), t.get("scoring_backend")) for t in trials],
+        ]
+    )
     session_id = hashlib.sha256(identity.encode()).hexdigest()[:12]
     session_dir = root / "calibration" / session_id
     session_path = session_dir / "stops.json"
