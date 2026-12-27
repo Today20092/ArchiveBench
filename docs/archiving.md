@@ -86,7 +86,7 @@ Optional `--exceptions exceptions.json` on `job create` accepts a JSON list:
 Paths identify exact eligible files relative to the source root; traversal, duplicates and
 unmatched exceptions are rejected. Stronger settings preserve the same encoder/video/retention
 policy and request higher quality. To give some files fewer pixels than others, [choose per group or
-file](project-contents.md#choose-what-changes); such a job records `other-resolution` exceptions. Overrides are explicit, never selected automatically.
+file](project-contents.md#choose-what-changes); such a job records `other-resolution` exceptions, which need the exact file name, including upper and lower case. Overrides are explicit, never selected automatically.
 Create another job with another source/output pair to reuse the same preset for a second project.
 Each output has its own `archive-manifest.json`. Resume checks the job snapshot, source hashes,
 completed output hashes and settings. Keep-original files are excluded from encoding and cleanup;

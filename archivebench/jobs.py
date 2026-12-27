@@ -647,6 +647,11 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
             continue
         relative = path.relative_to(source).as_posix()
         item = exceptions.get(relative.casefold(), {})
+        if item.get("action") == "other-resolution" and relative_path(item["path"]) != relative:
+            raise ValueError(
+                f"Exception path {item['path']!r} is not the exact name of {relative!r}; "
+                "create a new job with the exact name"
+            )
         if item:
             used.add(relative.casefold())
         settings = resolve_settings(item.get("preset", job["preset"]))

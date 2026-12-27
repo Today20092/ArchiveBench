@@ -404,7 +404,6 @@ def shell_join(words: list[str]) -> str:
     if os.name != "nt":
         return shlex.join(words)
     # PowerShell also ends a quoted text at a curly quote, and splits a bare -option at a dot.
-    # shortcut: Windows PowerShell 5.1 drops double quotes in arguments; PowerShell 7 keeps them.
     return " ".join(
         word
         if re.fullmatch(r"-[\w=-]+|[\w/:.][\w/:.=-]*", word, re.ASCII)
@@ -1409,8 +1408,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         raise KeyboardInterrupt
                     if args.preview_id and args.preview_id != preview["selection_id"]:
                         raise ValueError(
-                            "The chosen files changed since the preview; run archivebench contents "
-                            "again, check the files and use its new command"
+                            "The chosen files or their settings changed since the preview; run "
+                            "archivebench contents again, check it and use its new command"
                         )
                     main, files, others = job_parts(preview, inputs["presets"])
                     seen = {row["path"]: row.get("identity") for row in preview["files"]}
@@ -1623,6 +1622,11 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 )
         elif args.command == "contents":
             require_sources([args.source])
+            if os.name == "nt" and any('"' in word for word in sys.argv):
+                raise ValueError(
+                    "Write the note or device without a double quote: Windows PowerShell 5.1 "
+                    "would drop it from the printed command and change your record"
+                )
             contents = preview_contents(
                 args.source,
                 copy_gb=args.copy_gb,

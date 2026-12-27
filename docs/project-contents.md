@@ -86,7 +86,7 @@ archivebench job create PROJECT.json --source PROJECT --output E:/Archive `
 archivebench job inspect PROJECT.json
 ```
 
-If the chosen files changed since the preview, for example because a new clip joined a chosen group, `--preview-id` stops the command. Look at the preview again and use its new command.
+If the chosen files or their settings changed since the preview, `--preview-id` stops the command. Examples are a new clip in a chosen group, an edited preset file or another `--audio` option. Look at the preview again and use its new command.
 
 The job stores the choices, the exact files and each preset it uses. It encodes nothing and approves no deletion. `job inspect` then tests one frame of each file, so it can keep more files unchanged than the preview.
 
@@ -130,6 +130,8 @@ archivebench contents PROJECT --device "Living-room TV" `
 Use the `CODEC/PIXEL_FORMAT/CONTAINER/WIDTHxHEIGHT` names from the output, with `=plays` or `=fails`. The result covers only that device, format and size. For the same format at another size, the output says what you saw and that this size is not checked. A job you create with choices stores it as your report, not as a test by ArchiveBench.
 
 If you report that a format fails, files that would get this format stay unchanged, and the output says why. With `--use store` they can still be archived.
+
+On Windows, do not use a double quote (`"`) in the device name or the note. Windows PowerShell 5.1 drops it from the printed command, so `contents` refuses it.
 
 With `--use edit` or `unknown`, the output also shows known limits of video editors.
 

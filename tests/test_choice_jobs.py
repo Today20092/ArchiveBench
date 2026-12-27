@@ -278,3 +278,58 @@ def test_kept_facts_say_when_file_details_are_not_checked():
     old = kept_facts({**preset()["settings"], "version": 1})["metadata"]
     assert current.endswith("copied and checked")
     assert old.endswith("copied, but settings of version 1 do not check them")
+
+
+@ffmpeg
+@pytest.mark.parametrize("changed", ["--preset", "--fewer-pixels", "policy"])
+def test_printed_command_refuses_other_settings(tmp_path, monkeypatch, capsys, changed):
+    source = tmp_path / "project"
+    clip(source / "a.mkv")
+    clip(source / "b.mkv")
+    files = {"--preset": tmp_path / "same.json", "--fewer-pixels": tmp_path / "fewer.json"}
+    video = {"measured": False, "encoder": "libx264"}
+    save(files["--preset"], preset(**video, quality=30))
+    save(files["--fewer-pixels"], preset(**video, quality=30, resolution="1080p"))
+    flags = [word for flag, path in files.items() for word in (flag, str(path))]
+    flags += ["--pick=a.mkv=smaller", "--pick=b.mkv=fewer-pixels"]
+    shown = json.loads(command(monkeypatch, capsys, "--json", "contents", str(source), *flags))
+    create = ["--json", "job", "create", str(tmp_path / "job.json"), "--source", str(source)]
+    create += ["--output", str(tmp_path / "out"), *flags, "--preview-id", shown["selection_id"]]
+    if changed == "--preset":
+        save(files[changed], preset(**video, quality=20))
+    elif changed == "--fewer-pixels":
+        save(files[changed], preset(**video, quality=30, resolution="720p"))
+    else:
+        create += ["--audio", "none"]
+    with pytest.raises(SystemExit):
+        command(monkeypatch, capsys, *create)
+    assert "or their settings changed since the preview" in capsys.readouterr().err
+    assert not (tmp_path / "job.json").exists()
+
+
+def test_other_resolution_exception_needs_the_exact_name(tmp_path, monkeypatch):
+    source = tmp_path / "project"
+    source.mkdir()
+    (source / "take.mkv").write_bytes(b"x")
+    monkeypatch.setattr(jobs, "probe", lambda *_: {})
+    fewer, stronger = preset(resolution="720p"), preset(quality=20)
+
+    def inspect(action, document):
+        exception = {"path": "Take.mkv", "action": action, "preset": document}
+        job = create_job(source, tmp_path / "out", preset(), [exception])
+        return inspect_job(job, hardware={}, alternatives=[])["files"][0]["exception"]
+
+    with pytest.raises(ValueError, match="'Take.mkv'.*'take.mkv'"):
+        inspect("other-resolution", fewer)
+    # The older actions keep their rule; #102 owns the general letter-case question.
+    monkeypatch.setattr(jobs, "stream_gaps", lambda *_: ["not tested here"])
+    monkeypatch.setattr("archivebench.acceptance.preservation_gaps", lambda *_: ["not tested"])
+    assert inspect("stronger-setting", stronger) == "stronger-setting"
+    assert inspect("keep-original", None) == "keep-original"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="PowerShell 5.1 limit")
+def test_double_quote_is_refused_before_a_command_is_printed(tmp_path, monkeypatch, capsys):
+    with pytest.raises(SystemExit):
+        command(monkeypatch, capsys, "contents", str(tmp_path), "--device", 'My 55" TV')
+    assert "double quote" in capsys.readouterr().err

@@ -642,7 +642,11 @@ def preview_contents(
             [(row["bytes"], row["kept_because"]) for row in rows if row.get("kept_because")]
         ),
         "selection_id": fingerprint(
-            sorted([row["path"], row["choice"], row.get("identity")] for row in copied)
+            {
+                "files": sorted([r["path"], r["choice"], r.get("identity")] for r in copied),
+                # The same presets that `job_parts` puts into the job.
+                "settings": {r["choice"]: presets[r["choice"]]["settings"] for r in copied},
+            }
         )[:16]
         if chosen
         else None,
