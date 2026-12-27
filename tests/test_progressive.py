@@ -647,6 +647,27 @@ def cached_run(monkeypatch, synthetic_thorough, tmp_path):
     return run, inputs
 
 
+@pytest.mark.parametrize("change", ["finished", "missing", "unchanged"])
+def test_resume_rechecks_displayed_checkpoint_under_writer_lock(cached_run, tmp_path, change):
+    run, inputs = cached_run
+    first = run("quick")
+    path = tmp_path / "a/results.json"
+    first["status"] = "interrupted"
+    checkpoint = progressive.core.fingerprint(first)
+    if change == "unchanged":
+        progressive.core.save(path, first)
+        assert run("quick", expected_checkpoint=checkpoint)["status"] == "completed"
+        return
+    if change == "missing":
+        path.unlink()
+    before = path.read_bytes() if path.is_file() else None
+    inputs["encodes"].clear()
+    with pytest.raises(ValueError, match="checkpoint changed"):
+        run("quick", expected_checkpoint=checkpoint)
+    assert not inputs["encodes"]
+    assert (path.read_bytes() if path.is_file() else None) == before
+
+
 @pytest.mark.parametrize("same_folder", [False, True])
 @pytest.mark.parametrize(
     "first, second", [("standard", "quick"), ("thorough", "standard"), ("quick", "standard")]

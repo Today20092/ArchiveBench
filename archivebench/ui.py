@@ -769,7 +769,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         raise ValueError(
                             "This checkpoint changed or cannot resume. Reload the results."
                         )
-                    self._launch_bench(cfg, root)
+                    self._launch_bench(cfg, root, checkpoint=body["checkpoint"])
                 return
 
             if path == "/api/bench/stop":
@@ -1354,7 +1354,9 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     state.last_result = None
                 self._launch_bench(cfg, run_dir)
 
-        def _launch_bench(self, cfg: dict[str, Any], run_dir: Path) -> None:
+        def _launch_bench(
+            self, cfg: dict[str, Any], run_dir: Path, *, checkpoint: str | None = None
+        ) -> None:
             # The caller holds state.lock from the eligibility checks through worker startup.
             run_id = state.register_run(run_dir)
             state.active_run_id = run_id
@@ -1373,6 +1375,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         run_dir,
                         on_event=on_event,
                         stop_requested=state.bench_stop.is_set,
+                        expected_checkpoint=checkpoint,
                     )
                     event = {
                         "type": "bench_finished",

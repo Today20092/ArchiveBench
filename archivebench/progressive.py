@@ -1741,6 +1741,7 @@ def run_progressive(
     on_event: Callable[[dict[str, Any]], None] | None = None,
     stop_requested: Callable[[], bool] | None = None,
     cache_dir: Path | None = None,
+    expected_checkpoint: str | None = None,
 ) -> dict[str, Any]:
     """Run or upgrade a progressive benchmark inside one reusable output directory."""
     started = time.monotonic()
@@ -1820,6 +1821,14 @@ def run_progressive(
         work_end = validation_end
         result_path = output / "results.json"
         progress_path = output / "progress.json"
+        existing_result = (
+            json.loads(result_path.read_bytes()) if result_path.is_file() else None
+        )
+        # Another process can finish between a Resume click and this writer lock.
+        if expected_checkpoint is not None and (
+            existing_result is None or core.fingerprint(existing_result) != expected_checkpoint
+        ):
+            raise ValueError("This checkpoint changed. Reload the results before resuming.")
         ffmpeg = config.get("ffmpeg", "ffmpeg")
         ffprobe = config.get("ffprobe", "ffprobe")
 
@@ -1884,8 +1893,7 @@ def run_progressive(
         search_config = {k: normalized_config.get(k) for k in search_keys}
         result: dict[str, Any]
         prior_holdouts: dict[str, dict[str, Any]] = {}
-        if result_path.exists():
-            existing_result = json.loads(result_path.read_text(encoding="utf-8"))
+        if existing_result is not None:
             previous = existing_result.get("config", {})
             if previous.get("goal") or config.get("goal"):
                 if any(previous.get(k) != value for k, value in search_config.items()):

@@ -567,7 +567,7 @@ def checkpoint_server(live_server, monkeypatch):
     resumed = []
 
     def resume(config, output, **kwargs):
-        resumed.append((output, config))
+        resumed.append((output, config, kwargs.get("expected_checkpoint")))
         return {"strategy": "progressive", "status": "interrupted", "config": config, "trials": []}
 
     monkeypatch.setattr(ui, "run_progressive", resume)
@@ -649,7 +649,7 @@ def test_running_checkpoint_is_read_only_until_resumed(checkpoint_server, monkey
     assert check("same output folder") == checkpoint
     assert post("bench/resume", checkpoint=checkpoint)[0] == 202
     state.bench_thread.join(5)
-    assert resumed.pop() == (root, result["config"])
+    assert resumed.pop() == (root, result["config"], checkpoint)
     assert post("bench/upgrade", depth="quick")[0] == 202
     state.bench_thread.join(5)
     assert resumed.pop()[0] == root
@@ -714,7 +714,7 @@ def test_resume_uses_exact_saved_controls_and_active_formats(checkpoint_server):
         status, reply = post("bench/resume", checkpoint=checkpoint)
         assert status == 202 and reply["run_id"] == state.active_run_id
         state.bench_thread.join(5)
-        assert resumed.pop() == (root, expected)
+        assert resumed.pop() == (root, expected, checkpoint)
         assert json.loads(path.read_text()) == result
 
 
