@@ -3,26 +3,37 @@ import pytest
 from archivebench.core import inspect_source, reference_sha, run, sample_reference
 
 
-def test_container_color_declaration_survives_without_changing_reference_pixels(tmp_path):
+@pytest.mark.parametrize("pix_fmt", ["yuv420p", "yuv420p10le"])
+def test_container_color_declaration_survives_without_changing_reference_pixels(
+    tmp_path, monkeypatch, pix_fmt
+):
     from archivebench.core import encode_args, primary, probe, validate_output
 
     source = tmp_path / "untagged.mkv"
     run(
         ["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i"]
-        + ["testsrc2=size=160x120:rate=10", "-t", "1", "-c:v", "ffv1", str(source)]
+        + [f"testsrc2=size=160x120:rate=10,format={pix_fmt}", "-t", "1"]
+        + ["-c:v", "ffv1", str(source)]
     )
     video = inspect_source(source, 0, 1, "ffprobe")
     # Model a container that declares Rec.709 when the decoded frames carry no tags.
     tags = dict(color_primaries="bt709", color_space="bt709", color_transfer="bt709")
     video.update(tags)
-    reference = sample_reference(tmp_path / "sample", source, 0, video, "ffmpeg", 60)
-    stored = primary(probe(reference))
-    assert all(stored.get(key) == value for key, value in tags.items())
 
     def pixels(path):
         return run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "hash", "-"])
 
-    assert pixels(source) == pixels(reference)
+    original = pixels(source)
+    for codec in ("h264", "ffv1"):
+        if codec == "ffv1":
+            monkeypatch.setattr("archivebench.scoring.x264_lossless_pix_fmts", lambda _: set())
+        directory = tmp_path / codec
+        reference = sample_reference(directory, source, 0, video, "ffmpeg", 60)
+        stored = primary(probe(reference))
+        assert stored["codec_name"] == codec and stored["pix_fmt"] == pix_fmt
+        assert all(stored.get(key) == value for key, value in tags.items())
+        assert original == pixels(reference)
+        assert sample_reference(directory, source, 0, video, "ffmpeg", 60) == reference
     for encoder in ("libx264", "libx265"):
         output = tmp_path / f"{encoder}.mkv"
         run(encode_args("ffmpeg", source, 0, 10, output, encoder, 24, video["pix_fmt"], video))
@@ -35,6 +46,23 @@ def test_container_color_declaration_survives_without_changing_reference_pixels(
                 video["pix_fmt"],
                 "ffprobe",
             )
+
+
+def test_rec709_legacy_reference_is_readable_but_cannot_seed_new_scores(tmp_path):
+    from archivebench import core
+
+    directory = tmp_path / "sample"
+    directory.mkdir()
+    clip = directory / "reference.mkv"
+    clip.write_bytes(b"intact")
+    sha = core.digest(clip)
+    core.save(clip.with_suffix(".json"), {"sha256": sha})
+    video = dict(color_primaries="bt709", color_space="bt709", color_transfer="bt709")
+    assert reference_sha(clip) == sha
+    with pytest.raises(ValueError, match="new output folder"):
+        sample_reference(directory, tmp_path / "source", 0, video, "ffmpeg", 5)
+    video.pop("color_transfer")
+    assert sample_reference(directory, tmp_path / "source", 0, video, "ffmpeg", 5) == clip
 
 
 def test_sample_reference_is_made_once_and_rejected_after_tampering(tmp_path):

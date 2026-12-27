@@ -647,6 +647,42 @@ def cached_run(monkeypatch, synthetic_thorough, tmp_path):
     return run, inputs
 
 
+def test_rec709_legacy_resume_keeps_scores_readable_and_requires_new_folder(cached_run, tmp_path):
+    run, inputs = cached_run
+    first = run("quick")
+    path = tmp_path / "a/results.json"
+    first.pop("rec709_policy", None)
+    first["samples"][0]["video"].update(
+        color_primaries="bt709", color_space="bt709", color_transfer="bt709"
+    )
+    progressive.core.save(path, first)
+    before = path.read_bytes()
+    inputs["encodes"].clear()
+    with pytest.raises(ValueError, match="new output folder"):
+        run("quick")
+    assert path.read_bytes() == before
+    assert not inputs["encodes"]
+
+
+def test_rec709_cache_distinguishes_signal_policy_even_for_identical_reference_bytes(
+    cached_run, monkeypatch
+):
+    run, inputs = cached_run
+    run("quick")
+    inputs["encodes"].clear()
+    tags = dict(color_primaries="bt709", color_space="bt709", color_transfer="bt709")
+    original = progressive.core.inspect_source
+    output = progressive.output_video
+    monkeypatch.setattr(progressive.core, "inspect_source", lambda *a: {**original(*a), **tags})
+    monkeypatch.setattr(progressive, "output_video", lambda *a: {**output(*a), **tags})
+    run("quick", folder="b")
+    assert inputs["encodes"]
+    inputs["encodes"].clear()
+    run("quick", folder="b")
+    run("quick", folder="c")
+    assert not inputs["encodes"]
+
+
 @pytest.mark.parametrize("change", ["finished", "missing", "unchanged"])
 def test_resume_rechecks_displayed_checkpoint_under_writer_lock(cached_run, tmp_path, change):
     run, inputs = cached_run
