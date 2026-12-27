@@ -682,6 +682,156 @@ def test_goal_requires_fresh_room_before_any_trial(synthetic_thorough, tmp_path,
         run_progressive(cfg, tmp_path / "too-short")
 
 
+def test_bayesian_cli_seeds_from_tuning_only_and_freezes_before_validation(
+    tmp_path, synthetic_thorough, monkeypatch, capsys
+):
+    from archivebench.formats import output_video
+    from archivebench.report import public_result
+
+    cfg = synthetic_thorough
+    source = cfg["samples"][0]
+    video = dict(
+        codec_name="h264",
+        width=320,
+        height=240,
+        pix_fmt="yuv420p",
+        fps="24",
+        frames=120,
+        duration=30,
+        tags={"model": "Test camera"},
+    )
+    monkeypatch.setattr(progressive, "output_video", output_video)
+    monkeypatch.setattr(progressive.core, "inspect_source", lambda *a: video)
+    monkeypatch.setattr(
+        progressive, "suggest_scenes", lambda *a, **kw: [{**source, "label": "Sample"}]
+    )
+    previous = tmp_path / "private-prior"
+    previous.mkdir()
+    trial = dict(
+        sample="sample-1",
+        stage="tuning",
+        encoder="libx264",
+        effort="balanced",
+        variant="prior",
+        subsample=1,
+        bytes=1000,
+        encode_seconds=1,
+        pixel_format="yuv420p",
+        width=320,
+        height=240,
+    )
+    prior: dict = dict(
+        strategy="progressive",
+        environment="fixture",
+        tools="fixture",
+        skipped=[],
+        config=dict(
+            samples=[{"path": "secret-source"}],
+            variants=[{"id": "prior", "pixel_format": "source"}],
+        ),
+        samples=[{"id": "sample-1", "video": video, "seconds": 5}],
+        trials=[
+            {**trial, "quality": 20, "vmaf": 97},
+            {**trial, "quality": 28, "vmaf": 89},
+            {**trial, "quality": 21, "vmaf": 99, "stage": "validation", "bytes": 1},
+            {**trial, "quality": 22, "vmaf": 99, "subsample": 4, "bytes": 1},
+        ],
+        discovery={"winner": {"quality": 21, "status": "validated"}},
+    )
+    old = previous / "results.json"
+    old.write_text(json.dumps(prior))
+    calls = []
+
+    def measure(result, stage, sample_id, variant, encoder, quality, **kw):
+        calls.append((stage, quality))
+        if stage == "validation":
+            assert result["discovery"]["frozen"]
+            assert quality == result["discovery"]["winner"]["quality"]
+        current = {
+            **trial,
+            "variant": variant["id"],
+            "stage": stage,
+            "sample": sample_id,
+            "quality": quality,
+            "vmaf": 92.999 if stage == "validation" else 96,
+        }
+        if current not in result["trials"]:
+            result["trials"].append(current)
+        return current
+
+    monkeypatch.setattr(progressive, "_measure_trial", measure)
+    output = tmp_path / "new"
+    args = [
+        "bench",
+        source["path"],
+        "--goal",
+        "fastest",
+        "--search",
+        "bayesian",
+        "--encoder",
+        "libx264",
+        "--effort",
+        "balanced",
+        "--min-improvement-pct",
+        "10",
+        "--prior-run",
+        str(previous),
+        "--output",
+        str(output),
+        "--scenes",
+        "1",
+    ]
+    monkeypatch.setattr(sys, "argv", ["archivebench", "--json", *args])
+    main()
+    summary = json.loads(capsys.readouterr().out)
+    discovery = summary["discovery"]
+    assert calls[0] == ("tuning", 24)  # New floor crosses the prior tuning curve here.
+    assert discovery["attempts"][0]["reason"] == "prior tuning"
+    assert discovery["attempts"][2]["prediction"]["feasibility"] > 0
+    assert discovery["status"] == "failed" and discovery["frozen"] and not summary["next"]
+    assert summary["session_timing"]["validation_reserve_seconds"] > 0
+    stored = json.loads((output / "results.json").read_text())
+    public = json.dumps(public_result(stored))
+    assert "private-prior" not in public and "secret-source" not in public
+    assert set(stored["config"]["prior_seed"]) == {"encoder", "effort", "quality", "scope"}
+    calls.clear()
+    monkeypatch.setattr(sys, "argv", ["archivebench", *args])
+    main()
+    text = capsys.readouterr().out
+    assert "Bayesian search" in text and "below minimum improvement" in text and "%/s" in text
+    assert calls == [("tuning", 24), ("validation", 24)]
+    original = stored["config"]
+    for change in (
+        {"min_improvement_pct": 5},
+        {"max_gib_hour": 1},
+        {"prior_seed": None},
+        {"search": None, "min_improvement_pct": None, "prior_seed": None},
+    ):
+        with pytest.raises(ValueError, match="changed search"):
+            run_progressive({**original, **change}, output)
+    for i, change in enumerate(
+        [
+            {"tools": "changed"},
+            {"environment": "changed"},
+            {"config": {**prior["config"], "purpose": "edit"}},
+            {
+                "config": {
+                    **prior["config"],
+                    "variants": [{"id": "prior", "pixel_format": "yuv420p"}],
+                }
+            },
+            {"samples": [{"id": "sample-1", "video": {**video, "fps": "30"}, "seconds": 5}]},
+        ]
+    ):
+        old.write_text(json.dumps({**prior, **change}))
+        suggestion = progressive.prior_suggestion(old, original)
+        with pytest.raises(ValueError, match="Incompatible --prior-run"):
+            run_progressive({**original, "prior_seed": suggestion}, tmp_path / f"mismatch-{i}")
+    old.write_text(json.dumps({**prior, "trials": prior["trials"][2:]}))
+    with pytest.raises(ValueError, match="No complete"):
+        progressive.prior_suggestion(old, original)
+
+
 def test_thorough_rescores_previous_prediction_before_fresh_check(
     synthetic_thorough, tmp_path, monkeypatch
 ):

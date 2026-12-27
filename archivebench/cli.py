@@ -765,6 +765,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Search one goal with full scoring and fresh validation",
     )
     pbench.add_argument(
+        "--search",
+        metavar="bayesian",
+        help="For smallest or fastest, try the highest expected improvement per second",
+    )
+    pbench.add_argument(
+        "--min-improvement-pct",
+        type=float,
+        help="Bayesian only. Minimum expected reduction in best passing bytes or encode seconds (0–100%%, default 0)",
+    )
+    pbench.add_argument(
+        "--prior-run",
+        type=Path,
+        help="Suggest a Bayesian starting setting from compatible tuning data in RUN or results.json",
+    )
+    pbench.add_argument(
         "--preset",
         type=Path,
         help="Use this preset's encoder, effort and format. Defaults to --goal check",
@@ -1537,12 +1552,14 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             }
             emit(payload)
         elif args.command == "bench":
+            from .discovery import configure, validate_search
             from .encoders import EFFORTS, SPECS
             from .progressive import (
                 DEPTH_ORDER,
                 DEPTHS,
                 default_progressive_encoders,
                 hardware_matrix,
+                prior_suggestion,
                 refine_progressive,
                 run_progressive,
                 suggest_scenes,
@@ -1550,6 +1567,9 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
 
             selected_encoders: list[str] = []
             goal = args.goal or ("check" if args.preset else None)
+            validate_search(goal, args.search, args.min_improvement_pct)
+            if args.prior_run and (not args.search or args.preset):
+                raise ValueError("Use --prior-run with --search bayesian and without --preset")
             if not goal and any(
                 v is not None for v in (args.floor, args.max_gib_hour, args.purpose)
             ):
@@ -1673,8 +1693,6 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 if args.efforts:
                     bench_config["efforts"] = args.efforts
                 if goal:
-                    from .discovery import configure
-
                     configure(
                         bench_config,
                         goal=goal,
@@ -1683,10 +1701,14 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         if args.preset
                         else None,
                         max_gib_hour=args.max_gib_hour,
+                        search=args.search,
+                        min_improvement_pct=args.min_improvement_pct,
                     )
                     selected_encoders = bench_config.get("encoders", [])
                     if args.purpose:
                         bench_config["purpose"] = args.purpose
+                    if args.prior_run:
+                        bench_config["prior_seed"] = prior_suggestion(args.prior_run, bench_config)
                 value = run_progressive(bench_config, args.output)
             if args.json:
                 next_cmds = [
@@ -1765,6 +1787,14 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     print(f"Single goal {goal} — {discovery['status']}")
                     if discovery.get("search_complete") is False:
                         print("Search incomplete. Results only cover settings tested so far.")
+                    if discovery.get("search") == "bayesian":
+                        print(
+                            f"Bayesian search, minimum expected improvement {discovery['min_improvement_pct']:g}%"
+                        )
+                        for stop in discovery["stops"]:
+                            print(
+                                f"  {stop['encoder']} {stop['effort']} — {stop['reason']}, {stop['untested']} settings untested"
+                            )
                     if winner := discovery.get("winner"):
                         print(
                             f"Tuning choice — {winner['encoder']} {winner['effort']} q{winner['quality']}"
@@ -1778,6 +1808,23 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         print(
                             f"  {attempt['encoder']} {attempt['effort']} q{attempt['quality']} — {attempt['status']} ({scores})"
                         )
+                        if prediction := attempt.get("prediction"):
+                            objective = "bytes" if goal == "smallest" else "encode_seconds"
+                            estimate = prediction[objective]
+                            unit = "bytes" if goal == "smallest" else "encode seconds"
+                            actual = (
+                                f"{attempt[objective]:.5g}" if "vmaf" in attempt else "incomplete"
+                            )
+                            print(
+                                f"    Expected {prediction['expected_improvement_pct']:.3g}% "
+                                f"({prediction['expected_improvement_pct_per_second']:.3g}%/s), "
+                                f"{estimate['mean']:.5g} ± {estimate['sd']:.3g} {unit} (measured {actual}), "
+                                f"VMAF {prediction['vmaf']['mean']:.2f} ± {prediction['vmaf']['sd']:.2f}, "
+                                f"evaluation {prediction['evaluation_seconds']['mean']:.3g}s "
+                                f"(measured {attempt['evaluation_seconds']:.3g}s)"
+                            )
+                        elif attempt.get("reason"):
+                            print(f"    Starting point or fallback — {attempt['reason']}")
                 print(args.output / "report.html")
         elif args.command == "optimize":
             path = args.run / "results.json" if args.run.is_dir() else args.run

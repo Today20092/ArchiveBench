@@ -23,7 +23,7 @@ from . import core
 from .advisories import clip_summary, collect_advisories
 from .archive import candidates, safe
 from .budget import deadline
-from .discovery import anchor_qualities, describe_choice, search
+from .discovery import anchor_qualities, describe_choice, search, validate_limits, validate_search
 from .encoders import EFFORTS, SPECS, available_efforts, is_hardware_encoder, options
 from .formats import VARIANT_PRESETS, format_variants, output_video
 from .hardware import availability, inventory, probe_encode
@@ -1571,6 +1571,64 @@ def _measure_trial(
     return trial
 
 
+def _prior_scope(result: dict[str, Any]) -> str:
+    from .calibration import preference_scope
+
+    config = result["config"]
+    (variant,) = config["variants"]
+    purpose = config.get("purpose")
+    scope = preference_scope(result, purpose or "keep", variant["id"])
+    if not scope or not result.get("tools") or not result.get("environment"):
+        raise ValueError("Prior guidance needs camera mode, toolchain and hardware details")
+    return core.fingerprint([purpose, scope, result["tools"], result["environment"]])
+
+
+def prior_suggestion(path: Path, config: dict[str, Any]) -> dict[str, Any]:
+    """Reduce a prior tuning curve to a scoped integer seed before saving anything."""
+    if path.is_dir():
+        path = path / "results.json"
+    prior = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        if prior["strategy"] != "progressive" or len(prior["config"]["variants"]) != 1:
+            raise ValueError("Use a single-format progressive --prior-run")
+        for key in ("samples", "trials", "skipped"):
+            prior[key] = [r for r in prior[key] if r.get("stage", "tuning") == "tuning"]
+        prior["validation_shortlist"] = []
+        prior["config"].pop("validation_samples", None)
+        scope = _prior_scope(prior)
+        rows = [
+            r
+            for r in aggregate_configs(prior)
+            if r["complete"]
+            and (not config.get("encoders") or r["encoder"] in config["encoders"])
+            and r["effort"] in config.get("efforts", EFFORTS)
+            and r["effort"] in available_efforts(r["encoder"])
+            and SPECS[r["encoder"]][2] <= r["quality"] <= SPECS[r["encoder"]][3]
+            and all(
+                type(t.get("subsample")) is int
+                and t["subsample"] == 1
+                and t.get("status") not in ("failed", "incomplete")
+                for t in r["trials"]
+            )
+        ]
+    except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
+        raise ValueError("Invalid --prior-run measurements or configuration") from exc
+    if not rows:
+        raise ValueError(
+            "No complete full-precision tuning settings for these encoders and efforts"
+        )
+    floor = config["quality_floor"]
+    objective = "bytes" if config["goal"] == "smallest" else "encode_seconds"
+    best = min(rows, key=lambda r: (max(0, floor - r["vmaf"]), r[objective]))
+    encoder, effort = best["encoder"], best["effort"]
+    points = [
+        (r["quality"], r["vmaf"]) for r in rows if r["encoder"] == encoder and r["effort"] == effort
+    ]
+    _, _, low, high, _ = SPECS[encoder]
+    q = predict_quality_curve(points, floor, low, high, inverted=encoder.endswith("_videotoolbox"))
+    return {"scope": scope, "encoder": encoder, "effort": effort, "quality": q or best["quality"]}
+
+
 def run_progressive(
     config: dict[str, Any],
     output: Path,
@@ -1581,7 +1639,30 @@ def run_progressive(
 ) -> dict[str, Any]:
     """Run or upgrade a progressive benchmark inside one reusable output directory."""
     started = time.monotonic()
+    validate_search(config.get("goal"), config.get("search"), config.get("min_improvement_pct"))
     depth_name = str(config.get("depth", "quick"))
+    if config.get("search"):
+        validate_limits(config.get("quality_floor"), config.get("max_gib_hour"))
+        if (
+            depth_name != "thorough"
+            or config.get("scoring") == "fast"
+            or len(format_variants(config)) != 1
+        ):
+            raise ValueError("Bayesian search requires Thorough scoring and one format")
+    prior = config.get("prior_seed")
+    if prior is not None and (
+        not config.get("search")
+        or "seed_quality" in config
+        or not isinstance(prior, dict)
+        or set(prior) != {"encoder", "effort", "quality", "scope"}
+        or not isinstance(prior["encoder"], str)
+        or prior["encoder"] not in SPECS
+        or prior["effort"] not in available_efforts(prior["encoder"])
+        or type(prior["quality"]) is not int
+        or not SPECS[prior["encoder"]][2] <= prior["quality"] <= SPECS[prior["encoder"]][3]
+        or not re.fullmatch("[0-9a-f]{64}", str(prior["scope"]))
+    ):
+        raise ValueError("Invalid Bayesian prior setting")
     if depth_name not in DEPTHS:
         raise ValueError(f"Unsupported depth: {depth_name}. Choose from {', '.join(DEPTH_ORDER)}")
     depth = DEPTHS[depth_name]
@@ -1667,32 +1748,37 @@ def run_progressive(
             if effort not in EFFORTS:
                 raise ValueError(f"Unsupported effort profile: {effort}")
 
+        search_keys = (
+            "goal",
+            "search",
+            "scoring",
+            "min_improvement_pct",
+            "prior_seed",
+            "quality_floor",
+            "seed_quality",
+            "saved_policy",
+            "max_gib_hour",
+            "efforts",
+            "encoders",
+            "variants",
+            "samples",
+            "depth",
+            "purpose",
+            "audio_mode",
+            "drop_audio_tracks",
+            "audio_kbps_per_channel",
+            "subtitles",
+            "metadata",
+            "attachments",
+        )
+        search_config = {k: normalized_config.get(k) for k in search_keys}
         result: dict[str, Any]
         prior_holdouts: dict[str, dict[str, Any]] = {}
         if result_path.exists():
             existing_result = json.loads(result_path.read_text(encoding="utf-8"))
             previous = existing_result.get("config", {})
             if previous.get("goal") or config.get("goal"):
-                keys = (
-                    "goal",
-                    "quality_floor",
-                    "seed_quality",
-                    "saved_policy",
-                    "max_gib_hour",
-                    "efforts",
-                    "encoders",
-                    "variants",
-                    "samples",
-                    "depth",
-                    "purpose",
-                    "audio_mode",
-                    "drop_audio_tracks",
-                    "audio_kbps_per_channel",
-                    "subtitles",
-                    "metadata",
-                    "attachments",
-                )
-                if any(previous.get(k) != normalized_config.get(k) for k in keys):
+                if any(previous.get(k) != value for k, value in search_config.items()):
                     raise ValueError("A changed search needs a new output folder")
             if existing_result.get("strategy") != "progressive":
                 raise ValueError(
@@ -1824,6 +1910,7 @@ def run_progressive(
             identity = core.fingerprint(
                 {
                     "strategy": "progressive",
+                    **({"search": search_config} if config.get("search") else {}),
                     "sources": source_fps,
                     "tools": versions,
                     "environment": environment,
@@ -1992,11 +2079,11 @@ def run_progressive(
                 quality: int,
                 stage: str = "tuning",
                 scoring_mode: str | None = None,
-            ) -> bool:
+            ) -> dict[str, Any] | None:
                 if stopped() or time.monotonic() >= work_end:
-                    return False
+                    return None
                 if (variant["id"], encoder) in blocked and stage == "tuning":
-                    return False
+                    return None
                 video = contexts[sample_id]
                 sample = sources_cfg[int(sample_id.split("-")[-1]) - 1]
                 ref_path, ref_sha = references[sample_id]
@@ -2048,9 +2135,9 @@ def run_progressive(
                         )
                     ]
                     core.save(result_path, result)
-                    return True
+                    return measured_trial
                 except subprocess.TimeoutExpired:
-                    return False
+                    return None
                 except (ValueError, RuntimeError) as error:
                     entry = {
                         "stage": stage,
@@ -2065,7 +2152,7 @@ def run_progressive(
                     emit({"type": "skipped", **entry})
                     if "preserve requested" in str(error) or "No capable devices" in str(error):
                         blocked.add((variant["id"], encoder))
-                    return False
+                    return None
 
             def promote_xpsnr_candidates(per_encoder_limit: int) -> None:
                 if not use_fast_prescreen or first_sample is None:
@@ -2109,15 +2196,19 @@ def run_progressive(
                 search_variant = variants[0]
 
                 def measure(sid: str, enc: str, profile: str, q: int) -> dict[str, Any] | None:
-                    if not attempt_trial(sid, search_variant, enc, profile, q):
+                    trial = attempt_trial(sid, search_variant, enc, profile, q)
+                    if (
+                        trial is None
+                        or trial.get("stage", "tuning") != "tuning"
+                        or trial["sample"] != sid
+                        or _config_key(trial) != (search_variant["id"], enc, profile, q)
+                    ):
                         return None
-                    return next(
-                        t
-                        for t in result["trials"]
-                        if t["sample"] == sid
-                        and _config_key(t) == (search_variant["id"], enc, profile, q)
-                        and t.get("stage", "tuning") == "tuning"
-                    )
+                    if config.get("search") and not _matches_plan(
+                        trial, {"video": contexts[sid]}, {search_variant["id"]: search_variant}
+                    ):
+                        return None
+                    return trial
 
                 if result.get("discovery", {}).get("frozen"):
                     # Recheck the chosen encodes by hash, without exploring other settings.
@@ -2131,13 +2222,33 @@ def run_progressive(
                     def first_pass() -> None:
                         timing["first_provisional_seconds"] = time.monotonic() - started
 
+                    if prior:
+                        if (
+                            prior["encoder"] not in encoders
+                            or prior["effort"] not in normalized_config["efforts"]
+                            or (
+                                len(contexts) == len(sources_cfg)
+                                and prior["scope"] != _prior_scope(result)
+                            )
+                        ):
+                            raise ValueError(
+                                "Incompatible --prior-run camera mode, purpose, format, hardware or tools"
+                            )
+                        preferred = {k: prior[k] for k in ("encoder", "effort", "quality")}
+                    elif config.get("search") and "search_preference" in result:
+                        preferred = result["search_preference"]
+                    else:
+                        preferred = preferred_setting(result, encoders)
+                        if config.get("search") and len(contexts) == len(sources_cfg):
+                            result["search_preference"] = preferred
+
                     result["discovery"] = search(
                         normalized_config,
                         [s for s in result["samples"] if s["id"] in contexts],
                         encoders,
                         measure,
                         lambda: stopped() or time.monotonic() >= work_end,
-                        preferred=preferred_setting(result, encoders),
+                        preferred=preferred,
                         first_pass=first_pass,
                     )
                 # Single-goal search replaces the four-goal exploration phases only.
