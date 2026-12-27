@@ -5,6 +5,8 @@ import contextlib
 import difflib
 import errno
 import json
+import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -353,8 +355,8 @@ def add_choice_arguments(parser: argparse.ArgumentParser, prefix: str = "") -> N
         "--playback-check",
         action="append",
         metavar="FORMAT=RESULT",
-        help=prefix + "what you saw on --device: CODEC/PIXEL_FORMAT/CONTAINER=plays or =fails, "
-        "e.g. hevc/yuv420p10le/mov=fails; repeatable",
+        help=prefix + "what you saw on --device: CODEC/PIXEL_FORMAT/CONTAINER/WIDTHxHEIGHT=plays "
+        "or =fails, e.g. hevc/yuv420p10le/mov/3840x2160=fails; repeatable",
     )
     parser.add_argument(
         "--playback-evidence",
@@ -397,18 +399,33 @@ def choice_inputs(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def job_command(args: argparse.Namespace) -> str:
+def shell_join(words: list[str]) -> str:
+    """A command to paste into the user's shell: PowerShell on Windows, a POSIX shell elsewhere."""
+    if os.name != "nt":
+        return shlex.join(words)
+    # PowerShell also ends a quoted text at a curly quote, and splits a bare -option at a dot.
+    # shortcut: Windows PowerShell 5.1 drops double quotes in arguments; PowerShell 7 keeps them.
+    return " ".join(
+        word
+        if re.fullmatch(r"-[\w=-]+|[\w/:.][\w/:.=-]*", word, re.ASCII)
+        else "'" + re.sub("(['\u2018-\u201b])", r"\1\1", word) + "'"
+        for word in words
+    )
+
+
+def job_command(args: argparse.Namespace, selection_id: str) -> str:
     """The `job create` command that saves the choices of a `contents` preview."""
-    command = ["archivebench", "job", "create", "JOB.json", "--source", str(args.source)]
-    command += ["--output", "ARCHIVE"]
+    command = ["archivebench", "job", "create", "JOB.json", "--output", "ARCHIVE"]
+    # One word per option, because a file name may start with a dash.
+    command += [f"--source={args.source}"]
     names = ("preset", "prefer", "group", "pick", "fewer_pixels", "container", "timecode", "data")
     names += ("audio", "drop_audio_track", "use", "device", "playback_check", "playback_evidence")
     for name in names:
         value = getattr(args, name)
         for item in value if isinstance(value, list) else [value]:
             if item is not None:
-                command += [f"--{name.replace('_', '-')}", str(item)]
-    return shlex.join(command)
+                command += [f"--{name.replace('_', '-')}={item}"]
+    return shell_join([*command, f"--preview-id={selection_id}"])
 
 
 def with_commands(value: dict[str, Any]) -> dict[str, Any]:
@@ -761,6 +778,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_policy_arguments(job, "create: ")
     add_choice_arguments(job, "create: ")
+    job.add_argument(
+        "--preview-id",
+        help="create: ID of the contents preview you chose from; refuses if its files changed",
+    )
     job.add_argument(
         "--files",
         action="store_true",
@@ -1321,6 +1342,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             create_flags += ("timecode", "data", "audio", "drop_audio_track")
             choice_flags = ("prefer", "group", "pick")
             choice_flags += ("fewer_pixels", "use", "device", "playback_check", "playback_evidence")
+            choice_flags += ("preview_id",)
             create_flags += choice_flags
             unused = (
                 ("execute", "files", "accept_uncertain_suitability")
@@ -1361,9 +1383,17 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     preview = preview_contents(args.source, **inputs)
                     if preview["status"] == "interrupted":
                         raise KeyboardInterrupt
+                    if args.preview_id and args.preview_id != preview["selection_id"]:
+                        raise ValueError(
+                            "The chosen files changed since the preview; run archivebench contents "
+                            "again, check the files and use its new command"
+                        )
                     main, files, others = job_parts(preview, inputs["presets"])
+                    seen = {row["path"]: row.get("identity") for row in preview["files"]}
                     value = selected_job(
-                        args.source, args.output, main, files, {}, others, preview["choices"]
+                        *(args.source, args.output, main, files, {}, others),
+                        choices=preview["choices"],
+                        identities=seen,
                     )
                 elif policies:
                     # Same job the desktop app builds: every candidate file, the chosen policies.
@@ -1385,7 +1415,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 if args.json:
                     inspect = ["archivebench", "--json", "job", "inspect", str(args.config)]
                     created = {"job": str(args.config), "resumed": resumed, "warnings": ignored}
-                    emit({**created, "next": [shlex.join(inspect)]})
+                    emit({**created, "next": [shell_join(inspect)]})
                 else:
                     print(args.config)
             else:
@@ -1550,10 +1580,10 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             )
             steps = []
             if not args.files:
-                steps.append(shlex.join(["archivebench", *sys.argv[1:], "--files"]))
+                steps.append(shell_join(["archivebench", *sys.argv[1:], "--files"]))
                 contents = shorten(contents)
             if contents["choices"] and contents["options"] and contents["storage"]["copied_files"]:
-                steps.append(job_command(args))
+                steps.append(job_command(args, contents["selection_id"]))
                 contents["next_needs_values"] = ["JOB.json", "ARCHIVE"]
             if steps:
                 contents["next"] = steps

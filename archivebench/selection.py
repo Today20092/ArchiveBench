@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from .archive import candidates, safe
-from .jobs import create_job, resume_destination, validate_job
+from .jobs import create_job, refuse_changed, resume_destination, validate_job
 from .presets import with_policies
 
 
@@ -59,7 +59,11 @@ def selected_job(
     policies: dict,
     exceptions: list[dict] | None = None,
     choices: dict[str, Any] | None = None,
+    identities: dict[str, str] | None = None,
 ) -> dict:
+    """A job for exactly these files. `identities` are the ones a preview showed, if any."""
+    from .progressive import fast_source_fingerprint
+
     job = create_job(source, output, preset, exceptions)
     job.update(
         preset=with_policies(job["preset"], policies),
@@ -73,4 +77,13 @@ def selected_job(
     available = {p.relative_to(source.resolve()).as_posix() for p in candidates(source.resolve())}
     if not set(selected).issubset(available):
         raise ValueError("Selection contains missing or excluded files")
+    root = Path(job["source_root"])
+    job["source_identities"] = {
+        name: fast_source_fingerprint(root / name) for name in job["selected_files"]
+    }
+    if identities is not None:
+        refuse_changed(
+            [n for n, seen in job["source_identities"].items() if identities.get(n) != seen],
+            "the preview",
+        )
     return resume_destination(job)

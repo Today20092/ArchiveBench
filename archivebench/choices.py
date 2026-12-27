@@ -14,7 +14,7 @@ from .archive import MINIMUM_SAVING
 from .core import inspect_source
 from .encoders import SPECS
 from .formats import RESOLUTIONS, output_video, retention
-from .jobs import footage_facts, keep_reason
+from .jobs import footage_facts, keep_reason, refuse_changed
 from .mux import stream_gaps
 from .planning import file_estimates
 from .presets import inspect_preset, make_preset, resolve_settings, with_policies
@@ -93,6 +93,26 @@ def validate_choices(choices: Any) -> None:
         raise ValueError("Playback results need a format, plays or fails, and evidence")
     if choices["playback"] and not choices["device"]:
         raise ValueError("A playback result needs the device it was seen on")
+
+
+def require_presets(choices: dict[str, Any], presets: dict[str, dict[str, Any]]) -> None:
+    used = {choices["project"], *choices["groups"].values(), *choices["files"].values()}
+    if missing := used - {KEEP} - presets.keys():
+        flag = "--preset" if SMALLER in missing else "--fewer-pixels"
+        raise ValueError(f"Add {flag} for the files that become smaller")
+
+
+def other_sizes(form: str, results: dict[str, str]) -> str | None:
+    """What the user saw for this format at other sizes; it proves nothing about this one."""
+    base, _, _ = form.rpartition("/")
+    seen = [
+        f"{result} at {name.rpartition('/')[2]}"
+        for name, result in sorted(results.items())
+        if name.rpartition("/")[0] == base
+    ]
+    if form in results or not seen:
+        return None
+    return f"same format {', '.join(seen)}; this size not checked"
 
 
 def decide(choices: dict[str, Any], path: str, group: str) -> tuple[str, str]:
@@ -181,7 +201,10 @@ def effects(
             found[option] = {"kept_because": str(error)}
             continue
         form = "/".join(
-            (SPECS[settings["encoder"]][0], target["pix_fmt"], settings.get("container", "mkv"))
+            (
+                *(SPECS[settings["encoder"]][0], target["pix_fmt"]),
+                *(settings.get("container", "mkv"), f"{target['width']}x{target['height']}"),
+            )
         )
         estimate = file_estimates(info, settings, preset["evidence"].get("estimates", {}), size)
         minimum = settings.get("minimum_saving", MINIMUM_SAVING)
@@ -250,9 +273,15 @@ def kept_facts(settings: dict[str, Any]) -> dict[str, str]:
             "drop": "Camera data tracks and cover art are removed",
             "reject": "Clips with camera data tracks or cover art stay unchanged",
         }[settings.get("data_mode", "reject")],
-        "metadata": "File details such as the camera name are copied"
-        if policy["metadata"] == "copy"
-        else "File details such as the camera name are removed",
+        "metadata": "File details such as the camera name are "
+        + (
+            "removed"
+            if policy["metadata"] != "copy"
+            # `archive.verify_archive` skips this check for version 1.
+            else "copied, but settings of version 1 do not check them"
+            if settings["version"] == 1
+            else "copied and checked"
+        ),
     }
 
 
@@ -318,6 +347,9 @@ def options_report(
                     "files": formats[form],
                     "result": reported.get(form, {}).get("result", "unknown"),
                     "evidence": reported.get(form, {}).get("evidence"),
+                    "other_sizes": other_sizes(
+                        form, {name: item["result"] for name, item in reported.items()}
+                    ),
                     "short_check": None
                     if form in reported
                     else _short_check(form, rows, choices["device"]),
@@ -368,10 +400,9 @@ def job_parts(
             "These choices leave every file unchanged, so there is no job to create"
             + (f" ({why})" if why else "")
         )
+    if changed := [item["path"] for item in report["problems"] if item["path"] in chosen]:
+        refuse_changed(changed, "the preview")
     used = [option for option in presets if option in chosen.values()]
-    if missing := set(chosen.values()) - set(presets):
-        flag = "--preset" if SMALLER in missing else "--fewer-pixels"
-        raise ValueError(f"Add {flag} for the files that become smaller")
     project = report["choices"]["project"]
     main = project if project in used else used[0]
     return (

@@ -1,3 +1,5 @@
+import pytest
+
 from archivebench.desktop import selection_defaults, selected_job
 from archivebench.core import save
 from archivebench.presets import make_preset
@@ -214,7 +216,7 @@ def test_selected_archive_roots_are_excluded(tmp_path):
 
 
 def test_destination_discovers_preexecution_job_and_legacy_selection(tmp_path):
-    from archivebench.jobs import create_job, discover_job
+    from archivebench.jobs import create_job, discover_job, resume_destination
 
     source = tmp_path / "source"
     source.mkdir()
@@ -236,4 +238,7 @@ def test_destination_discovers_preexecution_job_and_legacy_selection(tmp_path):
     saved = create_job(source, output, preset)
     save(tmp_path / "output.job.json", saved)
     assert discover_job(output) == saved
-    assert selected_job(source, output, preset, ["clip.mov"], {}) == saved
+    assert resume_destination(create_job(source, output, preset)) == saved
+    # The saved job has no fixed selection, so it would also encode videos added later.
+    with pytest.raises(ValueError, match="without this file selection"):
+        selected_job(source, output, preset, ["clip.mov"], {})

@@ -102,7 +102,70 @@ def resume_destination(job: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(
             "Destination job settings conflict; resume the saved settings or choose another destination"
         )
+    if "selected_files" in job and "selected_files" not in saved:
+        # The saved job would also encode every video added to the folder later.
+        raise ValueError(
+            "Destination holds a job without this file selection; resume that job file or choose "
+            "another destination"
+        )
+    if "choices" in job and saved.get("choices") != job["choices"]:
+        raise ValueError(
+            "Destination job was saved with other choices; resume that job file or choose "
+            "another destination"
+        )
+    before = saved.get("source_identities", {})
+    refuse_changed(
+        [
+            name
+            for name, seen in job.get("source_identities", {}).items()
+            if before.get(name, seen) != seen
+        ],
+        "the job was created",
+    )
     return saved
+
+
+def refuse_changed(names: list[str], when: str) -> None:
+    if names:
+        raise ValueError(
+            f"Changed since {when}, so the choice may not fit: {', '.join(names)}. "
+            "Check these files and create a new job"
+        )
+
+
+def require_same_sources(job: dict[str, Any], paths: list[Path]) -> None:
+    """Refuse files that were replaced after they were chosen. Older jobs have no identities."""
+    from .progressive import fast_source_fingerprint
+
+    identities = job.get("source_identities", {})
+    names = {path.relative_to(job["source_root"]).as_posix(): path for path in paths}
+    refuse_changed(
+        [
+            name
+            for name, path in names.items()
+            if name in identities and fast_source_fingerprint(path) != identities[name]
+        ],
+        "the job was created",
+    )
+
+
+def selected_sources(
+    job: dict[str, Any], source: Path, available: list[Path], deleted: dict[str, Any]
+) -> list[Path]:
+    """The job's files by exact name: on Linux, another letter case is another file."""
+    if "selected_files" not in job:
+        return available
+    names = {path.relative_to(source).as_posix(): path for path in available}
+    selected = {relative_path(name) for name in job["selected_files"]}
+    if missing := sorted(selected - names.keys() - deleted.keys()):
+        for name in names:
+            if name.casefold() == missing[0].casefold():
+                raise ValueError(
+                    f"Selected file {missing[0]!r} is not there under that exact name; the folder "
+                    f"has {name!r}. Restore the name or create a new job"
+                )
+        raise ValueError("Selected file missing or excluded")
+    return [path for name, path in names.items() if name in selected]
 
 
 def completed_deletions(job: dict[str, Any]) -> dict[str, dict]:
@@ -198,6 +261,14 @@ def validate_job(job: dict[str, Any]) -> None:
         paths = [relative_path(p).casefold() for p in selected]
         if len(set(paths)) != len(paths):
             raise ValueError("Duplicate selected file")
+    if "source_identities" in job:
+        identities = job["source_identities"]
+        if (
+            not isinstance(identities, dict)
+            or set(identities) != set(job.get("selected_files", []))
+            or not all(isinstance(value, str) and value for value in identities.values())
+        ):
+            raise ValueError("Source identities must cover exactly the selected files")
     for key in ("continue_on_error", "progress"):
         if key in job and type(job[key]) is not bool:
             raise ValueError(f"{key} must be boolean")
@@ -569,15 +640,8 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
     rows, destinations, used = [], set(), set()
     deleted = completed_deletions(job)
     used.update(key for key in exceptions if key in {relative.casefold() for relative in deleted})
-    available = candidates(source)
-    if "selected_files" in job:
-        chosen = {relative_path(p).casefold() for p in job["selected_files"]}
-        if not chosen.issubset(
-            {p.relative_to(source).as_posix().casefold() for p in available}
-            | {relative.casefold() for relative in deleted}
-        ):
-            raise ValueError("Selected file missing or excluded")
-        available = [p for p in available if p.relative_to(source).as_posix().casefold() in chosen]
+    available = selected_sources(job, source, candidates(source), deleted)
+    require_same_sources(job, available)
     for path in available:
         if path.is_relative_to(output):
             continue
@@ -594,7 +658,9 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
             "source": str(path),
             "source_bytes": path.stat().st_size,
             "relative": relative,
-            "action": item.get("action", "encode"),
+            # Every exception except keep-original is encoded, with its own settings.
+            "action": "keep-original" if item.get("action") == "keep-original" else "encode",
+            "exception": item.get("action"),
             "output": str(destination),
             "settings": settings,
             "compatibility": "not-probed",
@@ -724,6 +790,7 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
                 output.parent / f".archivebench-alternative-{uuid4().hex}"
             )
             candidate["selected_files"] = [row["relative"] for row in rows]
+            candidate.pop("source_identities", None)  # Checked above for the job itself.
             candidate["exceptions"] = [
                 item for item in job["exceptions"] if item["path"] not in deleted
             ]

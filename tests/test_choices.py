@@ -214,7 +214,7 @@ def test_mixed_card_says_why_each_chosen_file_stays(project):
 
 
 def test_reported_playback_failure_excludes_the_option_and_says_why(wedding):
-    form = "hevc/yuv420p10le/mkv"
+    form = "hevc/yuv420p10le/mkv/3840x2160"
     said: dict[str, Any] = {
         "device": "Living-room TV",
         "playback_checks": [f"{form}=fails"],
@@ -302,7 +302,7 @@ def test_presets_must_match_their_option():
 
 def test_unknown_file_choice_is_refused(wedding):
     with pytest.raises(ValueError, match="No file 'typo.mp4'"):
-        preview_contents(wedding.root, file_choices=["typo.mp4=smaller"])
+        preview_contents(wedding.root, file_choices=["typo.mp4=keep"])
 
 
 def test_choices_change_freely_until_a_job_is_saved(wedding, tmp_path):
@@ -374,7 +374,7 @@ def test_cli_preview_and_job_agree(wedding, tmp_path, monkeypatch, capsys):
     assert shown["storage"]["extra_copy"]["projected_project_bytes"] == 660 * GB
     [step] = shown["next_commands"]
     assert (
-        step["needs"] == ["JOB.json", "ARCHIVE"] and "--group finished_exports=keep" in step["run"]
+        step["needs"] == ["JOB.json", "ARCHIVE"] and "--group=finished_exports=keep" in step["run"]
     )
     assert "approves no deletion" in text
 

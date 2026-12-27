@@ -23,8 +23,10 @@ from .choices import (
     grouped_reasons,
     make_choices,
     options_report,
+    other_sizes,
+    require_presets,
 )
-from .core import primary, probe
+from .core import fingerprint, primary, probe
 
 GROUPS = {
     "camera_clips": "Camera clips",
@@ -214,8 +216,9 @@ def _read_video(
     try:
         info = probe(path, ffprobe)
         video = primary(info)
+        size = f"{video['width']}x{video['height']}" if "width" in video else "unknown"
         row["format"] = "/".join(
-            (video["codec_name"], video.get("pix_fmt", "unknown"), path.suffix.lower()[1:])
+            (video["codec_name"], video.get("pix_fmt", "unknown"), path.suffix.lower()[1:], size)
         )
         return info, ""
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
@@ -310,6 +313,19 @@ def _choose(rows: list[dict], choices: dict[str, Any], found: dict[str, dict]) -
             copy_bytes=effect.get("output_bytes"),
             copy_format=effect.get("format"),
         )
+
+
+def _identify(root: Path, rows: list[dict], problems: list[dict]) -> None:
+    """Remember which data each chosen file held, so that a job can refuse a replacement."""
+    from .progressive import fast_source_fingerprint
+
+    for row in rows:
+        if row["in_copy"]:
+            try:
+                row["identity"] = fast_source_fingerprint(root / row["path"])
+            except OSError as error:
+                detail = error.strerror or str(error)
+                problems.append({"path": row["path"], "problem": "unreadable", "detail": detail})
 
 
 def _recheck(root: Path, rows: list[dict], problems: list[dict]) -> None:
@@ -455,10 +471,12 @@ def _playback(
                 "codec": (parts := name.split("/"))[0],
                 "pixel_format": parts[1],
                 "container": parts[2],
+                "size": parts[3],
                 "format": name,
                 "files": formats[name],
                 "result": checks.get(name, "unknown"),
                 "evidence": evidence if name in checks else None,
+                "other_sizes": other_sizes(name, checks),
             }
             for name in sorted(formats.keys() | checks.keys())
         ],
@@ -496,14 +514,14 @@ def preview_contents(
     checks = {}
     for check in playback_checks or []:
         name, _, result = check.partition("=")
-        if (
-            len(name.split("/")) != 3
-            or not all(name.split("/"))
-            or result not in ("plays", "fails")
+        if not re.fullmatch(r"[^/]+/[^/]+/[^/]+/\d+x\d+", name.lower()) or result not in (
+            "plays",
+            "fails",
         ):
             raise ValueError(
-                f"Playback check {check!r} must be CODEC/PIXEL_FORMAT/CONTAINER=plays or =fails, "
-                "for example hevc/yuv420p10le/mov=fails; `playback.formats` lists this folder's"
+                f"Playback check {check!r} must be CODEC/PIXEL_FORMAT/CONTAINER/WIDTHxHEIGHT=plays "
+                "or =fails, for example hevc/yuv420p10le/mov/3840x2160=fails; `playback.formats` "
+                "lists this folder's"
             )
         if checks.setdefault(name.lower(), result) != result:
             raise ValueError(f"Playback checks disagree about {name}")
@@ -530,6 +548,7 @@ def preview_contents(
         if result == "fails" and choices["use"] != "store"
     }
     presets = presets or {}
+    require_presets(choices, presets)
     copy_of = list(dict.fromkeys(copy_of or ["camera_clips"]))
     root = safe(source)
     if not root.is_dir():
@@ -555,6 +574,9 @@ def preview_contents(
                 found[name] = effects(
                     root / name, row["bytes"], videos[name], presets, failed, ffprobe
                 )
+        if chosen:
+            _choose(rows, choices, found)
+            _identify(root, rows, problems)
         _recheck(root, rows, problems)
     except KeyboardInterrupt:
         interrupted = True
@@ -619,6 +641,11 @@ def preview_contents(
         "chosen_but_kept": grouped_reasons(
             [(row["bytes"], row["kept_because"]) for row in rows if row.get("kept_because")]
         ),
+        "selection_id": fingerprint(
+            sorted([row["path"], row["choice"], row.get("identity")] for row in copied)
+        )[:16]
+        if chosen
+        else None,
         "options": options_report(rows, found, presets, choices),
         "playback": _playback(rows, choices["use"], device, checks, playback_evidence),
         "files": rows,
@@ -692,7 +719,10 @@ def _choices_text(report: dict[str, Any]) -> list[str]:
         ]
         for item in option["playback"]:
             device = _line(item["device"] or "unknown device")
-            lines.append(f"  Plays as {item['format']} on {device}: {item['result']}")
+            lines.append(
+                f"  Plays as {item['format']} on {device}: {item['result']}"
+                + (f" ({item['other_sizes']})" if item["other_sizes"] else "")
+            )
             if item["short_check"]:
                 lines.append(
                     f"    Short check: {_line(item['short_check']['how'])} "
@@ -796,6 +826,7 @@ def contents_text(report: dict[str, Any]) -> str:
     lines += [
         f"  {item['format']}: {item['files']} files, {item['result']}"
         + (f" ({_line(item['evidence'])})" if item["evidence"] else "")
+        + (f" ({item['other_sizes']})" if item["other_sizes"] else "")
         for item in playback["formats"]
     ] or ["  unknown"]
     if "files" in report:
