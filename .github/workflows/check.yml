@@ -133,7 +133,7 @@ jobs:
         run: |
           $all = @(Get-ChildItem tests/test_*.py | Sort-Object Name)
           $files = @(0..($all.Count - 1) | Where-Object { $_ % 3 -eq ${{ matrix.part }} } | ForEach-Object { $all[$_].FullName })
-          uv run pytest -q -rsx @files
+          uv run pytest -q -rsx -n auto --dist worksteal --durations 15 @files
   ci-ok:
     if: always()
     needs: [changes, source, linux-install, tests]
