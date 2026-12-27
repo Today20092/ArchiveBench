@@ -284,7 +284,7 @@ def test_every_command_help_leads_with_an_example_that_parses():
         assert all(action.help for action in command._actions), name
 
 
-def make_archive(tmp_path):
+def make_archive(tmp_path, minimum_saving=0.1):
     """A finished archive made without a job: two noisy lossless clips and their small copies."""
     source, output = tmp_path / "originals", tmp_path / "archive"
     source.mkdir()
@@ -302,6 +302,7 @@ def make_archive(tmp_path):
             "encoder": "libx264",
             "quality": 30,
             "pixel_format": "source",
+            "minimum_saving": minimum_saving,
         },
     )
     return source, output, settings

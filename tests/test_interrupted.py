@@ -2,6 +2,7 @@
 
 import json
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -47,16 +48,14 @@ def stop_at_save(monkeypatch, wanted, after):
 
 
 def stop_at_move(monkeypatch, after):
-    move = Path.replace
+    publish = archiving.publish
 
-    def moving(path, target):
-        if ".partial." not in path.name:
-            return move(path, target)
+    def moving(temporary, output):
         if after:
-            move(path, target)
+            publish(temporary, output)
         raise Killed
 
-    monkeypatch.setattr(Path, "replace", moving)
+    monkeypatch.setattr(archiving, "publish", moving)
 
 
 def hashed(record):
@@ -208,13 +207,196 @@ def test_a_source_changed_during_the_encode_leaves_no_accepted_output(tmp_path, 
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Other systems detach the open file instead")
-def test_a_partial_file_in_use_is_not_encoded_over(tmp_path, encodes):
+def test_a_partial_file_in_use_is_not_encoded_over(tmp_path, monkeypatch, encodes):
     source, output, settings = make_archive(tmp_path)
-    output.mkdir()
-    partial = output / "one.mkv.archive.mkv.partial.mkv"
-    with partial.open("wb"):
+    interrupt_encode(monkeypatch, source, output, settings)
+    with (output / PARTIAL).open("wb"):
         with pytest.raises(OSError, match="Another program still uses"):
             archive(source, output, settings, True)
     assert encodes == []
     archive(source, output, settings, True)
     assert encodes == ["one", "two"]
+
+
+PARTIAL = "one.mkv.archive.mkv.partial.mkv"
+
+
+def interrupt_encode(monkeypatch, source, output, settings):
+    """End the first run at its encode, before it writes anything."""
+
+    def stop(*args, **options):
+        raise Killed
+
+    with monkeypatch.context() as patch, pytest.raises(Killed):
+        patch.setattr(progress, "encode_progress", stop)
+        archive(source, output, settings, True)
+
+
+def appear_during(monkeypatch, name, make, module=archiving):
+    """Run `make` once, just after `module.name` first ran."""
+    real, waiting = getattr(module, name), [make]
+
+    def running(*args, **options):
+        result = real(*args, **options)
+        while waiting:
+            waiting.pop()()
+        return result
+
+    monkeypatch.setattr(module, name, running)
+
+
+@pytest.mark.parametrize("minimum", [0.1, 0.99], ids=["worth keeping", "saves too little"])
+def test_an_output_that_appears_during_probing_is_refused(tmp_path, monkeypatch, encodes, minimum):
+    source, output, settings = make_archive(tmp_path, minimum)
+    file = output / "one.mkv.archive.mkv"
+    appear_during(monkeypatch, "inspect_source", lambda: other_video(file))
+    with pytest.raises(ValueError, match="Refusing the existing output"):
+        archive(source, output, settings, True)
+    assert file.exists() and encodes == []
+    assert records(output)[0]["status"] == "pending"
+
+
+def test_an_output_that_appears_during_the_encode_is_not_replaced(tmp_path, monkeypatch, encodes):
+    source, output, settings = make_archive(tmp_path)
+    file = output / "one.mkv.archive.mkv"
+    with monkeypatch.context() as patch:
+        appear_during(patch, "verify_archive", lambda: file.write_bytes(b"somebody else's"))
+        with pytest.raises(ValueError, match="appeared.*kept"):
+            archive(source, output, settings, True)
+    assert file.read_bytes() == b"somebody else's" and (output / PARTIAL).exists()
+    file.unlink()
+    archive(source, output, settings, True)  # The finished encode is still good.
+    assert encodes == ["one", "two"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows renames without links")
+@pytest.mark.parametrize("taken", [False, True])
+def test_a_drive_without_links_still_publishes(tmp_path, monkeypatch, taken):
+    def unsupported(*args, **options):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(archiving.os, "link", unsupported)
+    partial, output = tmp_path / "partial", tmp_path / "output"
+    partial.write_bytes(b"new")
+    if taken:
+        output.write_bytes(b"old")
+        with pytest.raises(ValueError, match="appeared"):
+            archiving.publish(partial, output)
+        assert partial.read_bytes() == b"new" and output.read_bytes() == b"old"
+    else:
+        archiving.publish(partial, output)
+        assert output.read_bytes() == b"new" and not partial.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows renames in one step")
+def test_a_kill_between_link_and_unlink_leaves_no_partial_file(tmp_path, monkeypatch, encodes):
+    source, output, settings = make_archive(tmp_path)
+
+    link = archiving.os.link
+    with monkeypatch.context() as patch, pytest.raises(Killed):
+
+        def stop(*args):
+            link(*args)
+            raise Killed
+
+        patch.setattr(archiving.os, "link", stop)
+        archive(source, output, settings, True)
+    assert (output / PARTIAL).samefile(output / "one.mkv.archive.mkv")
+    archive(source, output, settings, True)
+    assert encodes == ["one", "two"] and not list(output.glob("*.partial.*"))
+
+
+@pytest.mark.parametrize("when", ["before the run", "during probing"])
+def test_a_partial_file_of_unknown_origin_is_never_deleted(tmp_path, monkeypatch, encodes, when):
+    source, output, settings = make_archive(tmp_path)
+    partial = output / PARTIAL
+    output.mkdir()
+
+    def make():
+        partial.write_bytes(b"mine")
+
+    if when == "before the run":
+        make()
+    else:
+        appear_during(monkeypatch, "inspect_source", make)
+    for _ in range(2):  # The refusal itself must not make the file look like ours.
+        with pytest.raises(ValueError, match="partial.mkv"):
+            archive(source, output, settings, True)
+        assert partial.read_bytes() == b"mine" and encodes == []
+
+
+def test_a_result_that_saves_too_little_is_never_recorded_as_verified(tmp_path, monkeypatch):
+    source, output, settings = make_archive(tmp_path, 0.99)
+    save, statuses = archiving.save, set()
+
+    def saving(path, value):
+        statuses.update(record["status"] for record in value.get("records", []))
+        save(path, value)
+
+    monkeypatch.setattr(archiving, "save", saving)
+    archive(source, output, settings, True)
+    assert statuses == {"pending", "not_worth_encoding"}
+    assert not list(output.glob("*.mkv"))
+
+
+@pytest.mark.parametrize("deleted", [False, True], ids=["delete fails", "stopped after delete"])
+def test_an_interrupted_discard_can_resume(tmp_path, monkeypatch, deleted):
+    source, output, settings = make_archive(tmp_path, 0.99)
+    unlink = Path.unlink
+
+    def interrupted(path, *args, **options):
+        if not path.name.startswith("one.mkv.archive.mkv") or not path.exists():
+            return unlink(path, *args, **options)
+        if deleted:
+            unlink(path)
+            raise KeyboardInterrupt
+        raise PermissionError(13, "In use", str(path))
+
+    with monkeypatch.context() as patch, pytest.raises((KeyboardInterrupt, PermissionError)):
+        patch.setattr(Path, "unlink", interrupted)
+        archive(source, output, settings, True)
+    assert records(output)[0]["status"] == "pending"
+    archive(source, output, settings, True)
+    assert [record["status"] for record in records(output)] == ["not_worth_encoding"] * 2
+    assert not list(output.glob("*.mkv"))
+
+
+@pytest.mark.parametrize("deleted", [True, False], ids=["output gone", "output left"])
+def test_an_older_interrupted_discard_resumes(tmp_path, encodes, deleted):
+    source, output, settings = make_archive(tmp_path, 0.99)
+    archive(source, output, settings, True)
+    file = output / "one.mkv.archive.mkv"
+    other_video(file)
+    recorded = file_hash(file)
+    edit(output, lambda rows: rows[0].update(status="verified", output_hash=recorded))
+    if deleted:
+        file.unlink()
+    archive(source, output, settings, True)
+    row = records(output)[0]
+    assert (row["status"], row["output_hash"]) == ("not_worth_encoding", "")
+    assert not file.exists() and encodes == ["one", "two"]
+
+
+def test_a_verified_output_that_goes_missing_is_still_an_error(tmp_path):
+    source, output, settings = make_archive(tmp_path)
+    archive(source, output, settings, True)
+    (output / "one.mkv.archive.mkv").unlink()
+    with pytest.raises(ValueError, match="changed/missing"):
+        archive(source, output, settings, True)
+
+
+def test_the_manifest_is_read_under_the_lock(tmp_path, monkeypatch, encodes):
+    source, output, settings = make_archive(tmp_path)
+    lock = archiving.locked
+
+    @contextmanager
+    def after_another_run(root):
+        monkeypatch.setattr(archiving, "locked", lock)
+        archive(source, output, settings, True)  # It finished while this run waited to start.
+        with lock(root):
+            yield
+
+    monkeypatch.setattr(archiving, "locked", after_another_run)
+    archive(source, output, settings, True)
+    assert encodes == ["one", "two"]
+    assert [record["status"] for record in records(output)] == ["verified"] * 2

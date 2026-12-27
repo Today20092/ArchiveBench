@@ -117,8 +117,10 @@ Run `archivebench --json job inspect project-job.json --files`. Use `summary.pro
 Run the same job or command again. Finished files are checked and skipped. The file that was being encoded starts again from the beginning, unless its encode was already verified:
 
 - **A verified encode is used again.** ArchiveBench records its hash before it moves the file into place. A restart accepts the file only if it still has that hash, and checks its streams, duration and frames again.
-- **Any other file in that place is refused.** The run stops, names the file and changes nothing. Move the file elsewhere and run again to encode it again. This also happens once for a file that an older version finished but had not recorded a hash for, because nothing proves which file it is.
-- **FFmpeg stops with ArchiveBench** on Windows and Linux, also when ArchiveBench is killed. macOS has no such link, so an FFmpeg there can run on after a kill. A restart deletes the unfinished `.partial` file before it encodes. Windows refuses this while a program has the file open; the run then stops and says so.
+- **Any other file in that place is refused.** The run stops, names the file and changes nothing. Move the file elsewhere and run again. This covers a file that appears while ArchiveBench encodes, a `.partial` file that no record explains, and an output that an older version finished but had not recorded a hash for, because nothing proves which file it is.
+- **FFmpeg stops with ArchiveBench** on Windows and Linux, also when ArchiveBench is killed. A restart also deletes its own unfinished `.partial` file before it encodes. Windows refuses this while a program has the file open; the run then stops and says so.
+
+An FFmpeg can still run on after a kill in three cases: on macOS, when Windows refuses the job object that ties the two together, and on Linux when `ffmpeg` is a wrapper script that starts the real program without `exec`. The checks above still protect the archive. Short read-only FFmpeg queries are not tied to ArchiveBench; they write no file and have time limits of 5 to 30 seconds.
 
 ## How files are hashed
 

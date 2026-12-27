@@ -486,7 +486,7 @@ def check_unfinished(output: Path, recorded: str) -> None:
     reason = (
         "it is not the file that was verified before the interruption"
         if recorded
-        else "no hash was recorded for it, as in runs interrupted under an older version"
+        else "no hash was recorded for it, so nothing proves which file it is"
     )
     raise ValueError(
         f"Refusing the existing output {output}: {reason}. It and the original were kept. "
@@ -505,6 +505,31 @@ def discard_partial(temporary: Path) -> None:
         raise OSError(
             f"Another program still uses {temporary}, perhaps an FFmpeg left by a stopped run. "
             "Wait for it to end or close it, then run again."
+        ) from error
+
+
+def publish(temporary: Path, output: Path) -> None:
+    """Move a verified encode into place, never over a file that appeared there meanwhile."""
+    try:
+        if os.name == "nt":
+            os.rename(temporary, output)  # Windows refuses an existing name; others replace it.
+            return
+        try:
+            os.link(temporary, output)
+        except FileExistsError:
+            raise
+        except OSError:
+            # shortcut: without links (exFAT, some network drives) a file that appears between
+            # these two lines is replaced; use renameat2 if that ever matters.
+            if os.path.lexists(output):
+                raise FileExistsError(output) from None
+            os.rename(temporary, output)
+        else:
+            temporary.unlink()
+    except FileExistsError as error:
+        raise ValueError(
+            f"Another file appeared at {output} during the encode. It and the finished encode "
+            f"{temporary} were kept. Move the other file elsewhere, then run again."
         ) from error
 
 
@@ -588,21 +613,22 @@ def archive(
             raise ValueError("Accept uncertain preset suitability explicitly before encoding")
     output_root.mkdir(parents=True, exist_ok=True)
     manifest_path = output_root / MANIFEST
-    manifest: dict[str, Any] = read_manifest(output_root) or (
-        {
-            "version": 1,
-            "source_root": str(source_root),
-            "output_root": str(output_root),
-            "settings": settings,
-            "records": [],
-            **({"job": job} if job is not None else {}),
-        }
-    )
-    if not manifest_owned(manifest, source_root, output_root, settings, job):
-        raise ValueError(
-            "Existing archive belongs to another source/settings; choose another output"
-        )
     with locked(output_root):
+        # Read under the lock, or this run could write old records over another run's new ones.
+        manifest: dict[str, Any] = read_manifest(output_root) or (
+            {
+                "version": 1,
+                "source_root": str(source_root),
+                "output_root": str(output_root),
+                "settings": settings,
+                "records": [],
+                **({"job": job} if job is not None else {}),
+            }
+        )
+        if not manifest_owned(manifest, source_root, output_root, settings, job):
+            raise ValueError(
+                "Existing archive belongs to another source/settings; choose another output"
+            )
         try:
             if job is not None:
                 from .jobs import completed_deletions
@@ -672,6 +698,16 @@ def archive(
                     record.setdefault("source_bytes", path.stat().st_size)
                     if original_hash != record["source_hash"]:
                         raise ValueError("Original changed since saved job")
+                    if record["status"] == "verified" and not meets_minimum_saving(
+                        record["source_bytes"],
+                        record.get("output_bytes", 0),
+                        settings.get("minimum_saving", MINIMUM_SAVING),
+                    ):
+                        # An older version was interrupted while it discarded this result.
+                        if output.exists():
+                            record["status"] = "pending"
+                        else:
+                            record.update(status="not_worth_encoding", output_hash="")
                     if record["status"] in ("verified", "not_worth_encoding"):
                         if record["status"] == "verified" and (
                             not output.exists() or not matches(output, record["output_hash"])
@@ -679,10 +715,19 @@ def archive(
                             raise ValueError("Verified archive changed/missing")
                         log(f"Skip completed: {path.name}")
                         continue
-                    if output.exists():
-                        check_unfinished(output, record["output_hash"])
                 elif output.exists():
                     raise ValueError("Output exists without a manifest record; refusing overwrite")
+                temporary = safe(
+                    output.with_name(output.name + ".partial." + settings.get("container", "mkv")),
+                    output_root,
+                )
+                unknown_partial = (
+                    f"{temporary} exists, but no record shows that ArchiveBench made it. "
+                    "It was kept. Move it elsewhere, then run again."
+                )
+                resumed = record is not None
+                if not resumed and temporary.exists():
+                    raise ValueError(unknown_partial)
                 if job is not None:
                     from .jobs import require_same_sources
 
@@ -720,10 +765,6 @@ def archive(
                         raise OSError("Low disk space (less than 1 GiB free); stopping batch")
 
                 check_storage()
-                temporary = safe(
-                    output.with_name(output.name + ".partial." + settings.get("container", "mkv")),
-                    output_root,
-                )
                 finished = str(record["output_hash"])
                 if (
                     finished
@@ -731,13 +772,18 @@ def archive(
                     and temporary.exists()
                     and matches(temporary, finished)
                 ):
-                    temporary.replace(output)  # Interrupted just before this move.
+                    publish(temporary, output)  # Interrupted just before this move.
                 encode = not output.exists()
                 if encode:
                     if finished:
                         record["output_hash"] = ""
                         save(manifest_path, manifest)
-                    discard_partial(temporary)
+                    if resumed:
+                        discard_partial(temporary)
+                    elif temporary.exists():
+                        # Without its record, or the next run would take the file for its own.
+                        manifest["records"].remove(record)
+                        raise ValueError(unknown_partial)
                     args = encode_command(ffmpeg, path, info, video, settings, temporary)
                     log(f"Encoding: {path.name}", flush=True)
                     try:
@@ -763,24 +809,32 @@ def archive(
                         log(f"Failed; original kept: {error}", flush=True)
                         continue
                 else:
+                    check_unfinished(output, finished)
                     verify_archive(output, path, settings, ffmpeg, ffprobe)
+                    if temporary.exists() and temporary.samefile(output):
+                        temporary.unlink()  # publish() was interrupted between link and unlink.
                 if not matches(path, original_hash):
                     raise ValueError("Source changed during encoding")
-                if encode:
-                    # Saved before the move, so a restart can tell this file from any other.
-                    record["output_hash"] = file_hash(temporary)
-                    save(manifest_path, manifest)
-                    temporary.replace(output)
+                result = temporary if encode else output
                 source_bytes = path.stat().st_size
-                output_bytes = output.stat().st_size
+                output_bytes = result.stat().st_size
                 record["saving"] = (source_bytes - output_bytes) / source_bytes
                 record["source_bytes"] = source_bytes
                 record["output_bytes"] = output_bytes
-                record["status"] = "verified"
-                if not meets_minimum_saving(
+                if meets_minimum_saving(
                     source_bytes, output_bytes, settings.get("minimum_saving", MINIMUM_SAVING)
                 ):
-                    output.unlink()
+                    if encode:
+                        # Saved before the move, so a restart can tell this file from any other.
+                        record["output_hash"] = file_hash(temporary)
+                        save(manifest_path, manifest)
+                        publish(temporary, output)
+                    record["status"] = "verified"
+                else:
+                    if not encode:
+                        check_unfinished(output, finished)  # Verifying took a while.
+                    # Still pending until it is gone, so an interruption here can resume.
+                    result.unlink()
                     record["status"] = "not_worth_encoding"
                     record["output_hash"] = ""
                 save(manifest_path, manifest)
