@@ -710,6 +710,12 @@ def build_parser() -> argparse.ArgumentParser:
     add_choice_arguments(contents)
     add_policy_arguments(contents)
     contents.add_argument(
+        "--fit-reserve-bytes",
+        type=int,
+        metavar="BYTES",
+        help="Also propose one option per group that fits on --destination, keeping this margin free",
+    )
+    contents.add_argument(
         "--files", action="store_true", help="List every file with its group and reason"
     )
     copies = commands.add_parser(
@@ -1654,6 +1660,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 copy_gb=args.copy_gb,
                 copy_of=args.copy_of,
                 destination=args.destination,
+                fit_reserve_bytes=args.fit_reserve_bytes,
                 **choice_inputs(args),
             )
             steps = []
