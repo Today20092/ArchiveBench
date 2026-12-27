@@ -18,8 +18,11 @@ archivebench --json pack RUN/results.json --save PRESETS_DIR
 - ICM archive folder: initialize once with `archivebench --json workspace init <folder>` and record results/jobs via `workspace record-bench` and `workspace record-job` so any human or local model can resume from plain Markdown files.
 - Upgrade in place by re-running `bench` with the same `--output` folder and `--depth quick`, `standard`, or `thorough`; finished encodes are reused from cache.
 - Inspect `RUN/report.html` offline or open it interactively with `archivebench ui --run RUN`.
+- Check `saved[].path` and `warnings` after `pack --save`. An identical file is reused. Different contents can produce a numbered path and `requested_path`. An empty `saved` list means nothing was saved.
 
 ## Compare existing measurements
+
+Check `scoring_notes` for reduced coverage. Compare one frame interval and scorer per format. Full-frame scores take precedence. A partial Standard upgrade with only sampled scores uses the largest matching group. Resume unfinished rescoring within the authorized allowance.
 
 Run `archivebench --json optimize RUN --priority time --tolerance 0.5` for the fastest choice within half a VMAF point of the best eligible score. Use the agreed priority (`balanced` by default, `time`, `quality` or `storage`) and limits (`--quality-floor`, `--max-hours-per-hour`, `--min-saving-pct`, `--max-minutes-per-gib`). The last limit compares extra minutes with the fastest option meeting the other limits. Use `--load-preferences` or `--save-preferences` with `keep`, `edit` or `client` only for the requested purpose. Saving replaces that purpose's local limits and priority.
 
@@ -46,6 +49,8 @@ Report `discovery` attempts, weakest section, full tuning and fresh coverage, an
 Repeat the same command within the authorized budget to resume a frozen choice. Each invocation has a new allowance. Change the search in a new folder. Use `session_timing` for phase times, first score, provisional and qualified milestones and trial reuse. Separate cached encode and scoring times from elapsed time and preset save/reload.
 
 When `discovery.search_complete` is false, report the untested scope even if the frozen choice passed. Resume only the frozen choice in that folder. For a wider comparison, start a new run. If the fresh interval cannot fit, select shorter tuning sections or a longer clip.
+
+For Fastest, read `search_payback` from `archivebench --json optimize RUN`. It compares the first complete tuning pass with the validated winner. Net seconds saved = `seconds_saved_per_hour` × similar input hours − `extra_search_seconds`. Report `break_even_source_seconds`, or no measured gain when that field is null. If the whole estimate is null, report it as unavailable. Cached or resumed trials cannot support it. The optional 5% or 9% stops estimate a gain on the next test, never project payback.
 
 ## Quick fixed comparison (custom config)
 

@@ -8,6 +8,14 @@ The command and agent skill share one engine, preset format and job records. No 
 
 For [one goal](benchmark.md#check-a-preset-or-search-for-one-goal), use `bench --preset` to check existing settings or `bench --goal smallest` or `bench --goal fastest` to search. After archiving, [export a recovery inventory](archiving.md#check-a-moved-archive) before moving the files.
 
+## Read command results
+
+Start with `archivebench bench --help` for a working example. For scripts, `archivebench --json status runs/scout` and `archivebench status runs/scout --json` are equivalent. Read one result from standard output. Progress goes to standard error. Check the exit code and the result. For example, `recovery check` returns a report with `ok: false` and exits with code 1 if the copy fails verification.
+
+- On a usage error (exit 2) or command exception, read the last JSON line on standard error. Check `reason`, `hint` and any `cause` or `closest` suggestion. `setup` still asks questions. Use `bench` for an unattended comparison.
+- Check `warnings` and `next_commands` when present. Each suggestion has `run`, `ready` and `needs`. Fill in missing values and check the action before running it. A deletion command still needs separate approval of the exact preview.
+- `bench` and `benchmark` show up to 20 skipped items with shortened reasons. Read `skipped_count` and follow `results` for full details. `bench --full` restores repeated pack fields listed in `omitted`. It does not expand the skipped list.
+
 ## Compare a small sample
 
 ```powershell
@@ -32,6 +40,8 @@ archivebench ui --run comparison-run
 ```
 
 The first two commands [compare measured choices](optimization.md) without writing a preset. In JSON, inspect `variants` by format, then `exploration` and `validated`. Read `choices.personal`, `choices.alternative` and `choices.reason`. The third command opens the run in the app. Use [Find your balance](web-ui.md#find-your-balance) for custom limits and **Save to preset library**. The separate `pack --save` command saves pack slots from progressive runs.
+
+For a [Fastest run](benchmark.md#check-a-preset-or-search-for-one-goal), try `archivebench optimize runs/fast`. The [payback estimate](optimization.md#did-the-extra-testing-pay-off) compares extra testing time with projected encoding savings. In JSON, `search_payback` is null when the comparison lacks evidence.
 
 Offline, open **Measured tradeoffs by format** in `report.html`. It uses the run's floor and default analysis preferences. Changing projected footage length leaves the sample totals intact. If filters hide the analysis, use **Quality filters and chart display → Reset exploration** to restore all sections, encoders and default limits.
 

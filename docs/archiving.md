@@ -180,7 +180,9 @@ Only after current replacement acceptance and approval of the exact list:
 uv run archivebench cleanup --output E:\Project\Archived --execute --reviewed --preview-id PREVIEW_ID
 ```
 
-If any listed file changed since the preview, nothing is deleted and you preview again. The command still works without `--preview-id`, with a warning. Deletion cannot be undone.
+If the preview ID no longer matches, nothing is deleted. Preview again and obtain fresh approval. Omitting `--preview-id` skips this comparison and produces a warning. Deletion cannot be undone.
+
+If cleanup stops during deletion, inspect the manifest. In [JSON mode](terminal-workflow.md#read-command-results), look for `stopped_midway` in `cause`. Check the `deleted` and `remaining` lists before making another preview.
 
 Cleanup requires matching source/output hashes, at least 10% actual savings, audio/video and retention validation, and full decode checks. It validates the whole selection before deleting any original and rechecks hashes before each deletion. The archive runner never deletes originals while encoding.
 

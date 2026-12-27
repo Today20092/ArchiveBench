@@ -41,6 +41,8 @@ ArchiveBench chooses the prior setting with the smallest shortfall from the new 
 
 The separate progressive cache indexes measurements by reference content, output properties, encoder controls, tools and environment. A matching score needs sufficient precision and an intact encoded file that passes its hash check. A new output folder can still reuse it. Cache entries can contain local paths. Keep them private along with run files. The default cache lives in `%LOCALAPPDATA%\ArchiveBench\measurements` or `~/.cache/ArchiveBench/measurements` without `LOCALAPPDATA`. Set `ARCHIVEBENCH_CACHE_DIR` to change it.
 
+During preparation, `bench` hashes each lossless tuning or fresh reference once and uses that SHA-256 for the trial lookup. On reuse it reads the reference again and checks the saved hash, even if the file size is unchanged. Keep the original run intact if verification fails.
+
 ### Check scene coverage
 
 `scenes` groups clips by recording mode, including camera model when available. It samples across groups before taking more clips from a group. Check `group`, `reason`, `selection_method`, `observations`, `untested_groups` and `untested_sources`. Counts describe the suggestions. Check the actual selected sections again after changing them.
@@ -63,6 +65,8 @@ archivebench calibrate apply runs/scout/results.json --floor 94
 
 The first command saves the frozen choice only if it passed fresh checks. A workspace record also skips saving an unqualified goal. The second previews a different floor for an existing Scout pack. The third updates that pack and its report. Balanced, Smallest and Fastest use the personal floor. Quality priority can aim higher. Smallest can disappear if nothing qualifies.
 
+`pack --save` reuses an identical preset file. If the name holds different content, it tries numbered names such as `-2.json`. Check `saved[].path` and `warnings` before creating a job. `requested_path` shows a name conflict. A missing slot or variant can leave `saved` empty. Use `--overwrite` only to replace existing files deliberately.
+
 For a single goal, `calibrate apply` and point refinement are unavailable. A stricter `optimize --quality-floor` can reject the frozen choice. A lower floor cannot rescue it. Start a new search to tune for a different floor.
 
 ### Resume and read the clock
@@ -73,7 +77,7 @@ Check `discovery.search_complete` separately from the score. A setting can pass 
 
 For a pack, upgrade from Scout to Quick, Standard and Thorough in the same folder. Keep the original samples. Quick adds target predictions, Standard adds eligible effort profiles and Thorough reserves 30% of the remaining time for fresh checks. Allow time for preparation, scoring, the pack and report. Check `budget_overrun_seconds` and unfinished work.
 
-The JSON `next` upgrade command carries forward explicit lanes, encoders, effort and nondefault sample, budget and scoring options. Review these before upgrading. For example, `--effort balanced` limits Standard to that effort. Earlier formats can remain in the results even when only selected formats receive new tests. Use a new folder to change the output policy of a named format.
+The [JSON](terminal-workflow.md#read-command-results) upgrade suggestion in `next_commands` carries forward the lanes, encoders, effort and scene options, scoring mode and any explicit budget. Review these before upgrading. For example, `--effort balanced` limits Standard to that effort. Earlier formats can remain in the results even when only selected formats receive new tests. Use a new folder to change the output policy of a named format.
 
 ```powershell
 archivebench bench "D:\Project\clip.mov" --output runs/scout --depth quick --budget 10
@@ -149,8 +153,12 @@ For progressive `bench` runs, see [Resume and read the clock](#resume-and-read-t
 
 The time budget applies per invocation, including encoding, scoring and reference creation. Source hashing, preflight and process teardown can add wall-clock time. Repeated invocations can continue a budget-limited experiment. Screen timeouts are recorded as failures.
 
-Only one process may use a run or archive folder at a time. A `.lock` file records the process ID, and `.lock-owner` the computer. After a crash, the next command on the same computer sees that the process is gone and clears the lock itself. A lock written by an older version or by another computer sharing the folder stays: remove it only after checking that no run uses the folder.
+After an interruption, check `archivebench --json status RUN`. `checkpoint_status` and `last_updated` describe the last save. `activity` is `unknown`. Resume a progressive run with the original `bench` command and a saved plan with `benchmark`. An interrupted fixed or progressive run can retain its last saved measurements even if report generation did not finish.
+
+Only one writer may use a run or archive folder at a time. A `.lock` file records the process ID and `.lock-owner` identifies the computer. The next writer can clear a lock if it confirms that a local process has stopped. If `folder_locked` reports `running: null`, the owner is uncertain. Check every computer sharing the folder before removing a lock.
 
 ## Share a report
 
-The HTML report includes results, embedded fallback previews and bundled TanStack Charts. It opens from disk without a server or network requests. Keep the adjacent `review/` folder with it for companion playback and native stills. Review labels and images before sharing; they may reveal project names or private footage. Raw `results.json` contains local paths. Share the redacted HTML and reviewed companion assets rather than raw results when those paths should remain private.
+The HTML report includes results, embedded fallback previews and bundled charts. It opens from disk without a server or network requests. Keep the adjacent `review/` folder with it for companion playback and native stills.
+
+The report replaces configured source paths and omits source fingerprints, local optimization profiles and blind votes. It can still contain identifying labels, camera metadata, machine details, review decisions and images. Inspect the HTML and companion assets before sharing. Keep raw `results.json` and cache records private.

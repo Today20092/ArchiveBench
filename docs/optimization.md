@@ -32,9 +32,9 @@ These are example tuning choices. A score says little about a particular edit or
 
 ArchiveBench compares complete settings within each format. A setting drops off the **3D Pareto frontier** if another matches or improves all three measures and improves at least one. The measures are higher weakest VMAF, fewer video bytes and less encoding time. Exact ties remain.
 
-When you upgrade a run, ArchiveBench rescores older finalists at the new frame interval. It reuses an intact encode. If a Standard upgrade stops partway through, the largest comparable group of sampled settings stays visible. You can resume the run in the same folder.
+Each setting needs one frame interval and one VMAF scorer across its tuning sections. Before applying the floor, ArchiveBench selects the finest available interval, then the largest group with the same scorer. Full-frame scores take precedence. In older entries without a scorer, a valid SSIM score identifies CPU libvmaf. Other entries without a scorer stay in a separate group.
 
-Full-frame scores take precedence. For a finished run, ArchiveBench uses the finest sampling shared across all tuning sections of a setting, then the largest group scored by the same backend. An older cache entry with a valid SSIM score identifies CPU libvmaf. Other unknown scorers stay separate. The report and CLI show how many complete settings were left out. The blind test and quality slider also require consistent scoring.
+Upgrades can rescore intact older finalists without encoding again. If a Standard upgrade stops partway and only sampled scores exist, the largest matching group takes precedence. A smaller comparison can change the best score or leave too few points for a knee. Check the scoring note in the app, report or `optimize` output (`scoring_notes` by format in JSON). Resume in the same folder to finish rescoring.
 
 Each chart then keeps only scores that improve as its own cost increases. Time and storage can have different **knees**. Each curve scales both axes from 0 to 1. The knee is the point farthest above the line between the endpoints, measured by `(scaled score − scaled cost) / √2`. It needs at least three points, a distance above 0.01 and no other point within 0.01 of that distance.
 
@@ -87,7 +87,7 @@ archivebench bench "D:\Next\Originals" --output runs/speed --goal fastest --floo
 
 **What it rewards.** The expected improvement is the possible percentage reduction in the best passing bytes (Smallest) or encode seconds (Fastest), weighted by probability. It accounts for the quality floor and any size cap. Within each encoder and effort, the eligible proposal with the highest expected improvement per predicted evaluation second goes first. A 6% gain in 2 seconds can beat 10% in 10 seconds.
 
-**When to stop.** Once that encoder and effort have three complete observations, the search can stop testing that pair if every modeled gain falls below your threshold. A best expected reduction of 6% clears 5% but falls short of 9%. Zero, the default, disables this percentage stop. Other limits still apply, including seven settings per encoder and effort. A measured 92.9 always fails a floor of 93. The threshold cannot guarantee savings or bound the gap to the best setting.
+**When to stop.** Once that encoder and effort have three complete observations, the search can stop testing that pair if every modeled gain falls below your threshold. A best expected reduction of 6% clears `--min-improvement-pct 5` but falls short of `--min-improvement-pct 9`. These are examples. Zero, the default, disables this percentage stop. Other limits still apply, including seven settings per encoder and effort. A measured 92.9 always fails a floor of 93. The threshold cannot guarantee savings or bound the gap to the best setting.
 
 **What to check.** Read **Predictions and measurements**, the stop reasons and the untested count. A predicted spread of one standard deviation differs from the paired source intervals above. Finding the quality boundary can leave faster settings unexplored. Searching for them can take more time even when the final encode is faster. For example, 10 extra minutes of search pay back after two input hours if you save 5 minutes of encoding per hour.
 
@@ -95,7 +95,10 @@ See [prior runs and cache reuse](benchmark.md#reuse-a-starting-setting), [option
 
 ## Did the extra testing pay off?
 
-For a completed **Fastest** search, compare the first setting that passed every tuning section with the final choice that passed fresh checks. The app and offline report let you vary project length. `archivebench optimize RUN` prints the projected saving per hour and the break-even footage length. This estimate looks back at measured results. Changing the length leaves the search, the stopping rule and the selected setting unchanged.
+For either a default or Bayesian **Fastest** search, compare the first complete tuning pass with the final choice that passed fresh checks. This estimate looks back at measured results. It never changes the search, the stopping rule or the choice.
+
+- In the app, open **Find your balance**. In the offline report, use **Measured tradeoffs by format**. Under **Does extra testing save time?**, enter a positive **Project length in hours**. The example starts at four hours, separate from the report's main duration control.
+- For the Fastest example above, run `archivebench optimize runs/speed`. For scripts, `archivebench --json optimize runs/speed` returns `search_payback`. Multiply `seconds_saved_per_hour` by the input hours and subtract `extra_search_seconds` to get net seconds saved.
 
 Suppose a 30-second sample took 52.5 seconds to encode at the first passing setting and 48.75 seconds at the final setting. Both met the tuning floor. The first setting is a baseline only. The picture, file size and fresh checks can differ.
 
@@ -108,6 +111,8 @@ Suppose a 30-second sample took 52.5 seconds to encode at the first passing sett
 | Net saving on a 20-minute clip | −2.5 min |
 | Net saving on four hours, 4 × 7.5 − 5 | 25 min |
 
-Extra testing counts elapsed time from the first complete tuning pass to the end of the search. It excludes initial preparation and the separate fresh check. For older results that record only time through pack assembly, the estimate includes that overhead and says so. A replay, stale measurements or an unconfirmed choice cannot establish this comparison. If the first choice stays fastest, the extra tests bought no measured encoding time.
+Extra testing counts elapsed time from the first complete tuning pass to the end of the search. It excludes initial preparation and the separate fresh check. For older results that record only time through pack assembly, the estimate includes that overhead (`includes_pack`).
+
+The estimate needs a completed run with all trials newly measured, consistent timings, matching full-frame measurements and a validated frozen choice. It can appear even if the search left some settings untested. A cache hit, resumed trial or stricter floor that rules out either setting can hide it. If both settings took the same time, the report shows no gain and `break_even_source_seconds` is null.
 
 Use the projection for similar footage on the same computer. It assumes other costs stay equal and scales short sample timings, including encoder startup. A single timing can be noisy. The 5% and 9% stops do not predict your project's net saving.

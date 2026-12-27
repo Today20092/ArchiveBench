@@ -61,7 +61,7 @@ Open **Project storage** after preflight for [project totals and unknown costs](
 
 The search freezes one choice before fresh checks. You can tighten the limits to check that choice. To try another, start a new search. Depth upgrades, the pack floor slider and point refinement belong to the four-goal path.
 
-After a completed Fastest search with new measurements, look for the [break-even estimate](optimization.md#did-the-extra-testing-pay-off) under **Find your balance**. Change the example project length to see whether the projected encoding time saved covers the extra testing. The first passing setting is a tuning baseline. Only the final choice has passed the fresh check.
+After a Fastest run with all new measurements, look for **Find your balance → Does extra testing save time?** Change the [example project length](optimization.md#did-the-extra-testing-pay-off) to see whether the projected encoding time saved covers the extra testing. The app keeps this length when you change limits in the same run.
 
 ## Find your balance
 
@@ -80,7 +80,9 @@ The app automatically selects a difficult tuning scene and one format, preferrin
 
 **Next round** lets you repeat the test. A tentative tolerance needs two different pairs with positive gaps and at least two **Can’t tell** votes apiece. That requires at least three distinct encodes and four votes. ArchiveBench uses the smallest qualifying gap. Preferring the lower score, choosing between equal scores or preferring a picture at or below a gap you tied rules out an estimate.
 
-**Use tolerance** fills in **Tolerance below best VMAF** and recalculates your choice across the run's formats. It leaves the floor, preset pack, slider profile and saved preferences alone. Changing purpose restores the earlier tolerance unless you edited it or loaded preferences. Only counts for this run, scene, set of measured encodes and purpose stay on this computer. Reports omit them. **Reset these results → Confirm reset** clears just those counts. Edit an applied tolerance separately.
+**Use tolerance** fills in **Tolerance below best VMAF** and recalculates your choice across the run's formats. It leaves the floor, preset pack, slider profile and saved preferences alone. A change of purpose or measurements restores the earlier tolerance unless you edited it or loaded preferences. If an upgrade or refinement changes the evidence, reopen the test.
+
+The slider and blind test compare settings with matching frame intervals and scorers. The app stores local vote counts for this run, scene, set of measured encodes and purpose. Reports omit them. **Reset these results → Confirm reset** clears just those counts. Edit an applied tolerance separately.
 
 ## Manage local preferences
 

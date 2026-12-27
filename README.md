@@ -79,15 +79,15 @@ Scout gives you starting settings. For a validated choice, check that the same s
 
 ### From the command line
 
-Add `--json` for output that scripts and agents can read. The [terminal workflow](docs/terminal-workflow.md) covers review and export. Blind voting needs the Web UI.
+Add [`--json`](docs/terminal-workflow.md#read-command-results) before or after the command for scripts and agents. The [terminal workflow](docs/terminal-workflow.md) covers review and export. Blind voting needs the Web UI.
 
 ```powershell
 # Compare measured settings, then save the pack
 archivebench bench "D:\Project\clip.mov" --output runs/scout --depth scout
 archivebench optimize runs/scout --priority time --tolerance 0.5
-archivebench pack runs/scout/results.json --save "D:\Archive Presets"
+archivebench --json pack runs/scout/results.json --save "D:\Archive Presets"
 
-# Replace the example preset filename with a path printed by pack
+# Check warnings and use the chosen preset's path from saved
 archivebench job create "D:\Project\archive-job.json" `
   --source "D:\Project\Originals" `
   --output "D:\Project\Archived" `
@@ -113,7 +113,7 @@ Testing every setting would take hours. ArchiveBench starts small and adds tests
 
 Upgrade in the same folder to reuse finished encodes. These times are default allowances per run. The CLI starts with one scene for a pack. Use `--scenes 3` to request more.
 
-For a single size or speed goal, [Bayesian search](docs/optimization.md#choose-the-next-test) can estimate which setting is worth testing next. It can take more tests. Compare [search accuracy and cost](docs/roadmap.md#compare-search-accuracy) before setting an early stop.
+For a single size or speed goal, [Bayesian search](docs/optimization.md#choose-the-next-test) can estimate which setting is worth testing next. It can take more tests. Compare [search accuracy and cost](docs/roadmap.md#compare-search-accuracy) before setting an early stop. After a Fastest run, check [how much footage would repay the extra testing](docs/optimization.md#did-the-extra-testing-pay-off).
 
 Quality is measured with [VMAF](https://github.com/Netflix/vmaf), a model that predicts how viewers rate a picture. It is not a percentage of the original quality, and it does not show whether footage will grade well. Read the [method and limits](docs/benchmark.md) before you rely on a score.
 
