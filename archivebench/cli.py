@@ -649,13 +649,37 @@ def build_parser() -> argparse.ArgumentParser:
         "--refresh", action="store_true", help="Bypass cached capability observations"
     )
     scan = commands.add_parser(
-        "scan", help="List eligible clips; proxies/generated archives excluded"
+        "scan",
+        help="List eligible clips; proxies/generated archives excluded. With --identify, compare "
+        "one clip with documented camera recording modes",
     )
-    scan.add_argument("source", type=Path, help="Folder to search")
+    scan.add_argument("source", type=Path, help="Folder to search, or one clip with --identify")
     scan.add_argument(
         "--limit",
         type=int,
         help="List at most N clips, as {clips, count, truncated, next} instead of a bare array",
+    )
+    scan.add_argument(
+        "--identify",
+        action="store_true",
+        help="Show one clip's facts, the camera manual modes that could match, and what you state, "
+        "kept apart. It changes no setting, preset or file",
+    )
+    known = scan.add_argument_group("with --identify")
+    known.add_argument("--camera", help="Camera model you used, such as DC-S5M2X")
+    known.add_argument("--firmware", help="Camera firmware version, such as 3.2")
+    known.add_argument(
+        "--recorder",
+        choices=("card", "external"),
+        help="Recorded on the camera's card, or by an external recorder",
+    )
+    known.add_argument("--stated-mode", metavar="MODE", help="Mode id or name you believe it is")
+    known.add_argument("--log-profile", help="Profile you know was used, such as V-Log")
+    known.add_argument(
+        "--gop-seconds",
+        type=float,
+        metavar="N",
+        help="Also decode the first N seconds (3 to 10) to tell ALL-Intra from Long GOP",
     )
     contents = commands.add_parser(
         "contents",
@@ -1542,7 +1566,35 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             value["eye_profile"] = load_eye_profile()
             value["advisories"] = collect_advisories(telemetry=value["telemetry"])
             emit(value)
+        elif args.command == "scan" and args.identify:
+            from .recording_modes import identify, observe, read_gop
+
+            require_sources([args.source])
+            if not args.source.is_file() or args.limit is not None:
+                raise ValueError("--identify reads one clip; give a file and leave out --limit")
+            info = probe(args.source)
+            video, gop = primary(info), None
+            if args.gop_seconds is not None:
+                rate = video.get("avg_frame_rate")
+                gop = read_gop(args.source, video["index"], rate, args.gop_seconds)
+            stated = {
+                "camera": args.camera,
+                "firmware": args.firmware,
+                "recorder": args.recorder,
+                "mode": args.stated_mode,
+                "log_profile": args.log_profile,
+            }
+            emit(
+                {
+                    "file": str(args.source),
+                    **identify(observe(info, gop), stated),
+                    "untrusted_fields": ["observed"],
+                }
+            )
         elif args.command == "scan":
+            only = ("camera", "firmware", "recorder", "stated_mode", "log_profile", "gop_seconds")
+            if any(getattr(args, name) is not None for name in only):
+                raise ValueError("Options that describe one clip need --identify")
             if not args.source.is_dir():
                 print(
                     f"Warning: {args.source} is not a folder, so no clips are listed.",
