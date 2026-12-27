@@ -32,6 +32,7 @@ from .choices import OPTIONS, USES, job_parts, option_presets
 from .contents import contents_text, preview_contents, shorten
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
+from . import problems
 from . import recovery as archive_recovery
 from .hardware_limits import check_capability, LAYOUTS
 from . import optimization
@@ -262,6 +263,7 @@ EXAMPLES = {
     "review": "archivebench review inspect --results runs/my-test/results.json",
     "recovery": "archivebench --json recovery history D:/Recovery",
     "acceptance": "archivebench acceptance inspect --output E:/Archive",
+    "problem": "archivebench --json problem list --output E:/Archive",
     "matrix": "archivebench --json matrix D:/Footage/clip.mov",
     "scenes": "archivebench --json scenes D:/Footage/clip.mov --count 3",
     "bench": "archivebench --json bench D:/Footage/clip.mov --output runs/scout --depth scout",
@@ -897,6 +899,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="record: something the replacement lost; repeatable; blocks acceptance",
     )
+    problems.add_arguments(
+        commands.add_parser(
+            "problem", help="Report a problem with an archived clip; changes nothing else"
+        )
+    )
     matrix = commands.add_parser(
         "matrix",
         help="Inspect Hardware x Format compatibility matrix for footage",
@@ -1317,6 +1324,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 )
             )
             emit(value)
+        elif args.command == "problem":
+            emit(problems.run_command(args))
         elif args.command == "plan":
             config = json.loads(args.config.read_text(encoding="utf-8"))
             validate_config(config)
