@@ -5,6 +5,9 @@ carry the unit: `*_gib` is binary (2**30 bytes), `*_gb` is decimal (10**9 bytes,
 cloud bills count), `*_mbps` is megabits per second. Money comes only from rates the file gives. A
 missing rate or measurement is reported as unknown (null, with a reason in `unknown`), never as zero.
 Nothing here reads footage, changes a file or approves a replacement.
+
+`next_hour` adds this computer's recorded encode and verification times from `timing.py`: advice on
+what one more hour of work like the most recent run would save, or unknown.
 """
 
 import json
@@ -13,6 +16,8 @@ from fractions import Fraction
 from itertools import product
 from pathlib import Path
 from typing import Any
+
+from .timing import MIN_RUNS, PARTS, estimate, history
 
 GIB = 2**30
 GB = 10**9
@@ -49,6 +54,7 @@ TOP_KEYS = {
     "electricity_price_per_kwh",
     "places",
     "restores",
+    "footage_hours",
 }
 PLACE_COMMON = {"cloud", "watts", "write_mbps", "download_mbps"}
 PLACE_LOCAL = {"free_gib", "disk_capacity_gb", "disk_price"}
@@ -162,6 +168,9 @@ def validate(doc: dict[str, Any]) -> None:
     _only(basis, BASIS_KEYS, "basis")
     if not all(isinstance(value, str) for value in basis.values()):
         raise ValueError("basis values must be text")
+
+    if "footage_hours" in doc:
+        _check_number(doc["footage_hours"], "footage_hours", positive=True)
 
     for key in ("encode_hours", "verify_hours", *MONEY_TOP):
         if key in doc:
@@ -505,10 +514,65 @@ def _evaluate(doc: dict[str, Any]) -> dict[str, Any]:
     return {"plans": plans, "break_even": break_even}
 
 
+# --- The next hour of encoding ------------------------------------------------------------------
+
+
+def _recorded_rate(observations: list[dict]) -> tuple[list[Fraction] | None, int]:
+    """Low and high hours of footage that one hour of work covers, from runs like the latest one."""
+    latest = next((r for r in reversed(observations) if r.get("stage") == "encode"), None)
+    facts = None if latest is None else {part: latest.get(part) for part in PARTS}
+    stages = [
+        estimate(observations, stage, facts, SECONDS_PER_HOUR)
+        for stage in ("encode", "verification")
+    ]
+    runs = min(stage["runs"] for stage in stages)
+    if any(stage["status"] != "predicted" for stage in stages):
+        return None, runs
+    seconds = [sum(stage[key] for stage in stages) for key in ("high_seconds", "low_seconds")]
+    return [Fraction(SECONDS_PER_HOUR) / Fraction(value) for value in seconds], runs
+
+
+def _next_hour(
+    doc: dict[str, Any], results: list[dict[str, Any]], observations: list[dict]
+) -> dict[str, Any]:
+    """What one more hour of work would save by replacing originals instead of keeping them."""
+    rate, runs = _recorded_rate(observations)
+    reasons = []
+    if rate is None:
+        reasons.append(f"{runs} of {MIN_RUNS} comparable recorded runs on this computer")
+    if "footage_hours" not in doc:
+        reasons.append("footage_hours not given (length of the footage behind the sizes)")
+    space: Any = None
+    money: Any = None
+    if rate is not None and "footage_hours" in doc:
+        spaces, moneys = [], []
+        for variant, result in zip(_variants(doc), results, strict=True):
+            keep, replace = (result["plans"][name] for name in ("keep", "replace"))
+            saved = keep["bytes"]["stored"] - replace["bytes"]["stored"]
+            totals = [plan["money"]["total_over_horizon"] for plan in (keep, replace)]
+            for speed in rate:
+                share = speed / _exact(variant["footage_hours"])
+                spaces.append(saved * share)
+                moneys.append(None if None in totals else (totals[0] - totals[1]) * share)
+        space, money = _merge(spaces), _merge(moneys)
+        if money is None:
+            reasons.append("money: a price is missing (see the unknown lines of the plans)")
+    return {
+        "status": "unknown" if space is None else "estimate",
+        "footage_hours": None if rate is None else _merge(rate),
+        "bytes_saved": space,
+        "money_saved_over_horizon": money,
+        "recorded_runs": runs,
+        "reasons": reasons,
+        "note": "Advice only: assumes the next footage is like this set and like the latest "
+        "recorded run, and that you approve replacing its originals.",
+    }
+
+
 # --- Public calculation and output ---------------------------------------------------------------
 
 
-def calculate(doc: dict[str, Any]) -> dict[str, Any]:
+def calculate(doc: dict[str, Any], observations: list[dict] | None = None) -> dict[str, Any]:
     validate(doc)
     if _corner_count(doc) > MAX_COMBINATIONS:
         raise ValueError(
@@ -538,6 +602,7 @@ def calculate(doc: dict[str, Any]) -> dict[str, Any]:
         },
         "plans": plans,
         "break_even_vs_keep": break_even,
+        "next_hour": _next_hour(doc, results, history() if observations is None else observations),
         "combinations": len(results),
     }
 
@@ -646,4 +711,12 @@ def format_text(result: dict[str, Any]) -> str:
             f"Break-even, {TITLES[name].lower()} against keeping: "
             f"{_break_text(result['break_even_vs_keep'][name])}"
         )
+    ahead = result["next_hour"]
+    text = (
+        f"Next hour of encoding: saves {_show(ahead['bytes_saved'])} bytes and "
+        f"{_show(ahead['money_saved_over_horizon'])} money over the horizon."
+    )
+    if ahead["reasons"]:
+        text += " Unknown because: " + "; ".join(ahead["reasons"]) + "."
+    lines += [text, ahead["note"]]
     return "\n".join(lines)

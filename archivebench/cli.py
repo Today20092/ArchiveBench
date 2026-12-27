@@ -279,9 +279,11 @@ EXAMPLES = {
     "calibrate": "archivebench --json calibrate apply runs/scout/results.json --floor 90",
     "workspace": "archivebench --json workspace init D:/ArchiveWorkspace",
     "ownership": "archivebench --json ownership ownership.json",
+    "offload": "archivebench --json offload offload.json",
     "evidence": 'archivebench --json evidence import runs/scout --scope "Client A"',
     "client": "archivebench --json client check project-job.json --rules client-a.json",
     "suggest": 'archivebench --json suggest clip.mov --scope "Client A" --goal smallest',
+    "replay": 'archivebench --json replay --scope "Client A" --goal smallest',
     "defects": "archivebench --json defects clip.mov encode.mkv --start 12 --seconds 10",
     "look": "archivebench --json look clip.mov encode.mkv --lut my.cube --lut-kind look",
     "ui": "archivebench ui --run runs/scout",
@@ -733,6 +735,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also propose one option per group that fits on --destination, keeping this margin free",
     )
     contents.add_argument(
+        "--fit-floor",
+        type=float,
+        metavar="VMAF",
+        help="Propose only options whose measured sections all reach this score",
+    )
+    contents.add_argument(
+        "--fit-delivery",
+        metavar="WxH",
+        help="Propose fewer pixels only where a later crop still fills this delivery size",
+    )
+    contents.add_argument(
+        "--fit-position",
+        nargs=2,
+        type=float,
+        metavar=("X", "Y"),
+        help="Centre of that crop as shares of the picture as played, each between 0 and 1",
+    )
+    contents.add_argument(
         "--files", action="store_true", help="List every file with its group and reason"
     )
     explain = commands.add_parser(
@@ -802,6 +822,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="FILE",
         help="Protected original, as a path inside the folder; repeatable",
+    )
+    reframing.add_argument(
+        "--preset",
+        type=Path,
+        action="append",
+        help="Measured preset, one per picture size, for its forecast of bytes; repeatable",
+    )
+    reframing.add_argument(
+        "--preview",
+        type=Path,
+        metavar="FOLDER",
+        help="Write one still of one clip per size, cropped and scaled to the delivery",
+    )
+    reframing.add_argument(
+        "--at", type=float, default=0, metavar="SECONDS", help="Where the preview still is taken"
     )
     bench = commands.add_parser("benchmark", help="Run or resume a saved experiment")
     bench.add_argument("config", type=Path, help="Saved configuration from setup")
@@ -1029,8 +1064,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     totals.add_argument("folders", type=Path, nargs="+", help="Archive folders")
     totals.add_argument(
-        "--redact", action="store_true", help="Leave out paths, file names and notes"
+        "--redact",
+        action="store_true",
+        help="Make a report for a client: counts, sizes and dates, no paths, names or notes",
     )
+    totals.add_argument(
+        "--clients", type=Path, help='JSON file that names a client per folder: {"folder": "name"}'
+    )
+    totals.add_argument("--client", help="Report on this client's folders only; needs --clients")
     matrix = commands.add_parser(
         "matrix",
         help="Inspect Hardware x Format compatibility matrix for footage",
@@ -1253,6 +1294,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ownership.add_argument("assumptions", type=Path, help="JSON file of your own assumptions")
     add_suggest_parser(commands)
+    offload = commands.add_parser(
+        "offload",
+        help="Calculate whether another computer would finish a job sooner; sends nothing",
+    )
+    offload.add_argument("numbers", type=Path, help="JSON file of your own numbers")
+    add_replay_parser(commands)
     evidence = commands.add_parser(
         "evidence",
         help="Keep a private index of saved runs and archive jobs, per client or project",
@@ -1417,6 +1464,16 @@ def run_suggest(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
 
     names = ("goal", "floor", "preset", "as_of", "ffmpeg", "ffprobe")
     emit(suggest(args.clip, args.scope, **{name: getattr(args, name) for name in names}))
+
+
+def add_replay_parser(commands: Any) -> None:
+    summary = "Check on saved results whether past evidence orders settings well (read-only)"
+    action = commands.add_parser("replay", help=summary, description=summary)
+    action.add_argument("--scope", required=True, help="Client or project whose evidence to use")
+    action.add_argument(
+        "--goal", required=True, choices=("smallest", "fastest"), help="What counts as best"
+    )
+    action.add_argument("--floor", type=float, default=93, help="Minimum VMAF (default 93)")
 
 
 def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
@@ -1596,9 +1653,15 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             if value.get("ok") is False:
                 raise SystemExit(1)
         elif args.command == "overview":
-            report = archive_overview.overview(args.folders)
+            folders, client = args.folders, args.client
+            named = archive_overview.load_clients(args.clients) if args.clients else None
+            if client is not None and named is None:
+                raise ValueError("--client needs --clients")
+            if named is not None and (args.redact or client is not None):
+                folders, client = archive_overview.client_folders(folders, named, client)
+            report = archive_overview.overview(folders, named)
             if args.redact:
-                report = archive_overview.redacted(report)
+                report = archive_overview.redacted(report, client)
             if args.json:
                 emit(report)
             else:
@@ -1918,7 +1981,15 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             from .reframe import reframe
 
             require_sources([args.source])
-            emit(reframe(args.source, args.delivery, args.position, args.compare, args.keep))
+            presets = [json.loads(p.read_text(encoding="utf-8")) for p in args.preset or []]
+            emit(
+                reframe(
+                    *(args.source, args.delivery, args.position, args.compare, args.keep),
+                    presets=presets,
+                    preview=args.preview,
+                    at=args.at,
+                )
+            )
         elif args.command == "contents":
             require_sources([args.source])
             if os.name == "nt" and any('"' in word for word in sys.argv):
@@ -1932,6 +2003,9 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 copy_of=args.copy_of,
                 destination=args.destination,
                 fit_reserve_bytes=args.fit_reserve_bytes,
+                fit_floor=args.fit_floor,
+                fit_delivery=args.fit_delivery,
+                fit_position=args.fit_position,
                 **choice_inputs(args),
             )
             steps = []
@@ -2665,10 +2739,22 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 emit(result)
             else:
                 print(format_text(result))
+        elif args.command == "offload":
+            from .offload import calculate, format_text, load
+
+            result = calculate(load(args.numbers))
+            if args.json:
+                emit(result)
+            else:
+                print(format_text(result))
         elif args.command == "evidence":
             run_evidence(args, emit)
         elif args.command == "suggest":
             run_suggest(args, emit)
+        elif args.command == "replay":
+            from .replay import replay
+
+            emit(replay(args.scope, goal=args.goal, floor=args.floor))
         elif args.command == "ui":
             from .ui import serve_ui
 
