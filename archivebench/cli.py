@@ -24,6 +24,7 @@ from .formats import RESOLUTIONS, VARIANT_PRESETS, format_variants, output_video
 from .locks import lock_owner, recoverable
 from .validation import quality_targets, validation_sections
 from .presets import inspect_preset, make_preset, resolve_settings, starter_paths
+from .programs import identified
 from .experiments import experiment_plan
 from .jobs import create_job, discover_job, plan_report, resume_destination, run_job
 from .selection import selected_job
@@ -1655,7 +1656,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             if contents["status"] == "interrupted":
                 raise KeyboardInterrupt
         elif args.command == "benchmark":
-            with recoverable(args.output):
+            with recoverable(args.output), identified(args.output):
                 result = benchmark(args.config, args.output)
             fixed = result["config"].get("strategy") == "fixed"
             page = args.output / "report.html" if fixed else write_report(result, args.output)

@@ -5,7 +5,7 @@ import json
 import shutil
 import sqlite3
 import sys
-from contextlib import suppress
+from contextlib import closing, suppress
 from functools import partial
 
 import pytest
@@ -63,6 +63,7 @@ def run_record(trials, footage="card one", build="ffmpeg one", **changes):
             name: {
                 "version": f"{name} version 8.1.2-full Copyright\n--prefix={PRIVATE}\\build",
                 "sha256": sha([build, name]),
+                "identity_of": "program",
             }
             for name in ("ffmpeg", "ffprobe")
         },
@@ -330,6 +331,27 @@ def test_each_observation_keeps_the_identities_that_tell_encodes_apart(tmp_path)
     assert changed("footage", footage) == {"source", "section"}
     assert changed("setting", run_record([trial("a", 10.125, quality=30)])) == {"setting"}
     assert changed("build", run_record([trial("a", 10.125)], build="ffmpeg two")) == {"build"}
+
+
+def test_only_proven_programs_name_a_tool_build(tmp_path, monkeypatch):
+    def build(scope, note):
+        record = run_record([trial("a", 10.125)])
+        for tool in record["tools"].values():
+            tool["identity_of"] = note
+        evidence.import_evidence(scope, [write_run(tmp_path / scope, record)])
+        document = only_document(scope)
+        [found] = {row["build"] for row in document["observations"][:1]}
+        assert ("tool build" in document["facts"]["unknown"]) == (found is None)
+        return found
+
+    assert build("Proven", "program")
+    assert build("Launcher", "launcher") is build("Older version", None) is None
+    assert build("Unknown note", "program (unverified)") is None
+    # An index that an older version filled stays readable, without its unproven build.
+    with closing(sqlite3.connect(evidence.index_path())) as db, db:
+        db.execute("UPDATE observation SET build = ?", ("0" * 64,))
+    assert only_document("Older version")["observations"][0]["build"] is None
+    assert only_document("Proven")["observations"][0]["build"] == "0" * 64
 
 
 def test_missing_identities_are_unknown_not_guessed(tmp_path):

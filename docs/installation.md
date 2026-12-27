@@ -131,7 +131,7 @@ The tested Windows synthetic smoke used a 3-second 24 fps, 640×360 10-bit 4:2:0
 
 If `doctor` cannot find FFmpeg/ffprobe, fix PATH and open a new terminal. If `libvmaf` is absent, select a build containing it before running quality tests. An unavailable GPU encoder is a reported failed probe; it does not justify silently changing Match source to a lower-chroma format.
 
-For the benchmark, saved `ffmpeg` and `ffprobe` fields can select explicit executable paths. They remain local configuration data. Agent-operated archive and cleanup jobs also need the chosen tools available on PATH.
+For the benchmark, saved `ffmpeg` and `ffprobe` fields can select explicit executable paths. They remain local configuration data. Launchers from Chocolatey, Scoop and winget work too; see [which FFmpeg a run used](benchmark.md#which-ffmpeg-a-run-used). Agent-operated archive and cleanup jobs also need the chosen tools available on PATH.
 
 ## Install the optional agent skill
 

@@ -168,7 +168,7 @@ export function archivePreset(result, trial, floor = null) {
   const environment = Object.fromEntries(['platform','cpu','logical_cpus','nvidia_gpu_driver_memory'].filter(key => result.environment?.[key] != null).map(key => [key,result.environment[key]]));
   for (const key of ['ffmpeg','ffprobe']) {
     const tool = result.tools?.[key] ?? result.environment?.[key];
-    if (tool) environment[key] = {version:tool.version,sha256:tool.sha256};
+    if (tool) environment[key] = {version:tool.version,sha256:tool.sha256,...(tool.identity_of && {identity_of:tool.identity_of})};
   }
   const footage = samples.map(sample => Object.fromEntries(['width','height','pix_fmt','fps','color_space','color_transfer','color_primaries'].filter(key => sample.video?.[key] != null).map(key => [key,sample.video[key]])));
   const codecName = trial.preset_codec ?? (trial.encoder.includes('265') || trial.encoder.includes('hevc') ? 'HEVC' : trial.encoder.includes('av1') || trial.encoder === 'librav1e' ? 'AV1' : trial.encoder.includes('264') ? 'H.264' : 'VP9');
