@@ -9,7 +9,7 @@
 - Install FFmpeg and ffprobe on PATH; the [Linux installer](#ffmpeg-on-linux) can add its own copy. Choose a full build with `libvmaf` and the software encoders you want to test. The [FFmpeg download page](https://ffmpeg.org/download.html) links to platform builds. Windows full builds are available from [Gyan](https://www.gyan.dev/ffmpeg/builds/).
 - Allow scratch space for lossless sample references, candidate clips and optional review assets. The source files remain in place.
 
-ArchiveBench has zero Python runtime dependencies (it uses the standard library HTTP/SSE server for its local Web UI). Node is not needed to run ArchiveBench, open the Web UI, or view reports. Git is needed only for the source-checkout route below. FFmpeg is not bundled with ArchiveBench; you install it, or the installer downloads it from its publisher.
+ArchiveBench has one Python dependency, [`blake3`](https://pypi.org/project/blake3/), which hashes archive files. Every install command below adds it by itself, as a ready-made wheel for Windows, macOS and Linux. The local Web UI uses the standard library's HTTP/SSE server. Node is not needed to run ArchiveBench, open the Web UI, or view reports. Git is needed only for the source-checkout route below. FFmpeg is not bundled with ArchiveBench; you install it, or the installer downloads it from its publisher.
 
 ## One-line installer (recommended)
 

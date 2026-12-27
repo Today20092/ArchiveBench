@@ -6,9 +6,10 @@ from pathlib import Path
 from typing import Any
 
 from .archive import manifest_owned, read_manifest, safe, verify_archive
-from .core import digest, fingerprint, probe, save
+from .core import fingerprint, probe, save
 from .presets import resolve_settings
 from .formats import retention
+from .hashes import matches
 from .locks import locked
 from .mux import suffix
 
@@ -82,7 +83,9 @@ def inspect_acceptance(
         if relative.casefold() in seen or output != root / (relative + suffix(settings)):
             raise ValueError("Duplicate record or mapping mismatch")
         seen.add(relative.casefold())
-        if digest(source) != record["source_hash"] or digest(output) != record["output_hash"]:
+        if not (
+            matches(source, record["source_hash"]) and matches(output, record["output_hash"])
+        ):
             raise ValueError("Source/output changed; acceptance invalid")
         if 1 - output.stat().st_size / source.stat().st_size < settings.get("minimum_saving", 0.1):
             raise ValueError("Insufficient actual savings")

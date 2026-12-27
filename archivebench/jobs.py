@@ -25,7 +25,6 @@ from .archive import (
 from .camera_boxes import describe as camera_boxes
 from .core import (
     crop,
-    digest,
     fingerprint,
     inspect_source,
     primary,
@@ -36,6 +35,7 @@ from .core import (
     validate_output,
 )
 from .formats import output_video, retention
+from .hashes import matches
 from .planning import file_estimates, project_plan, project_text
 from .presets import inspect_preset, make_preset, resolve_settings, starter_paths
 from .mux import suffix, stream_gaps
@@ -145,7 +145,7 @@ def completed_deletions(job: dict[str, Any]) -> dict[str, dict]:
             or replacement != output / (relative + suffix(settings))
         ):
             raise ValueError("Deleted-original record mapping/settings do not match saved job")
-        if not replacement.is_file() or digest(replacement) != record["output_hash"]:
+        if not replacement.is_file() or not matches(replacement, record["output_hash"]):
             raise ValueError("Deleted-original replacement changed/missing")
         completed[relative] = record
     return completed

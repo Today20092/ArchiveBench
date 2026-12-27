@@ -1237,3 +1237,25 @@ def test_a_skip_at_another_quality_is_not_the_unfinished_work(tmp_path):
     record = run_record([], strategy="fixed", skipped=skips)
     record["work"] = [{**work, "quality": 28, "status": "failed", "reason": "why"}]
     assert set(run_rows(tmp_path / "run", record)) == {"work/1", "skipped/1"}
+
+
+@pytest.mark.parametrize("field", ["source_hash", "output_hash"])
+@pytest.mark.parametrize("name", ["", "blake3:", "BLAKE3:", "future-hash:"])
+def test_a_forgotten_archived_file_stays_forgotten_with_any_algorithm(tmp_path, field, name):
+    folder = write_job(tmp_path / "archive", ["verified"])
+    value = name + sha("footage")
+
+    def change(manifest):
+        manifest["records"][0][field] = value
+
+    row = archive_rows(folder, change)["records/1"]
+    found = {"": f"sha256:{value}", "blake3:": value}.get(name)
+    if field == "source_hash":
+        assert row["source"] == found
+    else:
+        algorithm, _, output = (found or "sha256:").partition(":")
+        assert row["facts"][f"output_{algorithm}"] == (output or None)
+    forget(CLIENT_A)
+    assert blocked(tmp_path / "later", {"x": value})
+    assert blocked(tmp_path / "later", {"x": sha("footage")})
+    assert not blocked(tmp_path / "later", {"x": name + sha("other footage")})

@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from .archive import manifest_owned, read_manifest, safe
-from .core import digest, fingerprint
+from .core import fingerprint
 from .formats import retention
+from .hashes import check_algorithm, file_hash
 from .jobs import validate_job
 from .mux import suffix
 from .presets import resolve_settings
@@ -49,8 +50,9 @@ def _relative(name: str) -> str:
 
 
 def _hash(value: str) -> str:
-    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
-        raise ValueError("Missing or invalid SHA-256 evidence")
+    if not isinstance(value, str) or not re.fullmatch(r"([\w-]+:)?[0-9a-f]{64}", value):
+        raise ValueError("Missing or invalid hash evidence")
+    check_algorithm(value)
     return value
 
 
@@ -130,8 +132,8 @@ def _snapshot(root: Path) -> tuple[Path, dict]:
                 raise ValueError("Mapping or settings differ from saved job")
             row.update(
                 output=output,
-                sha256=_hash(record["output_hash"]),
-                source_sha256=_hash(record["source_hash"]),
+                hash=_hash(record["output_hash"]),
+                source_hash=_hash(record["source_hash"]),
                 settings=_settings(settings),
             )
             before, after = record.get("source_bytes"), record.get("output_bytes")
@@ -168,19 +170,21 @@ def _check(data: dict, root: Path, bundle: Path) -> dict[str, Any]:
                         raise ValueError("Invalid unarchived item")
                     results.append({"source": original, "status": row["status"]})
                     continue
-                _hash(row["source_sha256"])
+                _hash(row["source_hash"])
                 if row["output"] != original + suffix(row["settings"]):
                     raise ValueError("Invalid inventory mapping")
             name = _relative(row["output"])
             if name.casefold() in seen:
                 raise ValueError("Duplicate inventory path")
             seen.add(name.casefold())
-            expected = _hash(row["sha256"])
+            expected = _hash(row["hash"])
             path = safe(folder / name, folder)
             status = "missing"
             if path.is_file():
-                actual = digest(path)
+                actual = file_hash(path, expected)
                 status = "match" if actual == expected else "changed"
+                # shortcut: equal files hashed with different algorithms are not reported as
+                # duplicates; hash both ways if a mixed archive ever needs that.
                 if actual in hashes:
                     duplicates.append({"group": group, "first": hashes[actual], "duplicate": name})
                 hashes.setdefault(actual, name)
@@ -231,15 +235,15 @@ def export_inventory(
             if not path.is_file() or name.casefold() in copies:
                 raise ValueError("Select distinct regular companion files")
             copies[name.casefold()] = (name, path)
-    data.update(type="archive-recovery", version=1, project=project, companions=[])
+    data.update(type="archive-recovery", version=2, project=project, companions=[])
     bundle.mkdir(parents=True)
     for name, path in copies.values():
         target = safe(bundle / "companions" / name, bundle)
         target.parent.mkdir(parents=True, exist_ok=True)
-        expected = digest(path)
+        expected = file_hash(path)
         with path.open("rb") as src, target.open("xb") as dst:
             shutil.copyfileobj(src, dst)
-        data["companions"].append({"output": name, "sha256": expected})
+        data["companions"].append({"output": name, "hash": expected})
     result = _check(data, root, bundle)
     if any(
         row.get("group") == "companions" and row["status"] != "match" for row in result["results"]
@@ -268,10 +272,16 @@ def _load(bundle: Path) -> dict:
     if (
         not isinstance(data, dict)
         or data.get("type") != "archive-recovery"
-        or data.get("version") != 1
+        or data.get("version") not in (1, 2)
         or data.pop("binding", None) != fingerprint(data)
     ):
         raise ValueError("Unsupported or changed recovery inventory")
+    if data["version"] == 1:
+        # Version 1 could only hold SHA-256 and named its fields after it.
+        for row in (*data.get("files", []), *data.get("companions", [])):
+            for old, new in (("sha256", "hash"), ("source_sha256", "source_hash")):
+                if old in row:
+                    row[new] = row.pop(old)
     return data
 
 

@@ -6,6 +6,7 @@ import pytest
 
 from archivebench.cli import main
 from archivebench.core import digest, fingerprint
+from archivebench.hashes import file_hash
 from archivebench.jobs import create_job
 from archivebench.recovery import export_inventory, history, recheck
 
@@ -207,3 +208,71 @@ def test_cli_json(archive, tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit) as error:
         invoke("check", bundle, archive)
     assert error.value.code == 1 and json.loads(capsys.readouterr().out)["counts"]["missing"] == 1
+
+
+def rewrite(bundle, change):
+    path = bundle / "inventory.json"
+    data = json.loads(path.read_text())
+    del data["binding"]
+    change(data)
+    path.write_text(json.dumps({**data, "binding": fingerprint(data)}))
+
+
+def test_version_1_inventory_still_checks(archive, tmp_path):
+    bundle = tmp_path / "bundle"
+    (tmp_path / "edit.drp").write_bytes(b"project")
+    export_inventory(archive, bundle, "Project", tmp_path, ["edit.drp"])
+
+    def version_1(data):
+        data["version"] = 1
+        for row in data["files"]:
+            if "output" in row:
+                row["sha256"], row["source_sha256"] = row.pop("hash"), row.pop("source_hash")
+        for row in data["companions"]:
+            del row["hash"]
+            row["sha256"] = digest(tmp_path / "edit.drp")
+
+    rewrite(bundle, version_1)
+    before = (bundle / "inventory.json").read_bytes()
+    result = recheck(bundle, archive)
+    assert result["ok"] and result["counts"]["match"] == 3
+    assert history(tmp_path)["entries"][0]["project"] == "Project"
+    (archive / "cam/0.mov.archive.mkv").write_bytes(b"\x02")
+    assert recheck(bundle, archive)["counts"]["changed"] == 1
+    assert (bundle / "inventory.json").read_bytes() == before
+
+
+def test_inventory_of_an_archive_with_both_algorithms(archive, tmp_path):
+    path = archive / "archive-manifest.json"
+    manifest = json.loads(path.read_text())
+    file = archive / "cam/1.mov.archive.mkv"
+    manifest["records"][1].update(output_hash=file_hash(file), source_hash="blake3:" + "a" * 64)
+    path.write_text(json.dumps(manifest))
+    bundle = tmp_path / "bundle"
+    assert export_inventory(archive, bundle, "Project")["counts"]["match"] == 2
+    data = json.loads((bundle / "inventory.json").read_text())
+    assert data["version"] == 2 and data["files"][1]["hash"].startswith("blake3:")
+    assert data["files"][0]["hash"] == digest(archive / "cam/0.mov.archive.mkv")
+    for name in ("0", "1"):
+        good = (archive / f"cam/{name}.mov.archive.mkv").read_bytes()
+        (archive / f"cam/{name}.mov.archive.mkv").write_bytes(b"\x02")
+        assert recheck(bundle, archive)["counts"]["changed"] == 1
+        (archive / f"cam/{name}.mov.archive.mkv").write_bytes(good)
+    assert recheck(bundle, archive)["ok"]
+
+    rewrite(bundle, lambda data: data["files"][1].update(hash="xxh3:" + "a" * 64))
+    with pytest.raises(ValueError, match="Unknown hash algorithm 'xxh3'"):
+        recheck(bundle, archive)
+    rewrite(bundle, lambda data: data.update(version=3))
+    with pytest.raises(ValueError, match="Unsupported"):
+        recheck(bundle, archive)
+
+
+def test_unknown_algorithm_writes_no_bundle(archive, tmp_path):
+    path = archive / "archive-manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["records"][0]["output_hash"] = "xxh3:" + "a" * 64
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="Unknown hash algorithm 'xxh3'"):
+        export_inventory(archive, tmp_path / "bundle", "Project")
+    assert not (tmp_path / "bundle").exists()

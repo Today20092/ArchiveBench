@@ -12,7 +12,6 @@ from collections.abc import Callable
 from .core import (
     crop,
     color_args,
-    digest,
     encoding_filter,
     fingerprint,
     inspect_source,
@@ -27,6 +26,7 @@ from .encoders import EFFORTS, SPECS, options
 from .camera_boxes import describe as camera_boxes, restore as restore_camera_boxes
 from .mux import camera_data, validate_mux, suffix, mux_args, stream_gaps, timecode
 from .formats import output_video, retention, validate_formats
+from .hashes import check_algorithm, file_hash, matches
 from .job_summary import refresh_summary
 from .locks import locked
 from .hardware_limits import check_capability, require_capability
@@ -40,7 +40,14 @@ MANIFEST = "archive-manifest.json"
 def read_manifest(output_root: Path) -> dict[str, Any] | None:
     """The archive checkpoint manifest in `output_root`, or None before the first run."""
     path = safe(output_root / MANIFEST, output_root)
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    if not path.exists():
+        return None
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    # Refuse an unknown algorithm here, before a caller changes anything.
+    for record in manifest.get("records", []):
+        check_algorithm(record.get("source_hash"))
+        check_algorithm(record.get("output_hash"))
+    return manifest
 
 
 def manifest_owned(
@@ -514,7 +521,7 @@ def archive(
                     output_root,
                 )
                 record = next((r for r in manifest["records"] if r["source"] == str(path)), None)
-                original_hash = digest(path)
+                original_hash = file_hash(path, record["source_hash"] if record else None)
                 if (
                     job is not None
                     and record
@@ -550,7 +557,7 @@ def archive(
                         raise ValueError("Original changed since saved job")
                     if record["status"] in ("verified", "not_worth_encoding"):
                         if record["status"] == "verified" and (
-                            not output.exists() or digest(output) != record["output_hash"]
+                            not output.exists() or not matches(output, record["output_hash"])
                         ):
                             raise ValueError("Verified archive changed/missing")
                         log(f"Skip completed: {path.name}")
@@ -624,12 +631,12 @@ def archive(
                     temporary.replace(output)
                 else:
                     verify_archive(output, path, settings, ffmpeg, ffprobe)
-                if digest(path) != original_hash:
+                if not matches(path, original_hash):
                     raise ValueError("Source changed during encoding")
                 record["saving"] = 1 - output.stat().st_size / path.stat().st_size
                 record["source_bytes"] = path.stat().st_size
                 record["output_bytes"] = output.stat().st_size
-                record["output_hash"] = digest(output)
+                record["output_hash"] = file_hash(output)
                 record["status"] = "verified"
                 if record["saving"] < settings.get("minimum_saving", 0.1):
                     output.unlink()
@@ -682,8 +689,8 @@ def _legacy_replacements(
             expected = output_root / (str(source.relative_to(source_root)) + suffix(settings))
             if (
                 output != expected
-                or digest(source) != record["source_hash"]
-                or digest(output) != record["output_hash"]
+                or not matches(source, record["source_hash"])
+                or not matches(output, record["output_hash"])
             ):
                 raise ValueError("Source/output changed or path mismatch; cleanup refused")
             if 1 - output.stat().st_size / source.stat().st_size < settings.get(
@@ -797,7 +804,9 @@ def cleanup(
         try:
             for item in plan["files"]:
                 source, output = Path(item["source"]), Path(item["output"])
-                if digest(source) != item["source_hash"] or digest(output) != item["output_hash"]:
+                if not (
+                    matches(source, item["source_hash"]) and matches(output, item["output_hash"])
+                ):
                     raise ValueError(f"Files changed during cleanup checks: {source}")
                 source.unlink()
                 plan["deleted"].append(item["source"])
