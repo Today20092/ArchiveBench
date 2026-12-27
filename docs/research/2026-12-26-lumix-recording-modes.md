@@ -2,7 +2,7 @@
 
 Sourcing half of [issue #73](https://github.com/Today20092/ArchiveBench/issues/73), checked **2026-12-26**. Covers DC-S5M2, DC-S5M2X and DC-GH7. The first recognition code is described in [recording modes](../recording-modes.md).
 
-**Status:** manufacturer documents and FFmpeg source reading only. No camera file was probed. No entry here is validated or ready to promote.
+**Status:** from manufacturer documents and FFmpeg source reading. On 2026-12-27, original DC-S5M2X files were probed as well; see [what original files showed](#what-original-files-showed). Every other entry is still unchecked, and none may promote a preset.
 
 **Rule:** values, not verdicts. Keep what the file reports, what it could be, and what the user says as three separate things. A camera name, a high bitrate or a flat picture is never proof of Log. Nothing here may qualify a preset.
 
@@ -69,6 +69,9 @@ Bit depth, chroma and GOP come from the legend above each format's table (MP4: S
 | B15 | S2 136, SX 138 | `6K/24p/420/10-L` (same name as B14) | MOV | HEVC | 5952x3136 | 23.98p, 24000/1001 | 59.94 Hz | 10 | 4:2:0 | 200 | Long | yes¹ |
 | B16 | S2 136, SX 138 | `3.3K/24p/420/10-L` | MOV | HEVC | 3328x2496 | 23.98p, 24000/1001 | 59.94 Hz | 10 | 4:2:0 | 150 | Long | yes¹ |
 | B17 | G7 145 | `5.7K/24p/420/10-L` | MOV | HEVC | 5728x3024 | 23.98p, 24000/1001 | 59.94 Hz | 10 | 4:2:0 | 200 | Long | yes¹ |
+| B18 | SX 139 | `C4K/30p/422/10-L` | MOV | AVC | 4096x2160 | 29.97p, 30000/1001 | 59.94 Hz | 10 | 4:2:2 | 150 | Long | yes¹ |
+| B19 | SX 140 | `FHD/30p/422/10-L` | MOV | AVC | 1920x1080 | 29.97p, 30000/1001 | 59.94 Hz | 10 | 4:2:2 | 100 | Long | yes¹ |
+| B20 | SX 140 | `FHD/30p/422/10-I` | MOV | AVC | 1920x1080 | 29.97p, 30000/1001 | 59.94 Hz | 10 | 4:2:2 | 200 | All-I | yes¹ |
 | C1 | S2 139, SX 142, G7 150 | `4K/24p/420/10-L` | MOV | HEVC | 3840x2160 | 24.00p, 24/1 | 24.00 Hz | 10 | 4:2:0 | 150 | Long | yes¹ |
 | C2 | S2 139, SX 142, G7 150 | `4K/24p/422/10-L` | MOV | AVC | 3840x2160 | 24.00p, 24/1 | 24.00 Hz | 10 | 4:2:2 | 150 | Long | yes¹ |
 | C3 | S2 138, SX 141, G7 148 | `4K/25p/422/10-L` | MOV | AVC | 3840x2160 | 25.00p, 25/1 | 50.00 Hz | 10 | 4:2:2 | 150 | Long | yes¹ |
@@ -84,7 +87,7 @@ Bit depth, chroma and GOP come from the legend above each format's table (MP4: S
 
 Audio, useful for telling containers and proxies apart while the original audio is still there: MP4 is AAC 48 kHz/16 bit; MOV is LPCM 24 bit (S2 p. 784, SX p. 857, G7 p. 958; G7 also offers 32-bit float with an XLR adaptor). Proxy audio is LPCM 48 kHz/16 bit (pages in P1).
 
-**Left out:** the MP4, MOV, ProRes and MP4(Lite) tables hold 465 model-and-quality entries (S5M2 93, S5M2X 177, GH7 195; a mode on three models counts three times). Rows A1–E2 cover 70; **395 are left out**. These include most C4K, 3.3K, 5.7K, 5.8K, 4.4K and FHD modes, all interlaced modes (ArchiveBench rejects interlaced), high frame rates, and most 50 Hz and 24 Hz entries. Proxy and HDMI RAW are represented by one row each. S&Q, variable frame rate, HLG, live crop and anamorphic use are not listed as separate modes.
+**Left out:** the MP4, MOV, ProRes and MP4(Lite) tables hold 465 model-and-quality entries (S5M2 93, S5M2X 177, GH7 195; a mode on three models counts three times). Rows A1–E2 cover 73; **392 are left out**. Rows B18–B20 were added from original files and looked up only in SX, so S5M2 and GH7 may print them too. These include most C4K, 3.3K, 5.7K, 5.8K, 4.4K and FHD modes, all interlaced modes (ArchiveBench rejects interlaced), high frame rates, and most 50 Hz and 24 Hz entries. Proxy and HDMI RAW are represented by one row each. S&Q, variable frame rate, HLG, live crop and anamorphic use are not listed as separate modes.
 
 ## What ffprobe can and cannot show
 
@@ -153,6 +156,21 @@ All cases are progressive. `gop` summarises frame evidence.
 - **V-Log, any other Photo Style, and a baked LUT** in H.264, HEVC and ProRes 422, unless a real file shows a tag.
 - **S&Q and normal takes** at the same Rec Quality, apart from a possible audio difference.
 - **External and internal ProRes 422** with the same size and rate: not checked whether any tag differs.
+
+## What original files showed
+
+On 2026-12-27, original DC-S5M2X files were probed with their owner's permission. Only facts about the format are kept here. All were MOV, H.264 and V-Log. Their firmware is unknown: the files do not record it.
+
+| Checked | Seen in the files |
+| --- | --- |
+| Modes | B1, B2, B4, B18, B19 and B20. Each file fits exactly one entry, with the nominal bitrate from the camera's note |
+| Streams | `yuv422p10le`, progressive, `major_brand` `qt`, `compatible_brands` with `pana`, four mono `pcm_s24be` tracks and a `tmcd` track |
+| Profile name | `High 4:2:2` for Long GOP, `High 4:2:2 Intra` for ALL-Intra |
+| Frame types, first 3 seconds of one file per mode | Long GOP: an I picture every 15 frames. B1, B2 and B18 had no B pictures, B19 had them. ALL-Intra: every frame is an I keyframe |
+| Colour tags for V-Log | `color_range` `pc`, and `bt709` for matrix, primaries **and transfer**. The tags alone would mislead |
+| Camera note | The format tag `com.panasonic.Semi-Pro.metadata.xml` states maker, model, codec with nominal bitrate, `CaptureGamma` `V-Log` and `CaptureGamut` `V-Gamut` |
+
+The note can also hold a clip ID, dates and other private details, so ArchiveBench reads only the fields in this table. No file with another Photo Style or a baked look was found, so what the note says for those is still unknown.
 
 ## Unverified, and what a real file must confirm
 

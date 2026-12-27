@@ -29,6 +29,7 @@ from .choices import (
     require_presets,
 )
 from .core import fingerprint, primary, probe
+from .recording_modes import CAMERA_NOTE
 
 GROUPS = {
     "camera_clips": "Camera clips",
@@ -63,7 +64,7 @@ CAMERA_NAME = re.compile(
 )
 CAMERA_FOLDERS = {"dcim", "m4root", "xdroot", "avchd"}
 CAMERA_DATA = {"rtmd", "gpmd", "ctmd", "djmd", "dbgi"}
-CAMERA_TAGS = {"make", "com.apple.quicktime.make", "com.android.manufacturer"}
+CAMERA_TAGS = {"make", "com.apple.quicktime.make", "com.android.manufacturer", CAMERA_NOTE}
 EXPORT_FOLDERS = {"export", "exports", "render", "renders", "deliverables", "masters"}
 EXPORT_NAME = re.compile(r"(?:^|[^a-z])(?:final|master|export|render)(?:[^a-z]|$)", re.IGNORECASE)
 EDITORS = ("DaVinci Resolve", "Premiere", "Final Cut", "Media Encoder")

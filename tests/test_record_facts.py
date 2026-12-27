@@ -37,6 +37,9 @@ def test_camera_is_only_what_the_file_states():
     apple = {"com.apple.quicktime.make": "Apple", "com.apple.quicktime.model": "iPhone 15 Pro"}
     assert described({}, apple)["camera"] == "Apple iPhone 15 Pro"
     assert described({"MODEL": "Canon EOS R5", "MAKE": "Canon"})["camera"] == "Canon EOS R5"
+    lumix = "<Manufacturer>Panasonic</Manufacturer><ModelName>DC-S5M2X</ModelName>"
+    note = {"com.panasonic.Semi-Pro.metadata.xml": lumix}
+    assert described({}, note)["camera"] == "Panasonic DC-S5M2X"
     assert described({"model": " "}, {"encoder": "Lavf62"})["camera"] is None
 
 

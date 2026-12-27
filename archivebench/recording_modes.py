@@ -21,6 +21,17 @@ STREAM_FACTS = ("codec_name", "profile", "codec_tag_string", "pix_fmt", "field_o
 STREAM_FACTS += ("avg_frame_rate", "r_frame_rate")
 STREAM_FACTS += ("color_range", "color_space", "color_primaries", "color_transfer")
 MODEL_TAGS = ("com.apple.quicktime.model", "model")
+# Lumix cameras write this text into a MOV. It also holds serial numbers and can hold a place, so
+# only these fields are read.
+CAMERA_NOTE = "com.panasonic.semi-pro.metadata.xml"
+NOTE_FIELDS = {
+    "make": r"<Manufacturer>([^<]{1,60})</Manufacturer>",
+    "model": r"<ModelName>([^<]{1,60})</ModelName>",
+    "codec": r'<Codec(?: BitRate="\d{1,6}")?>([^<]{1,60})</Codec>',
+    "nominal_mbps": r'<Codec BitRate="(\d{1,6})">',
+    "gamma": r"<CaptureGamma>([^<]{1,60})</CaptureGamma>",
+    "gamut": r"<CaptureGamut>([^<]{1,60})</CaptureGamut>",
+}
 STATEMENTS = ("camera", "firmware", "recorder", "mode", "log_profile")
 NOT_MEASURED = {"kind": "not measured", "reason": "Frame types were not read"}
 # A Long GOP can open with one I picture, so a shorter window cannot show ALL-Intra.
@@ -29,6 +40,16 @@ INTRA_SECONDS = 2
 
 def catalog() -> dict[str, Any]:
     return json.loads(CATALOG.read_text(encoding="utf-8"))
+
+
+def camera_note(tags: dict[str, Any]) -> dict[str, Any] | None:
+    """The camera and recording settings in a Lumix file's own note; tag names in lower case."""
+    text = str(tags.get(CAMERA_NOTE, ""))
+    found = {key: re.search(pattern, text) for key, pattern in NOTE_FIELDS.items()}
+    note: dict[str, Any] = {key: hit and hit[1].strip() for key, hit in found.items()}
+    if not any(note.values()):
+        return None
+    return note | {"nominal_mbps": note["nominal_mbps"] and int(note["nominal_mbps"])}
 
 
 def _rate(value: Any) -> Fraction | None:
@@ -79,6 +100,7 @@ def observe(info: dict[str, Any], gop: dict[str, Any] | None = None) -> dict[str
         for part in (video, container)
         for key, value in part.get("tags", {}).items()
     }
+    note = camera_note(tags)
     return {
         **dict.fromkeys(STREAM_FACTS),
         **facts,
@@ -93,7 +115,10 @@ def observe(info: dict[str, Any], gop: dict[str, Any] | None = None) -> dict[str
         ],
         "container": container.get("format_name"),
         "major_brand": tags.get("major_brand"),
-        "model_tag": next((tags[key] for key in MODEL_TAGS if key in tags), None),
+        "model_tag": next(
+            (tags[key] for key in MODEL_TAGS if key in tags), note["model"] if note else None
+        ),
+        "camera_note": note,
         "gop": dict(gop or NOT_MEASURED),
     }
 
@@ -143,6 +168,10 @@ def _compare(entry: dict[str, Any], observed: dict[str, Any]) -> dict[str, list[
         row["against"].append(f"rate: file {wrong}, manual {entry['rate']}")
     else:
         row["fits"].append(f"rate: {entry['rate']}")
+    noted = (observed["camera_note"] or {}).get("nominal_mbps")
+    if noted and entry["nominal_mbps"]:
+        fact = f"nominal bitrate: camera note {noted} Mbps, manual {entry['nominal_mbps']} Mbps"
+        row["fits" if noted == entry["nominal_mbps"] else "against"].append(fact)
     if observed["field_order"] not in (None, "progressive"):
         row["against"].append("scan: the file is interlaced, the catalog lists progressive modes")
     return row
@@ -230,10 +259,15 @@ def _match(
 ) -> tuple[str, str, list[tuple[dict, dict]], list[tuple[dict, dict]]]:
     """Result, reason, candidates and same-size entries ruled out, before the user's own mode."""
     cameras = reference["cameras"]
-    camera = _camera(stated["camera"], cameras)
+    camera = _camera(stated["camera"] or observed["model_tag"], cameras)
     if camera is None:
         known = f"The catalog covers {', '.join(cameras)}."
-        why = "That camera is not in the catalog" if stated["camera"] else "No camera was stated"
+        named = stated["camera"] or observed["model_tag"]
+        why = (
+            "That camera is not in the catalog"
+            if named
+            else "No camera was stated and the file does not name one"
+        )
         return "unknown", f"{why}. The same numbers never prove a camera. {known}", [], []
     rows = [
         (entry, _compare(entry, observed))
@@ -265,9 +299,15 @@ def _match(
 
 
 def _log_profile(observed: dict[str, Any], stated: str | None) -> dict[str, Any]:
-    transfer = observed["color_transfer"]
+    transfer, note = observed["color_transfer"], observed["camera_note"]
     if transfer == "vlog":
         return {"name": "V-Log", "source": "file tag", "reason": "color_transfer is vlog"}
+    if note and note["gamma"]:
+        reason = (
+            f"The camera noted {note['gamma']} when it recorded the clip. A copy or conversion "
+            "can keep this note, and a look baked in by the camera is not ruled out."
+        )
+        return {"name": note["gamma"], "source": "camera note", "reason": reason}
     tag = f"color_transfer {transfer}" if transfer else "A missing color_transfer tag"
     reason = f"{tag} is no evidence for or against Log or a baked-in look."
     return {"name": stated, "source": "user" if stated else "unknown", "reason": reason}
@@ -303,8 +343,9 @@ def identify(
             result, reason = "conflict", disagreements[-1]
     profile = _log_profile(observed, said["log_profile"])
     plain = re.sub(r"[\W_]", "", said["log_profile"] or "").casefold()
-    if profile["source"] == "file tag" and plain not in ("", "vlog"):
-        disagreements.append("The Log profile you stated differs from the file's tag.")
+    recorded = re.sub(r"[\W_]", "", profile["name"] or "").casefold()
+    if profile["source"] in ("file tag", "camera note") and plain not in ("", recorded):
+        disagreements.append(f"The Log profile you stated differs from the {profile['source']}.")
     return {
         "observed": deepcopy(observed),
         "possible_modes": {
