@@ -95,6 +95,22 @@ def _frames(path: Path) -> list[dict[str, float]]:
     return frames
 
 
+def mismatch(source: list[dict[str, float]], encoded: list[dict[str, float]]) -> str | None:
+    """Why two `_frames` lists cannot be paired by number, or None when they can."""
+    if len(source) != len(encoded) or not source:
+        return f"frame count differs: source {len(source)}, encode {len(encoded)}"
+    # Containers round timestamps to 1 ms, so allow 2 ms.
+    for number, (before, after) in enumerate(zip(source, encoded, strict=True)):
+        a = before["pts_time"] - source[0]["pts_time"]
+        b = after["pts_time"] - encoded[0]["pts_time"]
+        if abs(a - b) > 0.002:
+            return (
+                f"timing differs at frame {number}: source {a:.3f} s, "
+                f"encode {b:.3f} s after the first frame"
+            )
+    return None
+
+
 def _branches(side: str, stream: str, pix_fmt: str, filters: set[str]) -> str:
     stats = f"[{stream}]format={pix_fmt},signalstats,metadata=print:file={side}.txt"
     branches = []
@@ -230,22 +246,10 @@ def compare(
         if process.returncode:
             raise RuntimeError("Defect comparison failed: " + process.stderr[-2000:])
         sides = {side: _frames(work / f"{side}.txt") for side in "se"}
-        counts = [len(sides[side]) for side in "se"]
-        if counts[0] != counts[1] or not counts[0]:
-            result["comparison"] = "cannot_compare"
-            result["reason"] = f"frame count differs: source {counts[0]}, encode {counts[1]}"
+        if reason := mismatch(sides["s"], sides["e"]):
+            result["comparison"], result["reason"] = "cannot_compare", reason
             return result
-        times = {side: [f["pts_time"] - v[0]["pts_time"] for f in v] for side, v in sides.items()}
-        # Containers round timestamps to 1 ms, so allow 2 ms.
-        for number, (before, after) in enumerate(zip(times["s"], times["e"], strict=True)):
-            if abs(before - after) > 0.002:
-                result["comparison"] = "cannot_compare"
-                result["reason"] = (
-                    f"timing differs at frame {number}: source {before:.3f} s, "
-                    f"encode {after:.3f} s after the first frame"
-                )
-                return result
-        result["frames"] = counts[0]
+        result["frames"] = len(sides["s"])
         # A source time, counted from the start of the file.
         seconds_of = [start + frame["pts_time"] for frame in sides["s"]]
 
@@ -272,7 +276,7 @@ def compare(
                     frame["metrics"]["cambi_mlc_5"],
                     frame["metrics"]["cambi_full_reference"],
                 )
-                for i, frame in enumerate(data["frames"][: counts[0]])
+                for i, frame in enumerate(data["frames"][: len(sides["s"])])
             ]
             result["signals"]["banding"] = {
                 "reads": "libvmaf CAMBI, max_log_contrast=5; `added` is its full-reference value",
