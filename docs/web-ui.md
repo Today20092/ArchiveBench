@@ -32,6 +32,11 @@ Closing the UI with Ctrl+C stops a running job and waits for it to finish cleanl
 
 ## Projects
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/projects-dark.webp">
+  <img alt="The project list, with one button for the next step of each project." src="images/projects-light.webp" width="1280">
+</picture>
+
 Select **Open a project folder** and choose the folder of a finished project. If you choose a folder that already holds an ArchiveBench archive, its project opens with everything that was recorded.
 
 Each project in the list shows where it stands and one button for the next step. It also shows failed files, clips with a problem and a health check that is due.
@@ -73,6 +78,11 @@ Your choices are not saved until you create the job. The numbers are those of [`
 
 ## Check the copies
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/check-dark.webp">
+  <img alt="The Check step, with a switch between the original and the copy." src="images/check-light.webp" width="1280">
+</picture>
+
 **Show the worst moments** compares up to three clips, five seconds from the middle of each. It takes the clips that shrank most. Switch between **Original** and **Copy** to see the same place in both. To compare one clip, choose it under **Compare** and give a start time if you want another section.
 
 The page names what to look at, such as blocks or softer edges. This is a hint, not a verdict: it covers only those seconds, and it accepts or rejects nothing. The measurements are those of [`archivebench defects`](added-defects.md). The pictures are temporary and go away when you close ArchiveBench.
@@ -95,6 +105,11 @@ You need either both **I looked at the copies** and **I tested them in my editor
 If a [client rule](client-rules.md) in the job says to keep the originals, the page says so and deletes nothing.
 
 ## Archive health
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/health-dark.webp">
+  <img alt="The Archive health page after a check that found no changed files." src="images/health-light.webp" width="1280">
+</picture>
 
 1. Select **Make a recovery folder**. It lists every copy with its hash, and it holds text files only. ArchiveBench puts it beside your folders. Copy it to another drive.
 2. Select **Check all files now** to read every copy and compare it with that list. Tick **Also play every file to the end** to find files that do not decode; this is much slower.
