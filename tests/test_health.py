@@ -7,6 +7,7 @@ import sys
 import pytest
 
 from archivebench.cli import main
+from archivebench.core import digest, run
 from archivebench.health import check, rehearse
 from archivebench.problems import add_report
 from archivebench.recovery import export_inventory
@@ -174,13 +175,120 @@ def test_interrupted_rehearsal_leaves_no_file_that_looks_done(
 
 
 def test_command_line(archive, bundle, tmp_path, monkeypatch, capsys):  # noqa: F811
-    def run(*args):
+    def cli(*args):
         monkeypatch.setattr(sys, "argv", ["archivebench", "--json", "recovery", *args])
         main()
         return json.loads(capsys.readouterr().out)
 
-    assert run("health", str(bundle), str(archive), "--record")["recorded"]
+    assert cli("health", str(bundle), str(archive), "--record", "--copy", "Drive A")["recorded"]
     target = str(tmp_path / "rehearsal")
-    assert run("rehearse", str(bundle), str(archive), target, "--file", "cam/0.mov")["ok"]
+    assert cli("rehearse", str(bundle), str(archive), target, "--file", "cam/0.mov")["ok"]
     with pytest.raises(SystemExit):
-        run("health", str(bundle), str(tmp_path / "gone"))
+        cli("health", str(bundle), str(tmp_path / "gone"))
+
+
+def clip(path, color="red"):
+    run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-y"]
+        + ["-f", "lavfi", "-i", f"color={color}:size=64x64:rate=5:duration=1"]
+        + ["-f", "lavfi", "-i", "sine=duration=1"]
+        + ["-c:v", "libx264", "-c:a", "aac", str(path)]
+    )
+
+
+@pytest.fixture
+def media(archive, tmp_path):  # noqa: F811
+    """A bundle of two real clips, the second one already damaged when its hash was recorded."""
+    path = archive / "archive-manifest.json"
+    manifest = json.loads(path.read_text())
+    clip(archive / FIRST)
+    (archive / SECOND).write_bytes(b"not a video")
+    for record, name in zip(manifest["records"], (FIRST, SECOND)):
+        record["output_hash"] = digest(archive / name)
+    path.write_text(json.dumps(manifest))
+    export_inventory(archive, tmp_path / "bundle", "Project")
+    return tmp_path / "bundle"
+
+
+def test_decode_is_separate_from_the_hash(archive, media, tmp_path):  # noqa: F811
+    plain = check(media, archive)
+    assert plain["decoding"] == "not checked" and "ffmpeg" not in plain
+    assert "decoding" not in rows(plain)[FIRST]
+
+    before = tree(archive)
+    result = check(media, archive, decode_files=True)
+    assert tree(archive) == before and result["ffmpeg"].startswith("ffmpeg version")
+    assert rows(result)[FIRST]["decoding"] == {"result": "decodes now"}
+    bad = rows(result)[SECOND]
+    assert (bad["status"], bad["decoding"]["result"]) == ("verified now", "fails")
+    assert bad["decoding"]["reason"] and str(archive) not in bad["decoding"]["reason"]
+    assert result["decoding"] == "fails" and result["integrity"] == "verified now"
+    assert not result["ok"]
+
+    clip(archive / FIRST, "blue")
+    (archive / SECOND).unlink()
+    result = check(media, archive, decode_files=True)
+    first, second = rows(result)[FIRST], rows(result)[SECOND]
+    assert (first["status"], first["decoding"]["result"]) == ("changed or corrupt", "decodes now")
+    assert second["decoding"] == {"result": "not checked"}
+    assert result["decoding"] == "not checked"
+
+
+def test_missing_decoder_is_not_damage(archive, media, monkeypatch):  # noqa: F811
+    monkeypatch.setattr("archivebench.health._decodable", lambda ffmpeg: {"aac"})
+    row = rows(check(media, archive, decode_files=True))[FIRST]["decoding"]
+    assert row["result"] == "cannot check here" and "h264" in row["reason"]
+
+    def no_decoder(path, ffmpeg):
+        raise RuntimeError("Decoder (codec av1) not found for input stream #0:0")
+
+    monkeypatch.undo()
+    monkeypatch.setattr("archivebench.health.decode", no_decoder)
+    assert rows(check(media, archive, decode_files=True))[FIRST]["decoding"]["result"] == (
+        "cannot check here"
+    )
+
+
+def test_decode_result_goes_into_the_record(archive, media):  # noqa: F811
+    check(media, archive, record=True)
+    old = json.loads((media / "checks.json").read_text())["checks"]
+    assert "decoding" not in old[0] and "ffmpeg" not in old[0]
+    check(media, archive, record=True, decode_files=True)
+    saved = json.loads((media / "checks.json").read_text())["checks"]
+    assert saved[:1] == old
+    assert saved[1]["decoding"][f"files/{FIRST}"] == {"result": "decodes now"}
+    assert saved[1]["ffmpeg"].startswith("ffmpeg version")
+    assert check(media, archive)["ok"]  # both shapes read
+
+
+def test_named_copies(archive, bundle, tmp_path):  # noqa: F811
+    other = tmp_path / "second"
+    shutil.copytree(archive, other)
+    check(bundle, archive, record=True, copy="Drive A")
+    both = check(bundle, other, record=True, copy="Drive B")
+    saved = json.loads((bundle / "checks.json").read_text())["checks"]
+    assert [entry["copy"] for entry in saved] == ["Drive A", "Drive B"]
+    assert str(tmp_path) not in (bundle / "checks.json").read_text()
+    assert list(rows(both)[FIRST]["copies"]) == ["Drive A", "Drive B"]
+    assert all(both["copies"][name]["last_verified"] for name in ("Drive A", "Drive B"))
+    assert "your own" in both["copies_note"] and "independent" in both["copies_note"]
+
+    (archive / FIRST).write_bytes(b"damaged")
+    (archive / SECOND).unlink()
+    result = check(bundle, archive, record=True, copy="Drive A")
+    for name in (FIRST, SECOND):
+        assert rows(result)[name]["last_matched_in"] == ["Drive B"]
+    assert result["copies"]["Drive A"]["last_verified"] == saved[0]["checked_at"]
+
+    # Another copy's success is not this copy's, and its damage is not either.
+    shutil.rmtree(other)
+    away = rows(check(bundle, other, copy="Drive B"))[FIRST]
+    assert (away["status"], away["changed_on"]) == ("verified earlier", None)
+    assert rows(check(bundle, other, copy="Drive C"))[FIRST]["status"] == "not mounted"
+
+
+@pytest.mark.parametrize("name", ["", " ", "D:\\Archive", "/mnt/disk"])
+def test_refuses_a_copy_name_that_is_empty_or_a_path(archive, bundle, name):  # noqa: F811
+    with pytest.raises(ValueError):
+        check(bundle, archive, record=True, copy=name)
+    assert not (bundle / "checks.json").exists()

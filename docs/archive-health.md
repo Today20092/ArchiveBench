@@ -20,6 +20,33 @@ archivebench recovery health "E:\Recovery\Shoot-A" "E:\Archived\Shoot-A" --recor
 
 `--next-review` is your own choice of date, kept with the record. The result shows `review_due` from that day. Nothing runs or reminds you by itself.
 
+### Decode the files
+
+```powershell
+archivebench recovery health "E:\Recovery\Shoot-A" "E:\Archived\Shoot-A" --decode
+```
+
+This decodes each archived file that is there, from start to end, with the FFmpeg on your `PATH`: the first video stream and all audio, as archive verification does. It can take as long as playing the files, or longer. The result also names the FFmpeg version. `--record` keeps both.
+
+| `decoding.result` | Meaning |
+| --- | --- |
+| `decodes now` | FFmpeg reached the end and printed no error. |
+| `fails` | FFmpeg stopped or printed an error; `reason` holds its last line. The command exits with code 1. |
+| `cannot check here` | This FFmpeg lacks a decoder for the file. This says nothing about damage. |
+| `not checked` | The file was not read. Companion files are never decoded. |
+
+The decode result and the hash result are separate: a changed file can still decode, and a file can match its hash and fail to decode.
+
+### Name your copies
+
+```powershell
+archivebench recovery health "E:\Recovery\Shoot-A" "F:\Shoot-A" --record --copy "Drive B"
+```
+
+`--copy` saves your own name for the copy that was read. No serial number and no path is saved. The result lists each name with `last_verified`, the last check in which every archived file of that copy matched. When a file is changed or missing, `last_matched_in` names the other copies whose last recorded read of it matched; check such a copy again before you rely on it.
+
+With `--copy`, `status`, `last_verified` and `changed_on` come from that copy's own records, plus any unnamed record of a difference. **The names are yours.** ArchiveBench does not know whether two names are two drives, or whether two copies can fail together.
+
 ### Status of each file
 
 | `status` | Meaning |
@@ -40,7 +67,7 @@ archivebench recovery health "E:\Recovery\Shoot-A" "E:\Archived\Shoot-A" --recor
 | --- | --- | --- |
 | `integrity` | `verified now`, `failed`, `unknown` | Whether the bytes are the recorded ones. |
 | `completeness` | `complete`, `incomplete`, `unknown` | Whether every selected original has a replacement and every listed file is there. |
-| `decoding` | `not checked` | These commands decode nothing. |
+| `decoding` | `decodes now`, `fails`, `cannot check here`, `not checked` | Only with [`--decode`](#decode-the-files). |
 | `playback` | `problem reported`, `unknown` | From your [playback problem reports](problem-reports.md) in the archive folder. A matching hash never says that a file plays on your device. |
 
 ## Rehearse a restore
@@ -60,6 +87,6 @@ Name originals as the inventory lists them, and companions as `companions/NAME`.
 
 ## Limits
 
-- `checks.json` does not record which copy of the archive was read. After checking two copies, the newest entry can come from either.
+- Without `--copy`, a record does not say which copy was read, and the newest entry can come from any copy.
 - The file is not signed, so anyone who can write the folder can edit it.
-- There is no list of independent copies, no decode test and no picture or audio analysis.
+- Nothing finds copies for you, proves that they are independent, or analyses picture or audio.
