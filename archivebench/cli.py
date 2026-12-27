@@ -283,6 +283,7 @@ EXAMPLES = {
     "evidence": 'archivebench --json evidence import runs/scout --scope "Client A"',
     "client": "archivebench --json client check project-job.json --rules client-a.json",
     "suggest": 'archivebench --json suggest clip.mov --scope "Client A" --goal smallest',
+    "replay": 'archivebench --json replay --scope "Client A" --goal smallest',
     "defects": "archivebench --json defects clip.mov encode.mkv --start 12 --seconds 10",
     "look": "archivebench --json look clip.mov encode.mkv --lut my.cube --lut-kind look",
     "ui": "archivebench ui --run runs/scout",
@@ -1265,6 +1266,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Calculate whether another computer would finish a job sooner; sends nothing",
     )
     offload.add_argument("numbers", type=Path, help="JSON file of your own numbers")
+    add_replay_parser(commands)
     evidence = commands.add_parser(
         "evidence",
         help="Keep a private index of saved runs and archive jobs, per client or project",
@@ -1429,6 +1431,16 @@ def run_suggest(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
 
     names = ("goal", "floor", "preset", "as_of", "ffmpeg", "ffprobe")
     emit(suggest(args.clip, args.scope, **{name: getattr(args, name) for name in names}))
+
+
+def add_replay_parser(commands: Any) -> None:
+    summary = "Check on saved results whether past evidence orders settings well (read-only)"
+    action = commands.add_parser("replay", help=summary, description=summary)
+    action.add_argument("--scope", required=True, help="Client or project whose evidence to use")
+    action.add_argument(
+        "--goal", required=True, choices=("smallest", "fastest"), help="What counts as best"
+    )
+    action.add_argument("--floor", type=float, default=93, help="Minimum VMAF (default 93)")
 
 
 def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
@@ -2683,6 +2695,10 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             run_evidence(args, emit)
         elif args.command == "suggest":
             run_suggest(args, emit)
+        elif args.command == "replay":
+            from .replay import replay
+
+            emit(replay(args.scope, goal=args.goal, floor=args.floor))
         elif args.command == "ui":
             from .ui import serve_ui
 

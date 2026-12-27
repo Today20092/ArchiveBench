@@ -28,4 +28,4 @@ The result is JSON. `suggestions` is the ordered list, and `first_test` is the n
 
 Each one names its `observations` (document and reference, for `evidence inspect`), its `mismatches` and why it is weak (`weak_because`). Copies, reimports and runs that share a source file, a run or an encode count as one project. Fixed and target-tuned runs do not record their footage, so they are never counted as independent. The index records no camera, so a result may come from a different one.
 
-Whether this order saves any testing has not been measured.
+Whether this order saves any testing has not been measured. [`replay`](replay.md) checks the order on your saved results.
