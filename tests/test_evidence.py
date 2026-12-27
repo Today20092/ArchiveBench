@@ -1053,3 +1053,187 @@ def test_every_hash_outside_the_skip_list_blocks_a_later_record(tmp_path, monkey
     assert escaped == []
     # Tool and machine hashes are the same for every client.
     assert not any(blocked(tmp_path / "x", {"x": value}) for value in list(skipped)[:5])
+
+
+# --- No fact is tied to a file, trial or section against an identity in the record (fourth review).
+
+
+def archive_rows(folder, change):
+    """The observations of one imported archive folder after `change` edits its manifest."""
+    manifest = json.loads((folder / "archive-manifest.json").read_text(encoding="utf-8"))
+    change(manifest)
+    save(folder / "archive-manifest.json", manifest)
+    evidence.import_evidence(CLIENT_A, [folder])
+    return {row["reference"]: row for row in only_document(CLIENT_A)["observations"]}
+
+
+def run_rows(folder, record, reviews=()):
+    save(write_run(folder, record) / "visual-reviews.json", list(reviews))
+    evidence.import_evidence(CLIENT_A, [folder])
+    return {row["reference"]: row for row in only_document(CLIENT_A)["observations"]}
+
+
+@pytest.mark.parametrize("listed_by", ["selected_sources", "selected_files"])
+@pytest.mark.parametrize(
+    "exception, quality",
+    [
+        (None, 24),
+        ({"path": "c0.MOV", "action": "stronger-setting", "preset": "stronger"}, 20),
+        ({"path": "C0.mov", "action": "keep-original"}, None),
+        ({"path": "C0.mov", "action": "stronger-setting"}, None),
+        ({"path": "C0.mov", "action": "future-action"}, None),
+        ("not an exception", None),
+        ({"path": "other.mov", "action": "keep-original"}, 24),
+    ],
+)
+def test_a_waiting_file_has_its_own_exception_settings(tmp_path, exception, quality, listed_by):
+    def change(manifest):
+        job = manifest["job"]
+        if isinstance(exception, dict) and "preset" in exception:
+            stronger = make_preset({**manifest["settings"], "quality": 20}, "Stronger", "note")
+            job["exceptions"] = [{**exception, "preset": stronger}]
+        elif exception:
+            job["exceptions"] = [exception]
+        if listed_by == "selected_files":
+            del manifest["selected_sources"]
+            job["selected_files"] = ["C0.mov"]
+
+    row = archive_rows(write_job(tmp_path / "archive", []), change)["selected/1"]
+    assert (row["facts"]["settings"] or {}).get("quality") == quality
+    assert (row["setting"] is None) == (quality is None)
+    keeps = exception == {"path": "C0.mov", "action": "keep-original"}
+    assert row["facts"]["reasons"] == (["job_exception"] if keeps else [])
+    assert ("settings" in row["facts"]["unknown"]) == (quality is None and not keeps)
+
+
+def test_a_recorded_file_is_not_waiting_under_another_spelling(tmp_path):
+    def change(manifest):
+        del manifest["selected_sources"]
+        manifest["job"]["selected_files"] = ["c0.MOV"]
+
+    rows = archive_rows(write_job(tmp_path / "archive", ["verified"]), change)
+    assert "records/1" in rows and "selected/1" not in rows
+
+
+def test_a_kept_original_names_an_exception_only_when_the_job_has_it(tmp_path):
+    def change(manifest):
+        for record in manifest["records"]:
+            record.update(gaps=[], settings=None)
+        manifest["job"]["exceptions"] = [{"path": "C0.mov", "action": "keep-original"}]
+
+    folder = write_job(tmp_path / "archive", ["keep_original", "keep_original"])
+    rows = archive_rows(folder, change)
+    assert rows["records/1"]["facts"]["reasons"] == ["job_exception"]
+    assert rows["records/2"]["facts"]["reasons"] == ["not-recorded"]
+    assert rows["records/1"]["facts"]["settings"] is None
+
+
+def test_archive_settings_that_contradict_each_other_are_unknown(tmp_path):
+    folder = write_job(tmp_path / "archive", [])
+    rows = archive_rows(folder, lambda manifest: manifest["settings"].update(quality=30))
+    assert rows["selected/1"]["facts"]["settings"] is None
+    # The estimates belong to the preset, not to the manifest.
+    assert rows["preset/estimates"]["facts"]["settings"]["quality"] == 24
+
+
+def test_estimates_of_an_edited_preset_have_unknown_settings(tmp_path):
+    def change(manifest):
+        manifest["job"]["preset"]["settings"]["quality"] = 30
+
+    rows = archive_rows(write_job(tmp_path / "archive", []), change)
+    assert rows["preset/estimates"]["facts"]["settings"] is None
+    assert rows["preset/estimates"]["setting"] is None
+
+
+def test_a_record_without_a_job_keeps_its_own_settings(tmp_path):
+    def change(manifest):
+        del manifest["job"]
+        manifest["records"][0]["settings"] = {**manifest["settings"], "quality": 20}
+        del manifest["records"][1]["settings"]
+
+    rows = archive_rows(write_job(tmp_path / "archive", ["verified", "verified"]), change)
+    found = [rows[f"records/{n}"]["facts"]["settings"]["quality"] for n in (1, 2)]
+    assert found == [20, 24]
+
+
+def test_a_decision_filed_under_another_kind_is_not_stored_as_that_kind(tmp_path):
+    def change(manifest):
+        manifest["replacement_acceptance"]["visual"]["kind"] = "editor"
+
+    folder = write_job(tmp_path / "archive", ["verified"])
+    rows = archive_rows(folder, change)
+    assert "acceptance/visual" not in rows and "acceptance/quality-tradeoff" in rows
+    unknown = only_document(CLIENT_A)["facts"]["unknown"]
+    assert "a decision of an unrecognized kind" in unknown
+
+
+@pytest.mark.parametrize(
+    "changes, attached",
+    [
+        ({}, True),
+        ({"benchmark_identity": sha(["card one", "ffmpeg one"])}, True),
+        ({"candidate": {"sha256": sha("older encode")}}, False),
+        ({"candidate": {}}, False),
+        ({"benchmark_identity": sha("another experiment")}, False),
+    ],
+)
+def test_a_review_belongs_to_a_trial_only_by_its_encode(tmp_path, changes, attached):
+    review = {"trial": trial("a", 0)["id"], "decision": "accept", "candidate": {"sha256": sha("a")}}
+    rows = run_rows(tmp_path / "run", run_record([trial("a", 1.5)]), [{**review, **changes}])
+    [row] = [row for row in rows.values() if row["kind"] == "human-judgment"]
+    assert (row["facts"]["trial"], row["status"]) == ("trials/1" if attached else None, "accept")
+    assert ("which trial was reviewed" in row["facts"]["unknown"]) == (not attached)
+
+
+def test_reordered_source_fingerprints_are_another_record(tmp_path):
+    record = run_record([trial("a", 1.5)])
+    prints = {f"{PRIVATE}\\clip.mov": sha("card one"), f"{PRIVATE}\\two.mov": sha("card two")}
+    # Without a planned path, only the order says which file the section came from.
+    record["config"]["samples"] = [{"start": 3.0}]
+    one = write_run(tmp_path / "one", {**record, "source_fingerprints": prints})
+    turned = dict(reversed(prints.items()))
+    two = write_run(tmp_path / "two", {**record, "source_fingerprints": turned})
+    assert results(evidence.import_evidence(CLIENT_A, [one, two])) == ["imported", "imported"]
+    sources = [document["observations"][0]["source"] for document in exported(CLIENT_A)]
+    assert sources == [f"archivebench-fast-v1:{sha(card)}" for card in ("card one", "card two")]
+
+
+def test_a_section_whose_planned_file_contradicts_its_source_is_unknown(tmp_path):
+    record = run_record([trial("a", 1.5)])
+    other = {f"{PRIVATE}\\two.mov": sha("card two")}
+    record["source_fingerprints"] = {**other, **record["source_fingerprints"]}
+    del record["samples"][0]["start"]
+    row = run_rows(tmp_path / "run", record)["trials/1"]
+    assert row["source"] is None and row["section"] is None
+    section = only_document(CLIENT_A)["facts"]["sections"]["sample-1"]
+    assert section["start_seconds"] is None
+
+
+def test_two_sections_with_one_id_describe_no_trial(tmp_path):
+    record = run_record([trial("a", 1.5)])
+    record["samples"].append({**record["samples"][0], "start": 30.0})
+    row = run_rows(tmp_path / "run", record)["trials/1"]
+    assert row["source"] is None and row["section"] is None
+
+
+def test_defaults_do_not_fill_in_what_the_run_contradicts(tmp_path):
+    skipped = {"stage": "capability", "variant": "match-source", "encoder": "av1_nvenc"}
+    checked = trial("v", 2.5, sample="validation-1")
+    del checked["stage"]
+    record = run_record([trial("a", 1.5, resolution="1080p"), checked], skipped=[skipped])
+    record["config"]["efforts"] = ["fast", "quality"]
+    variant = {"id": "match-source", "label": "x", "pixel_format": "source"}
+    record["config"]["variants"] = [{**variant, "resolution": "720p"}]
+    rows = run_rows(tmp_path / "run", record)
+    settings = rows["skipped/1"]["facts"]["settings"]
+    # One effort was not recorded, and the variant meant another format when it was measured.
+    assert (settings["effort"], settings["resolution"]) == (None, None)
+    assert rows["trials/2"]["facts"]["stage"] is None
+
+
+def test_a_skip_at_another_quality_is_not_the_unfinished_work(tmp_path):
+    work = {"sample": "sample-1", "variant": "match-source", "encoder": "av1_nvenc"}
+    skips = [{**work, "quality": 30}, {**work, "quality": 28}, work]
+    record = run_record([], strategy="fixed", skipped=skips)
+    record["work"] = [{**work, "quality": 28, "status": "failed", "reason": "why"}]
+    assert set(run_rows(tmp_path / "run", record)) == {"work/1", "skipped/1"}

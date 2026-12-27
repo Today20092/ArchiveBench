@@ -20,7 +20,7 @@ from collections import Counter
 from collections.abc import Generator, Iterable
 from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from . import core
@@ -30,13 +30,14 @@ from .encoders import EFFORTS, SPECS
 from .formats import PIXEL_FORMATS, RESOLUTIONS, format_variants, retention
 from .jobs import keep_reason
 from .locks import lock_owner
+from .presets import resolve_settings
 from .progressive import DEPTHS
 
 Row = dict[str, Any]
 
 # Raise this when a table changes, or how a mark is made.
 # Stored marks cannot be converted, so after a rebuild only forgotten scope names carry over.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # "ABev" in the SQLite header. It tells our file from any other database, even a damaged one.
 APPLICATION_ID = 0x41426576
 
@@ -255,28 +256,39 @@ def _tools(tools: Row) -> tuple[Row, str | None]:
     return known, _combined(*(tool["sha256"] for tool in known.values()))
 
 
+def _stage(row: Row, sample: Any) -> str | None:
+    """Old records leave out "tuning"; a validation section contradicts that default."""
+    return _word(row.get("stage", None if str(sample).startswith("validation") else "tuning"))
+
+
 def _sections(result: Row) -> dict[str, Row]:
     """Measured footage sections by sample id, with the identities the run already computed."""
+    by_path = {Path(k): v for k, v in _dict(result.get("source_fingerprints")).items()}
     prints = list(_dict(result.get("source_fingerprints")).values())
     planned = _rows(_dict(result.get("config")).get("samples"))
+    names = Counter(str(sample.get("id")) for sample in _rows(result.get("samples")))
     sections = {}
     for sample in _rows(result.get("samples")):
         name = _match(r"(sample|validation)-\d{1,6}", sample.get("id"))
-        if name is None:
+        if name is None or names[name] > 1:
             continue
         number = _match(r"source-\d{1,6}", sample.get("source_id"))
         position = int(number.removeprefix("source-")) - 1 if number else -1
         source = _sha(prints[position]) if 0 <= position < len(prints) else None
         start = _number(sample.get("start"))
         index = int(name.partition("-")[2]) - 1
-        if start is None and name.startswith("sample") and 0 <= index < len(planned):
-            start = _number(planned[index].get("start"))
+        if name.startswith("sample") and 0 <= index < len(planned):
+            # The plan names the file too; when it names another one, neither is proven.
+            if source and by_path.get(Path(str(planned[index].get("path"))), source) != source:
+                source = None
+            elif start is None:
+                start = _number(planned[index].get("start"))
         video, seconds = _dict(sample.get("video")), _number(sample.get("seconds"))
         sections[name] = {
             "identity": _combined(source, start, seconds),
             "source": f"archivebench-fast-v1:{source}" if source else None,
             "source_in_run": number,
-            "stage": _word(sample.get("stage", "tuning")),
+            "stage": _stage(sample, name),
             "start_seconds": start,
             "seconds": seconds,
             "source_seconds": _number(sample.get("source_seconds")),
@@ -311,6 +323,14 @@ def _benchmark(folder: Path) -> Row:
         variants = {variant["id"]: variant for variant in format_variants(config)}
     except ValueError, TypeError, KeyError:
         variants = {}
+    for trial in _rows(result["trials"]):
+        # A deeper run can give a variant id another format; then the id proves none.
+        variant = _dict(variants.get(str(trial.get("variant"))))
+        resolution = variant.get("resolution", "original")
+        if variant and trial.get("resolution", resolution) != resolution:
+            del variants[variant["id"]]
+    # Records from before effort profiles used the balanced one (see aggregate_configs).
+    effort = None if config.get("efforts") else "balanced"
     observations: list[Row] = []
 
     def add(reference: str, status: str | None, row: Row, facts: Row, **ids: Any) -> None:
@@ -318,8 +338,7 @@ def _benchmark(folder: Path) -> Row:
         row = {**_dict(variants.get(str(row.get("variant")))), **row}
         setting = {
             "encoder": _word(row.get("encoder")),
-            # Records from before effort profiles used the balanced one (see aggregate_configs).
-            "effort": _word(row.get("effort", "balanced")),
+            "effort": _word(row.get("effort", effort)),
             "quality": _number(row.get("quality")),
             "pixel_format": _word(row.get("pixel_format")),
             "resolution": _word(row.get("resolution")),
@@ -334,16 +353,14 @@ def _benchmark(folder: Path) -> Row:
         ids |= {"build": build, "machine": machine}
         observations.append(_observation(reference, "measured", status, facts, **ids))
 
-    numbers: dict[str, int] = {}
     for number, trial in enumerate(_rows(result["trials"]), 1):
-        numbers.setdefault(str(trial.get("id")), number)
         values, unknown = _values(trial, TRIAL_VALUES)
         values += _values(trial, ("xpsnr_y", "xpsnr_u", "xpsnr_v", "xpsnr_min"))[0]
         timings = next((v["value"] for v in values if v["name"] == "timings"), None)
         # The encoded bytes and the exact clock readings name one trial, wherever it is copied.
         event = _combined(_sha(trial.get("sha256")), timings)
         facts = {
-            "stage": _word(trial.get("stage", "tuning")),
+            "stage": _stage(trial, trial.get("sample")),
             "origin": _origin(trial),
             "values": values,
             "encoded_sha256": _sha(trial.get("sha256")),
@@ -362,12 +379,14 @@ def _benchmark(folder: Path) -> Row:
     unfinished = set()
     for number, item in enumerate(_rows(result.get("work")), 1):
         if item.get("status") != "completed":
-            unfinished.add(tuple(str(item.get(k)) for k in ("sample", "variant", "encoder")))
+            work = tuple(str(item.get(k)) for k in ("sample", "variant", "encoder"))
+            unfinished |= {(*work, str(item.get("quality"))), (*work, "None")}
             facts = {"stage": "tuning", "reason": _reason(item.get("reason"))}
             add(f"work/{number}", _word(item.get("status")), item, facts)
     for number, item in enumerate(_rows(result.get("skipped")), 1):
         # A fixed comparison lists the same failure in `work`, with more detail.
-        if tuple(str(item.get(k)) for k in ("sample", "variant", "encoder")) not in unfinished:
+        work = tuple(str(item.get(k)) for k in ("sample", "variant", "encoder", "quality"))
+        if work not in unfinished:
             facts = {"stage": _word(item.get("stage")), "reason": _reason(item.get("reason"))}
             facts["final"] = item["terminal"] if type(item.get("terminal")) is bool else None
             add(f"skipped/{number}", "skipped", item, facts)
@@ -377,7 +396,16 @@ def _benchmark(folder: Path) -> Row:
     for number, review in enumerate(_rows(reviews), 1):
         interval, candidate = _dict(review.get("interval")), _dict(review.get("candidate"))
         objections = review.get("objections")
-        trial = numbers.get(str(review.get("trial")))
+        reviewed = _sha(candidate.get("sha256"))
+        # Trial ids repeat between runs and encodes; the reviewed bytes and experiment do not.
+        found = [
+            n
+            for n, trial in enumerate(_rows(result["trials"]), 1)
+            if reviewed
+            and (trial.get("id"), trial.get("sha256")) == (review.get("trial"), reviewed)
+        ]
+        same_run = review.get("benchmark_identity") in (None, result.get("identity"))
+        trial = found[0] if same_run and len(found) == 1 else None
         facts = {
             "trial": f"trials/{trial}" if trial else None,
             "method": _word(review.get("method")),
@@ -386,9 +414,12 @@ def _benchmark(folder: Path) -> Row:
             "objection_seconds": [_number(at) for at in objections]
             if isinstance(objections, list)
             else None,
-            "candidate_sha256": _sha(candidate.get("sha256")),
+            "candidate_sha256": reviewed,
             "recorded_at": _time(review.get("time")),
-            "unknown": ["whether the reviewed media still matches"],
+            "unknown": [
+                "whether the reviewed media still matches",
+                *([] if trial else ["which trial was reviewed"]),
+            ],
         }
         reference = f"reviews/{trial or f'unknown-{number}'}"
         decision = _word(review.get("decision"))
@@ -442,6 +473,30 @@ def _archive_setting(settings: Row) -> tuple[Row | None, str | None]:
     return known, None if "other" in known.values() else core.fingerprint(known)
 
 
+def _resolved(document: Any) -> tuple[Row | None, str | None]:
+    """The settings a job's runner would use from this preset; unknown if it would refuse it."""
+    try:
+        return _archive_setting(resolve_settings(document))
+    except ValueError, TypeError, KeyError:
+        return None, None
+
+
+def _planned(job: Row, path: PureWindowsPath, base: tuple) -> tuple[str | None, tuple]:
+    """What a job plans for one file: the action, and the settings with their identity."""
+    root, exceptions = PureWindowsPath(str(job.get("source_root"))), job.get("exceptions", [])
+    found = [item for item in _rows(exceptions) if root / str(item.get("path")) == path]
+    readable = isinstance(exceptions, list) and len(_rows(exceptions)) == len(exceptions)
+    if readable and path.is_relative_to(root) and len(found) < 2:
+        action = found[0].get("action") if found else "encode"
+        if action == "encode":
+            return action, base
+        if action == "keep-original":
+            return action, (None, None)
+        if action == "stronger-setting":
+            return action, _resolved(found[0].get("preset"))
+    return None, (None, None)
+
+
 def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
     """An archive folder's manifest, or a saved job that has none yet."""
     manifest = _record(folder, MANIFEST, "records") if folder else {"records": [], "job": saved}
@@ -449,24 +504,29 @@ def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
         raise ValueError("The job's archive folder belongs to another job; import that folder")
     job = _dict(manifest.get("job"))
     preset = _dict(job.get("preset"))
-    base, base_id = _archive_setting(
-        _dict(manifest.get("settings")) or _dict(preset.get("settings")) or preset
-    )
+    base = own = _archive_setting(_dict(manifest.get("settings")))
+    if job:
+        base = _resolved(preset)
+        if own[0] and own != base:
+            base = (None, None)
     observations, done = [], set()
     for number, record in enumerate(_rows(manifest["records"]), 1):
-        done.add(str(record.get("source")))
+        # Windows rules read both kinds of path and ignore case, as the runner does.
+        path = PureWindowsPath(str(record.get("source")))
+        done.add(path)
         source = _sha(record.get("source_hash"))
         source = f"sha256:{source}" if source else None
         # Only a manifest without a job applies its own settings to every file.
         settings, setting = _archive_setting(_dict(record.get("settings")))
-        if not job:
-            settings, setting = base, base_id
+        if not job and not record.get("settings"):
+            settings, setting = base
         gaps = record.get("gaps")
         reasons = [_reason(gap) for gap in gaps] if isinstance(gaps, list) else []
         if record.get("status") == "failed":
             reasons.append(_reason(record.get("error")))
         elif record.get("status") == "keep_original" and not reasons:
-            reasons.append("job_exception")
+            kept = _planned(job, path, base)[0] == "keep-original"
+            reasons.append("job_exception" if kept else "not-recorded")
         # The runner writes a saving of 0 before it measures one.
         measured = record if _number(record.get("output_bytes")) else {**record, "saving": None}
         values, unknown = _values(measured, ("source_bytes", "output_bytes", "saving"))
@@ -485,26 +545,41 @@ def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
     names = job.get("selected_files")
     if not isinstance(selected, list) and isinstance(names, list):
         # The manifest writes a selected file as an absolute source path.
-        root = Path(str(manifest.get("source_root") or job.get("source_root")))
-        selected = [str(root / str(name)) for name in names]
+        root = PureWindowsPath(str(job.get("source_root")))
+        selected = [root / str(name) for name in names]
     selected = selected if isinstance(selected, list) else None
     for number, name in enumerate(selected or [], 1):
-        if str(name) not in done:
-            facts = {"settings": base, "unknown": ["source identity"]}
-            observations.append(_observation(f"selected/{number}", "measured", "pending", facts))
+        path = PureWindowsPath(str(name))
+        if path not in done:
+            action, (settings, setting) = _planned(job, path, base) if job else ("encode", base)
+            kept = action == "keep-original"
+            facts = {
+                "settings": settings,
+                "reasons": ["job_exception"] if kept else [],
+                "unknown": ["source identity", *([] if settings or kept else ["settings"])],
+            }
+            observations.append(
+                _observation(f"selected/{number}", "measured", "pending", facts, setting=setting)
+            )
     evidence = _dict(preset.get("evidence"))
     rates = [name for name in UNITS if name.endswith("_per_second")]
     if values := _values(_dict(evidence.get("estimates")), rates)[0]:
+        settings, setting = _resolved(preset)
         facts = {
-            "settings": base,
+            "settings": settings,
             "benchmark_identity": _sha(evidence.get("benchmark_identity")),
             "values": values,
             "unknown": ["retained streams", "verification", "untested footage"],
         }
         observations.append(
-            _observation("preset/estimates", "predicted", None, facts, setting=base_id)
+            _observation("preset/estimates", "predicted", None, facts, setting=setting)
         )
-    decisions = _dict(manifest.get("replacement_acceptance"))
+    decisions = {
+        name: decision
+        for name, decision in _dict(manifest.get("replacement_acceptance")).items()
+        if _dict(decision).get("kind", name) == name
+    }
+    misfiled = len(decisions) < len(_dict(manifest.get("replacement_acceptance")))
     for name in DECISIONS:
         if decision := _dict(decisions.get(name)):
             unmet = decision.get("unmet_requirements")
@@ -513,13 +588,17 @@ def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
                 "files": len(_rows(decision.get("mapping"))),
                 "unmet_requirements": len(unmet) if isinstance(unmet, list) else None,
                 "recorded_at": _time(decision.get("recorded_at")),
+                "unknown": ["whether the accepted files and settings still match"],
             }
             kind = "approval" if name == "quality-tradeoff" else "human-judgment"
             status = _word(decision.get("decision"))
             observations.append(_observation(f"acceptance/{name}", kind, status, facts))
     suitability = _dict(manifest.get("suitability_acceptance"))
     if suitability.get("status") == "accepted-uncertain":
-        facts = {"binding": _sha(suitability.get("binding")), "unknown": ["when"]}
+        facts = {
+            "binding": _sha(suitability.get("binding")),
+            "unknown": ["when", "whether it still matches"],
+        }
         observations.append(_observation("suitability", "approval", "accept", facts))
     return {
         "kind": "archive-job",
@@ -527,7 +606,7 @@ def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
         "raw": [manifest],
         "observations": observations,
         "facts": {
-            "settings": base,
+            "settings": base[0],
             "tools_of_last_run": _tools(_dict(_dict(manifest.get("hardware")).get("tools")))[0],
             "suitability": _word(suitability.get("status")),
             "files_selected": len(selected) if selected is not None else None,
@@ -535,7 +614,7 @@ def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
                 *([] if selected is not None else ["file selection"]),
                 *(
                     ["a decision of an unrecognized kind"]
-                    if set(decisions) - set(DECISIONS)
+                    if misfiled or set(decisions) - set(DECISIONS)
                     else []
                 ),
                 "purpose",
@@ -759,8 +838,9 @@ def import_evidence(scope: str, sources: list[Path], readd: bool = False) -> dic
         salt, scope_digest = _salt(db), _scope_digest(db, key)
         marked = []
         for document in documents:
-            # The content itself is a mark too: a record may hold no hash at all.
-            content = _digest(salt, core.fingerprint(document["raw"]))
+            # The content itself is a mark too: a record may hold no hash at all. Keep the order of
+            # its keys: `source-1` means the first of the source fingerprints.
+            content = _digest(salt, json.dumps(document["raw"]))
             marks = {content, *(_digest(salt, value) for value in {*_hashes(document["raw"])})}
             marked.append((document, content, marks))
         wanted = [scope_digest, *(digest for _, _, marks in marked for digest in marks)]
