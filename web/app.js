@@ -528,8 +528,10 @@ function renderScenes() {
   const first = state.scenes[0];
   const gaps = [['untested_groups', 'group'], ['untested_sources', 'source']]
     .filter(([key]) => Number.isInteger(first?.[key])).map(([key, noun]) => plural(first[key], noun));
-  $('scene-coverage').hidden = !gaps.length;
-  $('scene-coverage').textContent = `Outside these suggestions · ${gaps.join(' · ')}`;
+  const unmet = Object.entries(first?.hard_sections || {}).filter(([, found]) => !found.scene)
+    .map(([name, found]) => `${name[0].toUpperCase()}${name.slice(1)} section: ${found.reason}`);
+  $('scene-coverage').hidden = !gaps.length && !unmet.length;
+  $('scene-coverage').textContent = [...(gaps.length ? ['Outside these suggestions', ...gaps] : []), ...unmet].join(' · ');
   grid.innerHTML = state.scenes
     .map(
       (scene, idx) => `<article class="scene-card ${scene.enabled ? 'selected' : ''}">

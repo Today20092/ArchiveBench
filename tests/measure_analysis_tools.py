@@ -2,9 +2,9 @@
 
 Generates every clip in a temporary folder, about 1 GB. Nothing here is camera footage.
 Results: docs/research/2026-12-26-analysis-tool-reuse.md. Needs a full FFmpeg build
-(libx264, libx265, libvidstab, libvmaf). Modes: accuracy, pairs (added loss), timing and
-scans (which sections to tune on). Run timing and scans alone. scans tunes with the ffmpeg
-on PATH. The thresholds were chosen on these clips, so real footage will do worse.
+(libx264, libx265, libvidstab, libvmaf). Modes: accuracy, pairs (added loss), timing,
+scans (which sections to tune on) and picks (do the darkest and flattest sections help).
+Run timing and scans alone. scans tunes with the ffmpeg on PATH. The thresholds were chosen on these clips, so real footage will do worse.
 """
 
 import argparse
@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 from statistics import mean, median
 import subprocess
@@ -647,14 +648,101 @@ def scans(binary: str, root: Path) -> None:
         print(json.dumps(row), flush=True)
 
 
+def picks(binary: str, root: Path, reels: int) -> None:
+    """Weak sections with and without the darkest and flattest picks, over shuffled reels.
+
+    Every clip is scored once per quality, so a reel's preset is the smallest one at which
+    all its chosen sections reach VMAF 93. Nothing is tuned, validated or timed here.
+    """
+    seconds, floor = 5, 93
+    qualities = range(29, 13, -3)
+
+    def score(name: str) -> dict[int, list[float]]:
+        raw, source = root / f"{name}.mkv", root / f"{name}-5s.mkv"
+        make(binary, raw, *CLIPS[name][:2])
+        ffmpeg(
+            binary,
+            *("-i", raw.name, "-t", str(seconds), "-pix_fmt", TEN, "-r", str(FPS)),
+            *("-c:v", "libx265", "-preset", "fast", "-crf", "12"),
+            *("-x265-params", "log-level=error:keyint=25", source.name),
+            cwd=root,
+        )
+        raw.unlink()
+        rows = {}
+        for quality in qualities:
+            output, log = f"{name}-{quality}.mkv", f"{name}-{quality}.json"
+            options = ("-c:v", "libx264", "-preset", "medium", "-crf", str(quality))
+            ffmpeg(binary, "-i", source.name, *options, "-pix_fmt", TEN, output, cwd=root)
+            metric = f"libvmaf=model=version=vmaf_v0.6.1:n_threads=2:log_fmt=json:log_path={log}"
+            pair = ("-i", output, "-i", source.name)
+            ffmpeg(binary, *pair, "-lavfi", metric, "-f", "null", "-", cwd=root)
+            frames = json.loads((root / log).read_text())["frames"]
+            rows[quality] = [f["metrics"]["vmaf"] for f in frames]
+        return rows
+
+    with ThreadPoolExecutor(8) as pool:
+        scores = dict(zip(REEL, pool.map(score, REEL)))
+    totals = {"before": 0, "after": 0}
+    added = helped = 0
+    for seed in range(reels):
+        order = list(REEL)
+        if seed:
+            random.Random(seed).shuffle(order)
+        listing = root / "reel.txt"
+        listing.write_text("".join(f"file '{name}-5s.mkv'\n" for name in order))
+        reel = root / f"reel-{seed}.mkv"
+        ffmpeg(
+            binary,
+            *("-f", "concat", "-i", listing.name, "-c", "copy", reel.name),
+            cwd=root,
+        )
+
+        def weak(starts: list[float]) -> tuple[int, list[str]]:
+            """The preset these sections lead to, and the clips it leaves below the floor."""
+
+            def level(quality: int, start: float) -> float:
+                frames = [v for name in order for v in scores[name][quality]]
+                first = round(start * FPS)
+                return mean(frames[first : first + seconds * FPS])
+
+            passing = [q for q in qualities if all(level(q, s) >= floor for s in starts)]
+            quality = passing[0] if passing else qualities[-1]
+            return quality, [n for n in order if mean(scores[n][quality]) < floor]
+
+        scenes = suggest_scenes([reel], count=3, ffmpeg=binary)
+        reel.unlink()
+        current = [s["start"] for s in scenes[:3]]
+        before, after = weak(current), weak([s["start"] for s in scenes])
+        extra = {s["role"]: s["start"] for s in scenes[3:]}
+        useful = [role for role, start in extra.items() if weak([*current, start])[0] < before[0]]
+        added, helped = added + len(extra), helped + len(useful)
+        totals["before"] += len(before[1])
+        totals["after"] += len(after[1])
+        row = dict(
+            reel=seed,
+            added=extra,
+            clips={role: order[int(start // seconds)] for role, start in extra.items()},
+            useful=useful,
+            quality=[before[0], after[0]],
+            weak_before=before[1],
+            weak_after=after[1],
+        )
+        print(json.dumps(row), flush=True)
+    print(json.dumps(dict(reels=reels, weak=totals, added=added, changed_the_preset=helped)))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "mode", nargs="?", choices=("accuracy", "pairs", "timing", "scans"), default="accuracy"
+        "mode",
+        nargs="?",
+        choices=("accuracy", "pairs", "timing", "scans", "picks"),
+        default="accuracy",
     )
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--every", type=int, default=1, help="blur and block on every Nth frame")
     parser.add_argument("--rounds", type=int, default=5, help="alternating timing rounds")
+    parser.add_argument("--reels", type=int, default=12, help="shuffled reels for picks")
     parser.add_argument("--keep", type=Path, help="use this folder and leave the clips in it")
     args = parser.parse_args()
     with TemporaryDirectory() as temporary:
@@ -666,5 +754,7 @@ if __name__ == "__main__":
             pairs(args.ffmpeg, root)
         elif args.mode == "timing":
             timing(args.ffmpeg, root, args.rounds)
+        elif args.mode == "picks":
+            picks(args.ffmpeg, root, args.reels)
         else:
             scans(args.ffmpeg, root)

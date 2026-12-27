@@ -105,25 +105,25 @@
         <span class="tabular">${k(Ae(r.duration))}</span>
         <span class="chip">${k(String(r.codec).toUpperCase())}</span>
         <span class="chip ${r.is_422?"warn":""}">${k(xr(r.pix_fmt))}</span>
-      </div>`).join("")}</div>${t.length>n.length?`<p class="note" style="margin-top:8px">and ${t.length-n.length} more clips</p>`:""}`}function Lu(){let e=d("bench-scenes");d("bench-scenes-block").hidden=!h.scenes.length;let t=h.scenes[0],n=[["untested_groups","group"],["untested_sources","source"]].filter(([r])=>Number.isInteger(t?.[r])).map(([r,o])=>te(t[r],o));d("scene-coverage").hidden=!n.length,d("scene-coverage").textContent=`Outside these suggestions \xB7 ${n.join(" \xB7 ")}`,e.innerHTML=h.scenes.map((r,o)=>`<article class="scene-card ${r.enabled?"selected":""}">
-        ${r.thumbnail?`<img class="scene-thumb" src="${k(r.thumbnail)}" alt="Frame from ${k(r.label)}">`:'<div class="scene-thumb none">No preview</div>'}
+      </div>`).join("")}</div>${t.length>n.length?`<p class="note" style="margin-top:8px">and ${t.length-n.length} more clips</p>`:""}`}function Lu(){let e=d("bench-scenes");d("bench-scenes-block").hidden=!h.scenes.length;let t=h.scenes[0],n=[["untested_groups","group"],["untested_sources","source"]].filter(([o])=>Number.isInteger(t?.[o])).map(([o,i])=>te(t[o],i)),r=Object.entries(t?.hard_sections||{}).filter(([,o])=>!o.scene).map(([o,i])=>`${o[0].toUpperCase()}${o.slice(1)} section: ${i.reason}`);d("scene-coverage").hidden=!n.length&&!r.length,d("scene-coverage").textContent=[...n.length?["Outside these suggestions",...n]:[],...r].join(" \xB7 "),e.innerHTML=h.scenes.map((o,i)=>`<article class="scene-card ${o.enabled?"selected":""}">
+        ${o.thumbnail?`<img class="scene-thumb" src="${k(o.thumbnail)}" alt="Frame from ${k(o.label)}">`:'<div class="scene-thumb none">No preview</div>'}
         <div class="scene-body">
           <label class="check scene-pick">
-            <span><input type="checkbox" data-scene-enable="${o}" ${r.enabled?"checked":""}>Include</span>
-            <span class="chip">${k(r.role)}</span>
+            <span><input type="checkbox" data-scene-enable="${i}" ${o.enabled?"checked":""}>Include</span>
+            <span class="chip">${k(o.role)}</span>
           </label>
-          <p class="note scene-file">${k(String(r.path).split(/[\\/]/).pop())}</p>
-          ${r.reason?`<p class="note">${k(r.reason)}</p>`:""}
+          <p class="note scene-file">${k(String(o.path).split(/[\\/]/).pop())}</p>
+          ${o.reason?`<p class="note">${k(o.reason)}</p>`:""}
           <div class="scene-inputs">
             <label class="field">Start (s)
-              <input type="number" min="0" step="0.1" data-scene-start="${o}" value="${k(r.start)}">
+              <input type="number" min="0" step="0.1" data-scene-start="${i}" value="${k(o.start)}">
             </label>
             <label class="field">Length (s)
-              <input type="number" min="0.2" max="60" step="0.1" data-scene-len="${o}" value="${k(r.seconds)}">
+              <input type="number" min="0.2" max="60" step="0.1" data-scene-len="${i}" value="${k(o.seconds)}">
             </label>
           </div>
         </div>
-      </article>`).join(""),e.querySelectorAll("[data-scene-enable]").forEach(r=>{r.addEventListener("change",()=>{h.scenes[Number(r.dataset.sceneEnable)].enabled=r.checked,r.closest(".scene-card").classList.toggle("selected",r.checked),pe()})}),e.querySelectorAll("[data-scene-start]").forEach(r=>{r.addEventListener("change",()=>{h.scenes[Number(r.dataset.sceneStart)].start=Math.max(0,Number(r.value)||0)})}),e.querySelectorAll("[data-scene-len]").forEach(r=>{r.addEventListener("change",()=>{h.scenes[Number(r.dataset.sceneLen)].seconds=Math.max(.2,Math.min(60,Number(r.value)||5))})}),pe()}var bu={verified:["\u2713","Verified"],candidate:["\u25CB","Candidate"],unsupported:["\u2013","Unsupported"],unknown:["?","Needs probe"]};function Nu(){let e=h.matrix;if(!e)return;d("matrix-422-banner").hidden=!e.has_422,d("matrix-toolbar").hidden=!1;let t=[...e.encoders].sort((l,u)=>Number(u.hardware)-Number(l.hardware)),n=new Map(e.cells.map(l=>[`${l.lane}::${l.encoder}`,l])),r=h.matrixHideUnsupported?t.filter(l=>h.selectedEncoders.has(l.encoder)?!0:e.lanes.some(u=>{let f=n.get(`${u.id}::${l.encoder}`)?.status;return f==="verified"||f==="candidate"})):t,o=t.length-r.length,i=d("matrix-filter-btn");i.setAttribute("aria-pressed",String(h.matrixHideUnsupported)),i.textContent=h.matrixHideUnsupported?`Show all ${t.length} encoders${o>0?` (${o} hidden)`:""}`:"Show compatible encoders only";let s=r.filter(l=>l.hardware).length,a=r.length-s,c=l=>s&&l===s?"group-start":"";d("matrix-container").innerHTML=`<div class="table-wrap">
+      </article>`).join(""),e.querySelectorAll("[data-scene-enable]").forEach(o=>{o.addEventListener("change",()=>{h.scenes[Number(o.dataset.sceneEnable)].enabled=o.checked,o.closest(".scene-card").classList.toggle("selected",o.checked),pe()})}),e.querySelectorAll("[data-scene-start]").forEach(o=>{o.addEventListener("change",()=>{h.scenes[Number(o.dataset.sceneStart)].start=Math.max(0,Number(o.value)||0)})}),e.querySelectorAll("[data-scene-len]").forEach(o=>{o.addEventListener("change",()=>{h.scenes[Number(o.dataset.sceneLen)].seconds=Math.max(.2,Math.min(60,Number(o.value)||5))})}),pe()}var bu={verified:["\u2713","Verified"],candidate:["\u25CB","Candidate"],unsupported:["\u2013","Unsupported"],unknown:["?","Needs probe"]};function Nu(){let e=h.matrix;if(!e)return;d("matrix-422-banner").hidden=!e.has_422,d("matrix-toolbar").hidden=!1;let t=[...e.encoders].sort((l,u)=>Number(u.hardware)-Number(l.hardware)),n=new Map(e.cells.map(l=>[`${l.lane}::${l.encoder}`,l])),r=h.matrixHideUnsupported?t.filter(l=>h.selectedEncoders.has(l.encoder)?!0:e.lanes.some(u=>{let f=n.get(`${u.id}::${l.encoder}`)?.status;return f==="verified"||f==="candidate"})):t,o=t.length-r.length,i=d("matrix-filter-btn");i.setAttribute("aria-pressed",String(h.matrixHideUnsupported)),i.textContent=h.matrixHideUnsupported?`Show all ${t.length} encoders${o>0?` (${o} hidden)`:""}`:"Show compatible encoders only";let s=r.filter(l=>l.hardware).length,a=r.length-s,c=l=>s&&l===s?"group-start":"";d("matrix-container").innerHTML=`<div class="table-wrap">
     <table class="matrix-table">
       <thead>
         <tr>

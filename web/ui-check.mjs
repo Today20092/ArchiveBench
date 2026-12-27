@@ -126,7 +126,8 @@ try {
   await page.route('**/api/scenes', async route => {
     const response = await route.fetch();
     const data = await response.json();
-    Object.assign(data.scenes[0], {reason:'Fast <movement>', untested_sources:2, untested_groups:1});
+    Object.assign(data.scenes[0], {reason:'Fast <movement>', untested_sources:2, untested_groups:1,
+      hard_sections:{darkest:{scene:null, reason:'Not measured: no usable images'}, flattest:{scene:'scene-1', reason:'x'}}});
     await route.fulfill({json:data});
   });
   await page.fill('#bench-path-input', clipPath);
@@ -135,7 +136,7 @@ try {
   await page.waitForSelector('#bench-scenes .scene-card');
   assert.equal(await page.inputValue('#bench-scene-count'), '3');
   assert.match(await page.innerText('#bench-scenes'), /Fast <movement>/);
-  assert.match(await page.innerText('#scene-coverage'), /1 group · 2 sources/);
+  assert.match(await page.innerText('#scene-coverage'), /1 group · 2 sources · Darkest section: Not measured: no usable images$/);
   const shot = async (name) => {
     if (!shotDir) return;
     await page.waitForTimeout(300); // let colour transitions settle

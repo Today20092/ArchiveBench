@@ -802,7 +802,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Auto-suggest non-overlapping sample scenes from footage",
     )
     scenes_cmd.add_argument("sources", type=Path, nargs="+", help="Clips or folders")
-    scenes_cmd.add_argument("--count", type=int, default=3, help="Number of scenes")
+    scenes_cmd.add_argument(
+        "--count",
+        type=int,
+        default=3,
+        help="Number of scenes, 1 to 6. From 2 up, the darkest and flattest sections can add up to two (six in all)",
+    )
     scenes_cmd.add_argument(
         "--sample-seconds", type=float, default=5.0, help="Length of each scene"
     )
@@ -892,7 +897,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pbench.add_argument("--sample-seconds", type=float, default=5.0, help="Length of each scene")
     pbench.add_argument(
-        "--scenes", type=int, help="Tuning sections (default one, up to three for a single goal)"
+        "--scenes",
+        type=int,
+        help="Tuning sections (default one, up to three for a single goal). From 2 up, the darkest and flattest sections can add up to two (six in all)",
     )
     pbench.add_argument(
         "--scoring",
