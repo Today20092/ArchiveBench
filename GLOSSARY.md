@@ -35,6 +35,15 @@ The client or project that owns imported evidence. Queries never combine scopes 
 **Observation**:
 One recorded fact with its settings, footage section and unknowns: a prediction, a measurement, a human judgment or an approval. These four kinds never stand in for each other.
 
+**Recording mode**:
+A quality setting as the camera's manual prints it, for one camera model. A clip's facts can fit several modes or none; a fit is evidence, not proof.
+
+**Recording mode catalog**:
+The bundled list of documented recording modes, each with its manual page and whether a real file has confirmed it.
+
+**Log profile**:
+The capture curve chosen in the camera, such as V-Log. Only a file tag or the user can state it, and it is separate from the recording mode, a viewing LUT and a baked-in look.
+
 ## Language
 
 **Progressive comparison**:
