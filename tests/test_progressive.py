@@ -1443,9 +1443,11 @@ def test_goal_requires_fresh_room_before_any_trial(synthetic_thorough, tmp_path,
 def test_bayesian_cli_seeds_from_tuning_only_and_freezes_before_validation(
     tmp_path, synthetic_thorough, monkeypatch, capsys
 ):
+    from archivebench import evidence
     from archivebench.formats import output_video
     from archivebench.report import public_result
 
+    monkeypatch.setenv("ARCHIVEBENCH_PROFILE_PATH", str(tmp_path / "test-profile" / "eye.json"))
     cfg = synthetic_thorough
     source = cfg["samples"][0]
     video = dict(
@@ -1552,6 +1554,18 @@ def test_bayesian_cli_seeds_from_tuning_only_and_freezes_before_validation(
     public = json.dumps(public_result(stored))
     assert "private-prior" not in public and "secret-source" not in public
     assert set(stored["config"]["prior_seed"]) == {"encoder", "effort", "quality", "scope"}
+    # An explicit history import keeps the actual failed check. A model prediction
+    # must never appear as an additional measurement or a quality approval.
+    assert not evidence.index_path().exists()
+    evidence.import_evidence("Synthetic", [output])
+    [document] = evidence.list_documents("Synthetic")["documents"]
+    record = evidence.inspect_document("Synthetic", document["document"])
+    observed = record["observations"]
+    assert len(observed) == len(stored["trials"])
+    assert {item["kind"] for item in observed} == {"measured"}
+    [checked] = [o["facts"] for o in observed if o["facts"]["stage"] == "validation"]
+    assert next(v["value"] for v in checked["values"] if v["name"] == "vmaf") == 92.999
+    assert "private-prior" not in json.dumps(record)
     calls.clear()
     monkeypatch.setattr(sys, "argv", ["archivebench", *args])
     main()
