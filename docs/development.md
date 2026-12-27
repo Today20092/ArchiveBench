@@ -65,7 +65,9 @@ Before creating or merging a PR:
 
 ## Dependencies and licensing
 
-GitHub CI runs these checks on Windows with Python 3.15 and a checksum-verified full FFmpeg 8.1.2 build. It splits the Python tests over three jobs, every third file each. It creates a fresh synthetic benchmark, checks the offline report and installs the built wheel in isolation. Local hardware results still need their own probes; CI does not certify a GPU or editor workflow.
+GitHub CI runs these checks on Windows with Python 3.15 and a checksum-verified full FFmpeg 8.1.2 build. It also runs the Python tests on Linux (`ubuntu-latest`); the browser, bundle and wheel checks run on Windows only. On each system it splits the Python tests over three jobs, every third file each. It creates a fresh synthetic benchmark, checks the offline report and installs the built wheel in isolation. Local hardware results still need their own probes; CI does not certify a GPU or editor workflow.
+
+The [setup action](../.github/actions/setup/action.yml) pins both FFmpeg builds. Linux uses a GPL 8.1.2 build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), which deletes daily builds after 14 days but keeps the last build of each month for two years. Pin only a month-end build, take its hash from that release's `checksums.sha256`, and replace the current pin (`autobuild-2026-08-31-13-27`) before August 2028.
 
 The [package manifest](../pyproject.toml) records the Python requirement and development tools. Encoder controls live in `archivebench/encoders.py`; changes affect restart fingerprints. Follow the [agent workflow](agent-workflow.md) when operating a benchmark.
 

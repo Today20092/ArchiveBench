@@ -82,6 +82,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      - name: Start a virtual display for the Tk window tests
+        if: runner.os == 'Linux'
+        run: |
+          Xvfb :99 -screen 0 1280x1024x24 &
+          echo DISPLAY=:99 >> "$GITHUB_ENV"
       - name: Run every third test file
         shell: pwsh
         run: |
