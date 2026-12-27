@@ -233,6 +233,30 @@ def _summary(
     }
 
 
+def order(documents: list[Row], clip: Row, goal: str, floor: float, identity: tuple) -> list[Row]:
+    """Past settings that reached the floor, in the order to test them on this clip."""
+    projects = _projects(documents)
+    grouped: dict[tuple, list[Row]] = {}
+    for trial in _trials(documents):
+        grouped.setdefault(tuple(trial["setting"].values()), []).append(trial)
+    ranked = [
+        _summary(dict(zip(SETTING, key)), rows, projects, clip, floor, identity)
+        for key, rows in grouped.items()
+    ]
+    ranked = [row for row in ranked if row["met_floor_in"]]
+    measure = "size_of_original" if goal == "smallest" else "timing_seconds_per_source_second"
+    ranked.sort(
+        key=lambda row: (
+            row["differences_of_closest"],
+            -row["met_floor_in"] / row["projects"],
+            -row["independent_projects"],
+            row[measure] is None,
+            row[measure] or 0,
+        )
+    )
+    return ranked
+
+
 def suggest(
     clip: str | Path,
     scope: str,
@@ -270,26 +294,7 @@ def suggest(
     ranked, facts = [], None
     if trials:
         facts = clip_facts(Path(clip), ffprobe)
-        identity = current_identity(ffmpeg, ffprobe)
-        projects = _projects(documents)
-        grouped: dict[tuple, list[Row]] = {}
-        for trial in trials:
-            grouped.setdefault(tuple(trial["setting"].values()), []).append(trial)
-        ranked = [
-            _summary(dict(zip(SETTING, key)), rows, projects, facts, floor, identity)
-            for key, rows in grouped.items()
-        ]
-        ranked = [row for row in ranked if row["met_floor_in"]]
-        measure = "size_of_original" if goal == "smallest" else "timing_seconds_per_source_second"
-        ranked.sort(
-            key=lambda row: (
-                row["differences_of_closest"],
-                -row["met_floor_in"] / row["projects"],
-                -row["independent_projects"],
-                row[measure] is None,
-                row[measure] or 0,
-            )
-        )
+        ranked = order(documents, facts, goal, floor, current_identity(ffmpeg, ffprobe))
     if own:
         # Sources keep their own pixel format in a saved preset, so match the encode controls.
         controls = ("encoder", "effort", "quality", "resolution")
