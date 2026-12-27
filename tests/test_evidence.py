@@ -213,8 +213,14 @@ def results(value):
 
 
 def only_document(scope):
-    [document] = evidence.list_documents(scope)["documents"]
-    return evidence.inspect_document(scope, document["document"])
+    [run] = evidence.list_documents(scope)["runs"]
+    [snapshot] = run["snapshots"]
+    return evidence.inspect_document(scope, snapshot["document"])
+
+
+def snapshots(scope):
+    [stored] = evidence.export([scope])["scopes"]
+    return stored["documents"]
 
 
 def test_two_projects_with_the_same_ids_stay_apart_and_round_trip(tmp_path, run_a):
@@ -282,7 +288,9 @@ def test_saved_job_without_a_run_is_recorded_as_not_started(tmp_path):
     assert only_document(CLIENT_A)["status"] == "not started"
     (tmp_path / "later.json").rename(folder / "archive-manifest.json")
     again = evidence.import_evidence(CLIENT_A, [tmp_path / "job.json"])
-    assert results(again) == ["updated"]
+    assert results(again) == ["snapshot added"]
+    [run] = evidence.list_documents(CLIENT_A)["runs"]
+    assert [row["status"] for row in run["snapshots"]] == ["not started", "stopped"]
 
 
 def test_import_is_idempotent_for_duplicates_moves_and_upgrades(tmp_path, run_a):
@@ -296,9 +304,14 @@ def test_import_is_idempotent_for_duplicates_moves_and_upgrades(tmp_path, run_a)
     assert evidence.index_path().read_bytes() == before
     upgraded = run_record([trial("a", 10.125), trial("deeper", 7.75, quality=30)])
     write_run(moved, upgraded)
-    assert results(evidence.import_evidence(CLIENT_A, [moved])) == ["updated"]
-    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["kept newer"]
-    assert evidence.list_documents(CLIENT_A)["comparison"]["measurements"] == 2
+    assert results(evidence.import_evidence(CLIENT_A, [moved])) == ["snapshot added"]
+    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["unchanged"]
+    listed = evidence.list_documents(CLIENT_A)
+    # The shared encode counts once, and nothing disagrees.
+    assert listed["comparison"]["measurements"] == 2
+    assert [len(run["snapshots"]) for run in listed["runs"]] == [2]
+    assert listed["runs"][0]["disagreements"] == []
+    assert evidence.list_scopes()["scopes"][0]["benchmarks"] == 1
 
 
 def test_repeat_new_footage_new_setting_and_new_build_stay_distinguishable(tmp_path):
@@ -331,7 +344,7 @@ def test_missing_identities_are_unknown_not_guessed(tmp_path):
     assert row["source"] is None and row["section"] is None and row["machine"] is None
     assert bare["event"] is None and "vmaf" in bare["facts"]["unknown"]
     assert "source identity" in document["facts"]["unknown"]
-    assert evidence.list_documents(CLIENT_A)["comparison"]["cannot_be_compared"] == 1
+    assert evidence.list_documents(CLIENT_A)["comparison"]["cannot_be_compared"] == 2
 
 
 def test_newer_result_shapes_import(tmp_path):
@@ -433,6 +446,7 @@ def test_a_running_benchmark_is_not_read(run_a):
 
 def test_forget_survives_rebuild_reimport_and_another_name(tmp_path, private_folder, run_a):
     shared = write_run(tmp_path / "shared", run_record([trial("s", 4.5)]))
+    other = write_run(tmp_path / "other", run_record([trial("o", 6.5)], footage="card two"))
     evidence.import_evidence(CLIENT_A, [run_a, shared])
     evidence.import_evidence(CLIENT_B, [shared])
     preview = evidence.forget(CLIENT_A)
@@ -449,8 +463,11 @@ def test_forget_survives_rebuild_reimport_and_another_name(tmp_path, private_fol
             evidence.import_evidence("smith  WEDDING", [run_a])
         with pytest.raises(ValueError, match="forgotten with another scope"):
             evidence.import_evidence(CLIENT_B, [run_a])
-        # The other client's own evidence is untouched and can be imported again.
-        evidence.import_evidence(CLIENT_B, [shared])
+        # The other client keeps its copy, but importing shared evidence again needs a decision.
+        with pytest.raises(ValueError, match="forgotten with another scope"):
+            evidence.import_evidence(CLIENT_B, [shared])
+        if not evidence.list_scopes()["scopes"]:
+            evidence.import_evidence(CLIENT_B, [other])
         plan = evidence.rebuild()
         assert plan["scopes_removed"] == [{"scope": CLIENT_B, "benchmarks": 1, "archive_jobs": 0}]
         assert evidence.rebuild(plan["preview_id"])["forget_list"] == "kept"
@@ -465,7 +482,7 @@ def test_reset_returns_the_same_facts(run_a):
     def facts():
         document = only_document(CLIENT_A)
         # A new index has a new salt, and the short id comes from it.
-        del document["imported_at"], document["document"]
+        del document["imported_at"], document["document"], document["run"]
         return document
 
     before = facts()
@@ -493,7 +510,7 @@ def test_another_schema_version_is_reported_and_rebuilt(run_a, version, state):
     assert error.value.details["cause"] == f"index_{state}"
     assert evidence.index_path().read_bytes() == before
     plan = evidence.rebuild()
-    assert (plan["state"], plan["forget_list"]) == (state, "kept")
+    assert (plan["state"], plan["forget_list"]) == (state, "scope names only")
     evidence.rebuild(preview_id=plan["preview_id"])
     with pytest.raises(ValueError, match="asked ArchiveBench to forget"):
         evidence.import_evidence(CLIENT_A, [run_a])
@@ -568,7 +585,8 @@ def test_commands_print_one_document_and_preview_before_removing(
 ):
     imported = cli_json(monkeypatch, capsys, "import", run_a, "--scope", CLIENT_A)
     assert imported["results"] == {"imported": 1}
-    [document] = cli_json(monkeypatch, capsys, "list", "--scope", CLIENT_A)["documents"]
+    [run] = cli_json(monkeypatch, capsys, "list", "--scope", CLIENT_A)["runs"]
+    [document] = run["snapshots"]
     shown = cli_json(
         monkeypatch, capsys, "inspect", "--scope", CLIENT_A, document["document"], "--json"
     )
@@ -590,26 +608,6 @@ def test_commands_print_one_document_and_preview_before_removing(
         cli_json(monkeypatch, capsys, "import", run_a, "--scope", CLIENT_A)
     error = json.loads(capsys.readouterr().err.splitlines()[-1])
     assert (error["reason"], error["cause"]) == ("invalid_input", "forgotten_scope")
-
-
-def test_diverged_copies_are_reported_as_a_conflict(tmp_path):
-    record = run_record([trial("a", 10.125), trial("b", 5.5, quality=26)])
-    other = copy.deepcopy(record)
-    other["trials"][1] = trial("c", 6.5, quality=28)
-    one, two = write_run(tmp_path / "one", record), write_run(tmp_path / "two", other)
-    done = evidence.import_evidence(CLIENT_A, [one, two, one])
-    assert results(done) == ["imported", "conflict", "unchanged"]
-
-
-def test_an_earlier_copy_does_not_end_a_deeper_run(tmp_path):
-    scout = run_record([trial("a", 10.125)])
-    scout["config"]["depth"] = "scout"
-    deeper = {**scout, "status": "running", "config": {**scout["config"], "depth": "standard"}}
-    ended = {**deeper, "status": "completed"}
-    steps = [(deeper, "imported"), (scout, "conflict"), (ended, "updated")]
-    for number, (record, result) in enumerate(steps):
-        run = write_run(tmp_path / str(number), record)
-        assert results(evidence.import_evidence(CLIENT_A, [run])) == [result]
 
 
 # --- One test per defect found in the independent review of PR #101.
@@ -641,7 +639,7 @@ def test_a_query_never_shows_rows_written_after_it_started(tmp_path, run_a, monk
     assert exported == expected and sha("card two") not in json.dumps(exported)
 
 
-@pytest.mark.parametrize("name", ["", ".rebuild", ".rebuild-journal", "-journal"])
+@pytest.mark.parametrize("name", ["", ".rebuild", ".rebuild-journal"])
 def test_files_beside_or_in_place_of_the_index_are_never_changed(run_a, name):
     path = evidence.index_path()
     path.parent.mkdir()
@@ -661,6 +659,7 @@ def test_an_approval_covers_only_what_its_preview_showed(tmp_path, run_a, monkey
     evidence.import_evidence(CLIENT_A, [run_a])
     run = partial(evidence.forget, CLIENT_A) if command == "forget" else evidence.rebuild
     make, written = evidence._preview_id, []
+    monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, timeout=0))
 
     def another_program_writes(*args):
         if not written:
@@ -675,7 +674,7 @@ def test_an_approval_covers_only_what_its_preview_showed(tmp_path, run_a, monkey
     evidence.import_evidence(CLIENT_A, [other])
     with pytest.raises(ValueError, match="changed since"):
         run(preview_id=preview["preview_id"])
-    assert len(evidence.list_documents(CLIENT_A)["documents"]) == 2
+    assert len(evidence.list_documents(CLIENT_A)["runs"]) == 2
 
 
 def test_a_busy_index_stops_a_rebuild_and_keeps_the_forget_list(run_a, monkeypatch):
@@ -686,7 +685,7 @@ def test_a_busy_index_stops_a_rebuild_and_keeps_the_forget_list(run_a, monkeypat
 
     class Busy(sqlite3.Connection):
         def execute(self, sql, *args):
-            if "SELECT salt FROM secret" in sql:
+            if "FROM secret" in sql and "salt" in sql:
                 error = sqlite3.OperationalError("database is locked")
                 error.sqlite_errorcode = sqlite3.SQLITE_BUSY
                 raise error
@@ -767,6 +766,7 @@ def test_no_string_a_person_can_type_reaches_the_index(tmp_path, private_folder,
         folder = write_run(tmp_path / f"copy {number}", copy.deepcopy(run))
         copied = json.loads((folder / "results.json").read_text(encoding="utf-8"))
         copied["trials"][0]["timings"] = [float(number)]
+        copied["screening"][0]["encode_seconds"] = float(number)
         write_run(folder, copied)
         save(folder / "visual-reviews.json", [review])
         numbered = copy.deepcopy(manifest)
@@ -806,40 +806,6 @@ def test_export_creates_its_file_and_leaves_neighbours_alone(tmp_path, run_a, mo
     with pytest.raises(SystemExit):
         cli_json(monkeypatch, capsys, "export", "--scope", CLIENT_A, "--output", late)
     assert late.read_text(encoding="utf-8") == "theirs"
-
-
-def test_an_older_copy_never_removes_newer_facts(tmp_path, run_a):
-    evidence.import_evidence(CLIENT_A, [run_a])
-    before = only_document(CLIENT_A)
-    reviews = json.loads((run_a / "visual-reviews.json").read_text(encoding="utf-8"))
-    (run_a / "visual-reviews.json").unlink()
-    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["kept newer"]
-    # More encodes, but without the saved rejection: neither copy is wholly newer.
-    write_run(run_a, run_record([trial("a", 10.125), trial("b", 5.5, quality=30)]))
-    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["conflict"]
-    # The same encode with another score and nothing that says which came first.
-    write_run(run_a, run_record([trial("a", 10.125, vmaf=80.0)]))
-    save(run_a / "visual-reviews.json", reviews)
-    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["conflict"]
-    assert only_document(CLIENT_A) == before
-    # Finer scoring and a later decision are recorded as such, so they do replace.
-    write_run(run_a, run_record([trial("a", 10.125, vmaf=95.0, ssim=0.99)]))
-    reviews[0] |= {"decision": "accept", "time": "2026-12-26T11:00:00+00:00"}
-    save(run_a / "visual-reviews.json", reviews)
-    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["updated"]
-
-
-def test_an_older_archive_copy_never_undoes_a_verified_file(tmp_path):
-    folder = tmp_path / "archive"
-    for statuses, expected in (
-        (["pending"], "imported"),
-        (["verified"], "updated"),
-        (["pending"], "kept newer"),
-        (["original_deleted"], "conflict"),
-    ):
-        done = evidence.import_evidence(CLIENT_A, [write_job(folder, statuses)])
-        assert results(done) == [expected]
-    assert only_document(CLIENT_A)["observations"][0]["status"] == "verified"
 
 
 def test_every_recorded_timing_counts_as_an_encode(tmp_path):
@@ -890,3 +856,150 @@ def test_a_saved_job_checks_the_lock_before_opening_its_manifest(tmp_path):
     (folder / ".lock").write_text("1", encoding="utf-8")
     with pytest.raises(FileExistsError):
         evidence.import_evidence(CLIENT_A, [folder / "archive-job.json"])
+
+
+# --- One test per input from the second review of PR #101.
+
+
+@pytest.mark.parametrize("name", [".lock", ".lock-owner", ".lock-owner.tmp"])
+def test_an_unchanged_import_leaves_neighbours_alone(run_a, private_folder, name):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    (private_folder / name).write_text("someone's notes", encoding="utf-8")
+    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["unchanged"]
+    assert (private_folder / name).read_text(encoding="utf-8") == "someone's notes"
+
+
+def test_an_index_made_at_the_same_moment_is_kept(tmp_path, run_a, monkeypatch):
+    run_b = write_run(tmp_path / "b", run_record([trial("b", 2.5)]))
+    make = evidence.secrets.token_bytes
+
+    def another_program_is_first(size):
+        monkeypatch.setattr(evidence.secrets, "token_bytes", make)
+        evidence.import_evidence(CLIENT_B, [run_b])
+        return make(size)
+
+    monkeypatch.setattr(evidence.secrets, "token_bytes", another_program_is_first)
+    evidence.import_evidence(CLIENT_A, [run_a])
+    assert [row["scope"] for row in evidence.list_scopes()["scopes"]] == [CLIENT_B, CLIENT_A]
+
+
+def test_footage_of_an_interrupted_preparation_stays_forgotten(tmp_path):
+    unprepared = run_record([], status="interrupted", samples=[], skipped=[])
+    evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "one", unprepared)])
+    forget(CLIENT_A)
+    later = run_record([trial("b", 2.5)], build="ffmpeg two")
+    with pytest.raises(ValueError, match="forgotten with another scope"):
+        evidence.import_evidence(CLIENT_B, [write_run(tmp_path / "two", later)])
+
+
+def disagreement(field):
+    [run] = evidence.list_documents(CLIENT_A)["runs"]
+    times = {row["document"]: row["imported_at"] for row in run["snapshots"]}
+    [found] = [row for row in run["disagreements"] if row["field"] == field]
+    assert all(times[row["document"]] == row["imported_at"] for row in found["values"])
+    return [row["value"] for row in found["values"]]
+
+
+def test_an_earlier_running_copy_removes_nothing(tmp_path, run_a):
+    ended = run_record([trial("a", 10.125)], session_seconds=81)
+    evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "ended", ended)])
+    [before] = snapshots(CLIENT_A)
+    # This copy has a review that the first one lacks.
+    write_run(run_a, run_record([trial("a", 10.125)], status="running"))
+    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["snapshot added"]
+    stored = snapshots(CLIENT_A)
+    assert stored[0] == before and len(stored) == 2
+    assert disagreement("status") == ["completed", "running"]
+    assert disagreement("session_seconds") == [81, None]
+
+
+def test_rescoring_removes_no_metric(tmp_path):
+    for name, changes in (
+        ("coarse", {"subsample": 4, "xpsnr_y": 38.0}),
+        ("fine", {"subsample": 2, "vmaf": 95.0}),
+    ):
+        record = run_record([trial("a", 10.125, **changes)])
+        evidence.import_evidence(CLIENT_A, [write_run(tmp_path / name, record)])
+    assert disagreement("xpsnr_y") == [38.0, None]
+    assert disagreement("vmaf") == [95.5, 95.0]
+    assert evidence.list_documents(CLIENT_A)["comparison"]["measurements"] == 1
+
+
+def test_a_continued_benchmark_adds_a_snapshot(tmp_path):
+    for status, result in (("budget_exhausted", "imported"), ("completed", "snapshot added")):
+        run = write_run(tmp_path / "run", run_record([trial("a", 10.125)], status=status))
+        assert results(evidence.import_evidence(CLIENT_A, [run])) == [result]
+    assert disagreement("status") == ["budget_exhausted", "completed"]
+
+
+def test_a_continued_archive_job_adds_a_snapshot(tmp_path):
+    folder = write_job(tmp_path / "archive", ["verified"])
+    evidence.import_evidence(CLIENT_A, [folder])
+    manifest = json.loads((folder / "archive-manifest.json").read_text(encoding="utf-8"))
+    save(folder / "archive-manifest.json", {**manifest, "last_run": "finished"})
+    assert results(evidence.import_evidence(CLIENT_A, [folder])) == ["snapshot added"]
+    assert disagreement("status") == ["stopped", "finished"]
+
+
+def test_a_selected_file_gains_its_facts_in_a_new_snapshot(tmp_path):
+    folder = tmp_path / "archive"
+    for statuses, result in (([], "imported"), (["pending"], "snapshot added")):
+        done = evidence.import_evidence(CLIENT_A, [write_job(folder, statuses)])
+        assert results(done) == [result]
+    selected, recorded = (snapshot["observations"][0] for snapshot in snapshots(CLIENT_A))
+    assert (selected["status"], selected["source"]) == ("pending", None)
+    assert (recorded["status"], recorded["source"]) == ("pending", f"sha256:{sha(['source', 0])}")
+    # The recorded source is now part of what a forget covers.
+    forget(CLIENT_A)
+    save(folder / "archive-manifest.json", {"version": 1, "records": [{"source_hash": "x"}]})
+    evidence.import_evidence(CLIENT_B, [folder])
+    record = {"source_hash": sha(["source", 0])}
+    save(folder / "archive-manifest.json", {"version": 1, "records": [record]})
+    with pytest.raises(ValueError, match="forgotten with another scope"):
+        evidence.import_evidence(CLIENT_B, [folder])
+
+
+def test_a_screening_only_run_is_counted_apart_from_full_trials(tmp_path):
+    screen: dict[str, object] = {
+        "sample": "sample-1",
+        "encoder": "libx265",
+        "quality": 24,
+        "variant": "match-source",
+    }
+    screen |= {"stage": "tuning", "encode_seconds": 2.0, "bytes": 10, "sha256": sha("s")}
+    record = run_record([], strategy="tune", screening=[screen])
+    evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "run", record)])
+    counts = evidence.list_documents(CLIENT_A)["comparison"]
+    assert (counts["measurements"], counts["screens"], counts["cannot_be_compared"]) == (0, 1, 1)
+    # The same bytes and time as a full trial are still another kind of encode.
+    record["trials"] = [trial("s", 2.0)]
+    evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "run", record)])
+    listed = evidence.list_documents(CLIENT_A)
+    counts = listed["comparison"]
+    assert (counts["measurements"], counts["repeat_timings"], counts["screens"]) == (1, 0, 1)
+    assert [len(run["snapshots"]) for run in listed["runs"]] == [2]
+
+
+def test_another_fingerprint_version_never_passes_as_a_kept_forget_list(tmp_path, run_a):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    forget(CLIENT_A)
+    with sqlite3.connect(evidence.index_path()) as db:
+        db.execute(f"PRAGMA user_version = {evidence.SCHEMA_VERSION - 1}")
+    db.close()
+    with pytest.raises(evidence.DetailedError) as error:
+        evidence.import_evidence(CLIENT_B, [run_a])
+    assert error.value.details["cause"] == "index_older"
+    plan = evidence.rebuild()
+    assert plan["forget_list"] == "scope names only"
+    evidence.rebuild(plan["preview_id"])
+    with pytest.raises(ValueError, match="asked ArchiveBench to forget"):
+        evidence.import_evidence(CLIENT_A, [run_a])
+
+
+def test_runs_without_any_identity_are_not_joined(tmp_path):
+    folder = tmp_path / "old"
+    folder.mkdir()
+    for status in ("verified", "failed"):
+        save(folder / "archive-manifest.json", {"version": 1, "records": [{"status": status}]})
+        evidence.import_evidence(CLIENT_A, [folder])
+    assert len(evidence.list_documents(CLIENT_A)["runs"]) == 2

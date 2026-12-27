@@ -961,6 +961,11 @@ def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     "The forget list cannot be read, so forgotten scopes would be accepted again. "
                     "Run `evidence forget` for each of them after the rebuild."
                 )
+            elif value["forget_list"] != "kept":
+                warnings.append(
+                    "Forgotten scope names stay refused, but this version cannot recognize their "
+                    "evidence under another scope name."
+                )
         value["warnings"] = warnings
         if not value["executed"]:
             # Kept out of `next`: it needs a person's yes to this exact preview.

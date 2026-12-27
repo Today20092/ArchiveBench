@@ -26,6 +26,9 @@ A private, local and rebuildable copy of facts from benchmark runs and archive j
 **Scope** (evidence index):
 The client or project that owns imported evidence. Queries never combine scopes unless asked. It is unrelated to a preset's historical scope.
 
+**Snapshot**:
+One run or archive job as it was when it was imported into the evidence index. It never changes; other content for the same run becomes another snapshot.
+
 **Observation**:
 One recorded fact with its settings, footage section and unknowns: a prediction, a measurement, a human judgment or an approval. These four kinds never stand in for each other.
 

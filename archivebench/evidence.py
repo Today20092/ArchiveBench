@@ -18,7 +18,7 @@ import tempfile
 import unicodedata
 from collections import Counter
 from collections.abc import Generator, Iterable
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -29,22 +29,27 @@ from .calibration import PURPOSES, _profile_file
 from .encoders import EFFORTS, SPECS
 from .formats import PIXEL_FORMATS, RESOLUTIONS, format_variants, retention
 from .jobs import keep_reason
-from .locks import lock_owner, locked
+from .locks import lock_owner
 from .progressive import DEPTHS
 
 Row = dict[str, Any]
 
-SCHEMA_VERSION = 1
+# Raise this when a table changes, or anything a mark is made from, such as how an event is built.
+# Stored marks cannot be converted, so after a rebuild only forgotten scope names carry over.
+SCHEMA_VERSION = 2
 # "ABev" in the SQLite header. It tells our file from any other database, even a damaged one.
 APPLICATION_ID = 0x41426576
 
-# A mark is a keyed hash of something that identifies evidence. Forgetting keeps only the marks.
+# A document is one snapshot of a run or job and never changes. Snapshots that share proof of being
+# the same run carry the same `run` key. A mark is a keyed hash of something that identifies
+# evidence. Forgetting keeps only the marks.
 SCHEMA = """
 CREATE TABLE scope (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL);
 CREATE TABLE document (
     id INTEGER PRIMARY KEY,
     scope_id INTEGER NOT NULL REFERENCES scope ON DELETE CASCADE,
     key TEXT NOT NULL,
+    run TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('benchmark', 'archive-job')),
     status TEXT,
     imported_at TEXT NOT NULL,
@@ -76,6 +81,8 @@ CREATE INDEX observation_document ON observation (document_id);
 CREATE TABLE forgotten (digest TEXT PRIMARY KEY, what TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE secret (salt BLOB NOT NULL);
 """
+
+TABLES = {"scope", "document", "mark", "observation", "forgotten", "secret"}
 
 UNITS = {
     "bytes": "B",
@@ -212,7 +219,7 @@ def _record(folder: Path, name: str, rows: str) -> Row:
 
 
 # --- Saved records to observations. Each parser returns one document: kind, status, facts,
-#     observations, `run` (what proves it is the same run) and `marks` (what else identifies it).
+#     observations, `run` (what proves which run it is) and `marks` (what else identifies it).
 
 
 def _observation(reference: str, kind: str, status: str | None, facts: Row, **ids: Any) -> Row:
@@ -307,7 +314,7 @@ def _benchmark(folder: Path) -> Row:
         }
         name = _match(r"(sample|validation)-\d{1,6}", row.get("sample"))
         section = sections.get(name or "", {})
-        ids |= {"source": section.get("source"), "section": section.get("identity")}
+        ids = {"source": section.get("source"), "section": section.get("identity")} | ids
         ids |= {"setting": None if "other" in setting.values() else _combined(*setting.values())}
         facts = {"settings": setting, "section": name, **facts}
         ids |= {"build": build, "machine": machine}
@@ -330,14 +337,20 @@ def _benchmark(folder: Path) -> Row:
             "scoring_backend": _word(trial.get("scoring_backend")),
             "unknown": unknown,
         }
-        encodes = len(timings) if event and isinstance(timings, list) else None
+        encodes = len(timings) if isinstance(timings, list) else 1
         add(f"trials/{number}", "measured", trial, facts, event=event, encodes=encodes)
         if event and facts["origin"] == "fresh":
             fresh.append(event)
     for number, screen in enumerate(_rows(result.get("screening")), 1):
         values, unknown = _values(screen, ("bytes", "encode_seconds", "vmaf", "vmaf_p5", "ssim"))
         facts = {"stage": "screen", "values": values, "unknown": [*unknown, "screened seconds"]}
-        add(f"screening/{number}", "measured", screen, facts)
+        facts["encoded_sha256"] = _sha(screen.get("sha256"))
+        event = _combined("screen", facts["encoded_sha256"], _number(screen.get("encode_seconds")))
+        # A screen encodes an unrecorded part of its section, so it repeats nothing provably.
+        ids = {"event": event, "encodes": 1, "section": None}
+        add(f"screening/{number}", "measured", screen, facts, **ids)
+        if event:
+            fresh.append(event)
     unfinished = set()
     for number, item in enumerate(_rows(result.get("work")), 1):
         if item.get("status") != "completed":
@@ -351,10 +364,10 @@ def _benchmark(folder: Path) -> Row:
             facts["final"] = item["terminal"] if type(item.get("terminal")) is bool else None
             add(f"skipped/{number}", "skipped", item, facts)
 
-    # A run without its own encode has no proof of which run it is; only an equal record matches.
-    run = fresh or [core.fingerprint([run_identity, config, observations])]
-    events = [row["event"] for row in observations if row["event"]]
-    marks = [*events, *(section["source"] for section in sections.values()), run_identity]
+    # Preparation can stop before any section exists, so take the footage from the run itself.
+    prints = map(_sha, _dict(result.get("source_fingerprints")).values())
+    marks = [run_identity, *(row["event"] for row in observations)]
+    marks += [f"archivebench-fast-v1:{source}" for source in prints if source]
     reviews = folder / "visual-reviews.json"
     for number, review in enumerate(_rows(_load(reviews)) if reviews.is_file() else [], 1):
         interval, candidate = _dict(review.get("interval")), _dict(review.get("candidate"))
@@ -380,7 +393,8 @@ def _benchmark(folder: Path) -> Row:
     return {
         "kind": "benchmark",
         "status": _word(result.get("status")),
-        "run": run,
+        # Repeats share a run identity, so only an encode of its own proves which run this is.
+        "run": fresh,
         "marks": marks,
         "observations": observations,
         "facts": {
@@ -435,6 +449,7 @@ def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
     base, base_id = _archive_setting(
         _dict(manifest.get("settings")) or _dict(preset.get("settings")) or preset
     )
+    roots = [manifest.get(key) for key in ("source_root", "output_root")]
     observations, marks, done = [], [], set()
     for number, record in enumerate(_rows(manifest["records"]), 1):
         done.add(str(record.get("source")))
@@ -508,7 +523,7 @@ def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
     return {
         "kind": "archive-job",
         "status": _word(manifest.get("last_run")) if folder else "not started",
-        "run": [core.fingerprint(job or [manifest.get(k) for k in ("source_root", "output_root")])],
+        "run": [core.fingerprint(job or roots)] if job or any(roots) else [],
         "marks": marks,
         "observations": observations,
         "facts": {
@@ -603,10 +618,15 @@ def _state(db: sqlite3.Connection) -> str:
     [version] = db.execute("PRAGMA user_version").fetchone()
     if version != SCHEMA_VERSION:
         return "older" if version < SCHEMA_VERSION else "newer"
-    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
-    wanted = {"scope", "document", "mark", "observation", "forgotten", "secret"}
-    intact = db.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
-    return "ready" if intact and wanted <= tables else "damaged"
+    try:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
+        intact = db.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
+        salted = TABLES <= tables and db.execute("SELECT salt FROM secret").fetchone()
+        return "ready" if intact and salted else "damaged"
+    except sqlite3.Error as error:
+        if _proves_damage(error):
+            return "damaged"
+        raise
 
 
 def _proves_damage(error: sqlite3.Error) -> bool:
@@ -630,40 +650,35 @@ def _transaction(path: Path, write: bool = False) -> Generator[sqlite3.Connectio
         raise OSError(f"The evidence index could not be used: {error}") from error
 
 
-@contextmanager
-def _alone(path: Path) -> Generator[None]:
-    """Keep every other ArchiveBench writer out while the index file itself may change."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with locked(path.parent):
-        yield
+def _create(db: sqlite3.Connection, salt: bytes, forgotten: list[tuple[str, str]]) -> None:
+    """Every table of an empty index, inside the caller's transaction."""
+    for statement in SCHEMA.split(";"):
+        db.execute(statement)
+    db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    db.execute("INSERT INTO secret VALUES (?)", (salt,))
+    db.executemany("INSERT INTO forgotten VALUES (?, ?)", forgotten)
 
 
 def _install(path: Path, salt: bytes, forgotten: list[tuple[str, str]], old: str | None) -> None:
-    """Put a new, empty index in place of the file whose digest is `old`, or of no file."""
-    journal = path.with_name(path.name + "-journal")
-    if journal.exists():
-        # SQLite would apply it to the new index, or delete it.
-        raise DetailedError(
-            f"Nothing was changed. Move this leftover file away first: {journal}",
-            cause="journal_left",
-            path=str(journal),
-        )
+    """Put an empty index in place of the damaged file whose digest is `old`, or of no file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     handle, name = tempfile.mkstemp(prefix="evidence-", suffix=".new", dir=path.parent)
     os.close(handle)
     fresh = Path(name)
     try:
         with _connect(fresh) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            for statement in SCHEMA.split(";"):
-                db.execute(statement)
-            db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
-            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            db.execute("INSERT INTO secret VALUES (?)", (salt,))
-            db.executemany("INSERT INTO forgotten VALUES (?, ?)", forgotten)
-        if (core.digest(path) if path.exists() else None) != old:
+            _create(db, salt, forgotten)
+        if old is None:
+            # Unlike a rename, a link never replaces an index another import made just now.
+            with suppress(FileExistsError):
+                os.link(fresh, path)
+        elif core.digest(path) != old:
             raise OSError("The evidence index changed meanwhile. Nothing was replaced; try again.")
-        # On Windows, unlike replace(), rename() also refuses a file that appeared just now.
-        fresh.rename(path) if old is None else fresh.replace(path)
+        else:
+            # No lock is needed: every command refuses a damaged index, so none can write to it.
+            fresh.replace(path)
     finally:
         fresh.unlink(missing_ok=True)
 
@@ -698,111 +713,53 @@ def _scope_id(db: sqlite3.Connection, name: str) -> int:
     return row["id"]
 
 
-# --- Which of two records of one run is newer. Only recorded facts decide, never file dates.
-
-FINISHED = {"verified", "not_worth_encoding", "original_deleted", "keep_original"}
-AFTER = {"pending": FINISHED | {"failed", "not selected"}, "failed": FINISHED}
-
-
-def _follows(old: Row, new: Row | None) -> bool:
-    """Whether `new` provably comes after `old` for the same fact, without losing any of it."""
-    if new is None:
-        return old["status"] == "pending"  # Unfinished work moves to a trial or a file record.
-    before, after = old["facts"], new["facts"]
-    if old["kind"] in ("human-judgment", "approval"):
-        moments = before.get("recorded_at"), after.get("recorded_at")
-        return None not in moments and moments[0] < moments[1]
-    if old["event"]:
-        # The same encode is only ever scored again to be finer or to add a metric.
-        def detail(facts: Row) -> tuple[bool, bool, float]:
-            nth = facts["score_every_nth_frame"]
-            have = {value["name"] for value in facts["values"]}
-            return "vmaf" in have, "ssim" in have, -math.inf if nth is None else -nth
-
-        pairs = list(zip(detail(before), detail(after)))
-        return all(a <= b for a, b in pairs) and any(a < b for a, b in pairs)
-    if (old["status"], new["status"]) == ("verified", "original_deleted"):
-        return before == after
-    return new["status"] in AFTER.get(old["status"] or "", ())
-
-
-def _covers(new: list[Row], old: list[Row]) -> bool:
-    """Whether every fact in `old` is in `new`, unchanged or provably later."""
-
-    def facts(rows: list[Row]) -> dict[str, Row]:
-        # A trial keeps its event when its position in the list changes.
-        return {
-            row["event"] or row["reference"]: {**row, "reference": None} if row["event"] else row
-            for row in rows
-        }
-
-    known = facts(new)
-    return all(
-        known.get(name) == row or _follows(row, known.get(name)) for name, row in facts(old).items()
-    )
-
-
-def _compare(old: Row, new: Row) -> str:
-    """What importing `new` over the stored `old` record of the same run may do."""
-    if all(old[key] == new[key] for key in ("status", "facts", "observations")):
-        return "unchanged"
-    forward = _covers(new["observations"], old["observations"])
-    backward = _covers(old["observations"], new["observations"])
-    open_statuses = ("running", "not started")
-    ended = old["status"] in open_statuses and new["status"] not in open_statuses
-    # With equal rows, a copy from before a deeper run is not the end of that run.
-    ended = ended and old["facts"].get("depth") == new["facts"].get("depth")
-    if forward and (not backward or ended):
-        return "updated"
-    return "kept newer" if backward and not forward else "conflict"
-
-
 # --- Commands.
 
 
-def _store(db: sqlite3.Connection, scope_id: int, document: Row, marks: dict[str, bool]) -> Row:
-    """Insert one document, or update it when the new record is provably later."""
-    proofs = [digest for digest, proves in marks.items() if proves]
-    known = db.execute(
-        "SELECT d.id, d.key FROM document d JOIN mark m ON m.document_id = d.id "
-        "WHERE d.scope_id = ? AND m.proves_run AND m.digest IN (SELECT value FROM json_each(?))",
-        (scope_id, json.dumps(proofs)),
-    ).fetchone()
-    key, result = known["key"] if known else proofs[0][:12], "imported"
-    if known:
-        [stored] = _documents(db, scope_id, key)
-        result = _compare(_with_observations(db, stored), document)
-    if result in ("imported", "updated"):
-        # Whatever once identified this document must still be forgotten with it.
-        old = db.execute(
-            "SELECT digest, proves_run FROM mark JOIN document d ON d.id = document_id "
-            "WHERE scope_id = ? AND key = ?",
-            (scope_id, key),
-        )
-        marks = {row["digest"]: bool(row["proves_run"]) for row in old} | marks
-        db.execute("DELETE FROM document WHERE scope_id = ? AND key = ?", (scope_id, key))
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        facts = json.dumps(document["facts"])
-        target = db.execute(
-            "INSERT INTO document (scope_id, key, kind, status, imported_at, facts) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (scope_id, key, document["kind"], document["status"], now, facts),
-        ).lastrowid
-        db.executemany(
-            "INSERT INTO mark VALUES (?, ?, ?)", [(target, *mark) for mark in marks.items()]
-        )
-        columns = ("reference", "kind", "status", *IDS)
-        db.executemany(
-            f"INSERT INTO observation (document_id, {', '.join(columns)}, facts) "
-            f"VALUES ({', '.join('?' * (len(columns) + 2))})",
-            [
-                (target, *(row[name] for name in columns), json.dumps(row["facts"]))
-                for row in document["observations"]
-            ],
-        )
-    count = len(document["observations"])
+def _digest(salt: bytes, value: str) -> str:
+    return hmac.digest(salt, value.encode(), "sha256").hex()
+
+
+def _store(db: sqlite3.Connection, scope_id: int, document: Row, content: str, marks: Row) -> Row:
+    """Add one snapshot, unless the scope already holds exactly this content."""
+    key = content[:16]
     kept = {"document": key, "kind": document["kind"], "status": document["status"]}
-    return {**kept, "result": result, "observations": count}
+    kept["observations"] = len(document["observations"])
+    find = "SELECT run FROM document WHERE scope_id = ? AND key = ?"
+    if known := db.execute(find, (scope_id, key)).fetchone():
+        return {**kept, "run": known["run"], "result": "unchanged"}
+    proofs = json.dumps([digest for digest, proves in marks.items() if proves])
+    runs = [
+        row["run"]
+        for row in db.execute(
+            "SELECT run FROM document d JOIN mark m ON m.document_id = d.id WHERE d.scope_id = ? "
+            "AND m.proves_run AND m.digest IN (SELECT value FROM json_each(?)) ORDER BY d.id",
+            (scope_id, proofs),
+        )
+    ]
+    run = runs[0] if runs else key
+    # One snapshot can prove that two others, so far apart, belong to the same run.
+    db.executemany(
+        "UPDATE document SET run = ? WHERE scope_id = ? AND run = ?",
+        [(run, scope_id, other) for other in {*runs} - {run}],
+    )
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    target = db.execute(
+        "INSERT INTO document (scope_id, key, run, kind, status, imported_at, facts) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (scope_id, key, run, kept["kind"], kept["status"], now, json.dumps(document["facts"])),
+    ).lastrowid
+    db.executemany("INSERT INTO mark VALUES (?, ?, ?)", [(target, *mark) for mark in marks.items()])
+    columns = ("reference", "kind", "status", *IDS)
+    db.executemany(
+        f"INSERT INTO observation (document_id, {', '.join(columns)}, facts) "
+        f"VALUES ({', '.join('?' * (len(columns) + 2))})",
+        [
+            (target, *(row[name] for name in columns), json.dumps(row["facts"]))
+            for row in document["observations"]
+        ],
+    )
+    return {**kept, "run": run, "result": "snapshot added" if runs else "imported"}
 
 
 def import_evidence(scope: str, sources: list[Path], readd: bool = False) -> dict[str, Any]:
@@ -812,72 +769,76 @@ def import_evidence(scope: str, sources: list[Path], readd: bool = False) -> dic
     if not documents:
         raise ValueError("Name at least one run folder, archive folder or saved job")
     path = index_path()
-    with _alone(path):
-        if not path.exists():
-            _install(path, secrets.token_bytes(32), [], None)
-        with _transaction(path, write=True) as db:
-            salt, scope_digest = _salt(db), _scope_digest(db, key)
-            marked = []
-            for document in documents:
-                values = {value: False for value in document["marks"] if value}
-                values |= dict.fromkeys(document["run"], True)
-                marked.append(
-                    {
-                        hmac.digest(salt, value.encode(), "sha256").hex(): proves
-                        for value, proves in values.items()
-                    }
+    if not path.exists():
+        _install(path, secrets.token_bytes(32), [], None)
+    with _transaction(path, write=True) as db:
+        salt, scope_digest = _salt(db), _scope_digest(db, key)
+        marked = []
+        for document in documents:
+            # The content itself is a mark too: a record may hold nothing else that identifies it.
+            content = _digest(
+                salt,
+                core.fingerprint(
+                    [document[k] for k in ("run", "kind", "status", "facts", "observations")]
+                ),
+            )
+            marks = {_digest(salt, value): False for value in document["marks"] if value}
+            marks |= {_digest(salt, value): True for value in document["run"]}
+            marked.append((document, content, {content: False, **marks}))
+        wanted = [scope_digest, *(digest for _, _, marks in marked for digest in marks)]
+        if readd:
+            db.executemany("DELETE FROM forgotten WHERE digest = ?", [(d,) for d in wanted])
+        refused = {
+            row["what"]
+            for row in db.execute(
+                "SELECT what FROM forgotten WHERE digest IN (SELECT value FROM json_each(?))",
+                (json.dumps(wanted),),
+            )
+        }
+        if refused:
+            scoped = "scope" in refused
+            raise DetailedError(
+                (
+                    "You asked ArchiveBench to forget that scope."
+                    if scoped
+                    else "Some of this evidence was forgotten with another scope."
                 )
-            wanted = [scope_digest, *(digest for marks in marked for digest in marks)]
-            if readd:
-                db.executemany("DELETE FROM forgotten WHERE digest = ?", [(d,) for d in wanted])
-            refused = {
-                row["what"]
-                for row in db.execute(
-                    "SELECT what FROM forgotten WHERE digest IN (SELECT value FROM json_each(?))",
-                    (json.dumps(wanted),),
-                )
-            }
-            if refused:
-                scoped = "scope" in refused
-                raise DetailedError(
-                    (
-                        "You asked ArchiveBench to forget that scope."
-                        if scoped
-                        else "Some of this evidence was forgotten with another scope."
-                    )
-                    + " Nothing was imported. Add --readd only if its owner wants it back.",
-                    cause="forgotten_scope" if scoped else "forgotten_evidence",
-                )
-            db.execute("INSERT OR IGNORE INTO scope (key, name) VALUES (?, ?)", (key, name))
-            scope_id = _scope_id(db, scope)
-            stored = [_store(db, scope_id, *pair) for pair in zip(documents, marked)]
+                + " Nothing was imported. Add --readd only if its owner wants it back.",
+                cause="forgotten_scope" if scoped else "forgotten_evidence",
+            )
+        db.execute("INSERT OR IGNORE INTO scope (key, name) VALUES (?, ?)", (key, name))
+        scope_id = _scope_id(db, scope)
+        stored = [_store(db, scope_id, *item) for item in marked]
     results = dict(Counter(row["result"] for row in stored))
     return {"scope": name, "index": str(path), "results": results, "documents": stored}
 
 
-# Two trials repeat each other when all four identities are known and equal. Within one trial,
-# every recorded timing after the first is a repeat whatever else is unknown.
+# One encode counts once, however many snapshots hold it. Two trials repeat each other when all four
+# identities are known and equal. Within one trial, every timing after the first is a repeat.
 COUNTS = """
-WITH trial AS (
-    SELECT event, MAX(encodes) AS encodes, source, setting, build, machine,
+WITH encode AS (
+    SELECT COALESCE(event, run || reference) AS name, reference LIKE 'screening/%' AS screen,
+        MAX(encodes) AS encodes, source, setting, build, machine,
         section || setting || build || machine AS alike
     FROM observation JOIN document d ON d.id = document_id
-    WHERE d.scope_id = ? AND event IS NOT NULL GROUP BY event
+    WHERE d.scope_id = ? AND encodes IS NOT NULL GROUP BY name
 )
-SELECT COALESCE(SUM(encodes), 0) AS measurements,
-    COALESCE(SUM(encodes), 0) - COUNT(DISTINCT COALESCE(alike, event)) AS repeat_timings,
+SELECT COALESCE(SUM(encodes) FILTER (WHERE NOT screen), 0) AS measurements,
+    COALESCE(SUM(encodes) FILTER (WHERE NOT screen), 0)
+        - COUNT(DISTINCT COALESCE(alike, name)) FILTER (WHERE NOT screen) AS repeat_timings,
+    COUNT(*) FILTER (WHERE screen) AS screens,
+    COALESCE(SUM(encodes) FILTER (WHERE alike IS NULL), 0) AS cannot_be_compared,
     COUNT(DISTINCT source) AS source_files,
     COUNT(DISTINCT setting) AS settings,
     COUNT(DISTINCT build) AS tool_builds,
-    COUNT(DISTINCT machine) AS machines,
-    COALESCE(SUM(CASE WHEN alike IS NULL THEN encodes END), 0) AS cannot_be_compared
-FROM trial
+    COUNT(DISTINCT machine) AS machines
+FROM encode
 """
 
 
 def _documents(db: sqlite3.Connection, scope_id: int, key: str | None = None) -> list[Row]:
     rows = db.execute(
-        "SELECT id, key AS document, kind, status, imported_at, facts FROM document "
+        "SELECT id, key AS document, run, kind, status, imported_at, facts FROM document "
         "WHERE scope_id = ? AND key = COALESCE(?, key) ORDER BY id",
         (scope_id, key),
     )
@@ -896,8 +857,9 @@ def _with_observations(db: sqlite3.Connection, document: Row) -> Row:
 
 def _scopes(db: sqlite3.Connection) -> list[Row]:
     rows = db.execute(
-        "SELECT name AS scope, SUM(d.kind = 'benchmark') AS benchmarks, "
-        "SUM(d.kind = 'archive-job') AS archive_jobs "
+        "SELECT name AS scope, "
+        "COUNT(DISTINCT run) FILTER (WHERE d.kind = 'benchmark') AS benchmarks, "
+        "COUNT(DISTINCT run) FILTER (WHERE d.kind = 'archive-job') AS archive_jobs "
         "FROM scope s JOIN document d ON d.scope_id = s.id GROUP BY s.id ORDER BY s.key"
     )
     return [dict(row) for row in rows]
@@ -911,7 +873,7 @@ def _existing() -> Path:
 
 
 def list_scopes() -> dict[str, Any]:
-    """Scope names with their document counts. Nothing is compared across scopes."""
+    """Scope names with their run and job counts. Nothing is compared across scopes."""
     path = index_path()
     if not path.exists():
         return {"index": str(path), "state": "absent", "scopes": [], "forgotten": 0}
@@ -922,23 +884,57 @@ def list_scopes() -> dict[str, Any]:
         return {"index": str(path), "state": "ready", "scopes": scopes, "forgotten": forgotten}
 
 
+def _disagreements(snapshots: list[Row]) -> list[Row]:
+    """Every status or number that snapshots of one run give differently, with all its values."""
+    told: dict[tuple[str, str], list[Row]] = {}
+
+    def tell(snapshot: Row, name: str, reference: str, facts: Row) -> None:
+        for field, value in facts.items():
+            row = {"document": snapshot["document"], "imported_at": snapshot["imported_at"]}
+            row |= {"reference": reference, "value": value}
+            told.setdefault((name, field), []).append(row)
+
+    for snapshot in snapshots:
+        facts = {
+            name: snapshot["facts"].get(name) for name in ("validation_status", "session_seconds")
+        }
+        tell(snapshot, "run", "run", {"status": snapshot["status"], **facts})
+        for row in snapshot["observations"]:
+            # Every metric, so that one missing from a snapshot shows as null.
+            values = {value["name"]: value["value"] for value in row["facts"].get("values", [])}
+            values = {"status": row["status"], **dict.fromkeys(UNITS), **values}
+            tell(snapshot, row["event"] or row["reference"], row["reference"], values)
+    return [
+        {"field": field, "values": rows}
+        for (_, field), rows in told.items()
+        if any(row["value"] != rows[0]["value"] for row in rows)
+    ]
+
+
 def list_documents(scope: str) -> dict[str, Any]:
-    """One scope: how its measurements relate, and each document with its status counts."""
+    """One scope: how its measurements relate, and each run with its snapshots."""
     with _transaction(_existing()) as db:
         scope_id = _scope_id(db, scope)
         comparison = dict(db.execute(COUNTS, (scope_id,)).fetchone())
         documents = [_with_observations(db, row) for row in _documents(db, scope_id)]
+    runs: dict[str, Row] = {}
     for document in documents:
-        counts: dict[str, Counter[str]] = {}
-        for row in document["observations"]:
-            counts.setdefault(row["kind"], Counter())[row["status"] or "unknown"] += 1
-        document["observations"] = counts
-        document["unknown"] = document.pop("facts")["unknown"]
-    return {"scope": _scope_name(scope)[0], "comparison": comparison, "documents": documents}
+        run = {"run": document["run"], "kind": document["kind"], "snapshots": []}
+        runs.setdefault(document["run"], run)["snapshots"].append(document)
+    for run in runs.values():
+        run["disagreements"] = _disagreements(run["snapshots"])
+        for snapshot in run["snapshots"]:
+            del snapshot["run"], snapshot["kind"]
+            counts: dict[str, Counter[str]] = {}
+            for row in snapshot["observations"]:
+                counts.setdefault(row["kind"], Counter())[row["status"] or "unknown"] += 1
+            snapshot["observations"] = counts
+            snapshot["unknown"] = snapshot.pop("facts")["unknown"]
+    return {"scope": _scope_name(scope)[0], "comparison": comparison, "runs": [*runs.values()]}
 
 
 def inspect_document(scope: str, key: str) -> dict[str, Any]:
-    """Every stored fact of one document in one scope."""
+    """Every stored fact of one snapshot in one scope."""
     with _transaction(_existing()) as db:
         found = _documents(db, _scope_id(db, scope), key)
         if not found:
@@ -983,15 +979,16 @@ def forget(scope: str, preview_id: str | None = None) -> dict[str, Any]:
     name, key = _scope_name(scope)
     path = _existing()
     # The preview and the removal use the same transaction, so they see the same rows.
-    with _alone(path), _transaction(path, write=True) as db:
+    with _transaction(path, write=True) as db:
         row = db.execute("SELECT id FROM scope WHERE key = ?", (key,)).fetchone()
         documents = _documents(db, row["id"]) if row else []
         documents = [_with_observations(db, document) for document in documents]
+        current = _preview_id("forget", key, documents)
         plan = {
             "scope": name,
             "documents": len(documents),
-            "preview_id": _preview_id("forget", key, documents),
-            "executed": _approved(preview_id, _preview_id("forget", key, documents)),
+            "preview_id": current,
+            "executed": _approved(preview_id, current),
             "not_covered": [
                 "exports you already made",
                 "the run folders, archive folders and jobs themselves",
@@ -999,11 +996,10 @@ def forget(scope: str, preview_id: str | None = None) -> dict[str, Any]:
             ],
         }
         if plan["executed"]:
-            # Evidence another scope also holds belongs to that scope too, so it stays importable.
             db.execute(
                 "INSERT OR IGNORE INTO forgotten SELECT digest, 'evidence' FROM mark m "
                 "JOIN document d ON d.id = m.document_id JOIN scope s ON s.id = d.scope_id "
-                "GROUP BY digest HAVING SUM(s.key != ?) = 0",
+                "WHERE s.key = ?",
                 (key,),
             )
             digest = _scope_digest(db, key)
@@ -1012,48 +1008,63 @@ def forget(scope: str, preview_id: str | None = None) -> dict[str, Any]:
     return plan
 
 
-def rebuild(preview_id: str | None = None) -> dict[str, Any]:
-    """Preview replacing the index with an empty one; with that preview's id, replace it.
+def _forget_list(db: sqlite3.Connection, state: str) -> tuple[str, bytes, list[tuple[str, str]]]:
+    """What a rebuild can keep of the forget list, and the salt its digests need."""
+    try:
+        [salt] = db.execute("SELECT salt FROM secret").fetchone() or [None]
+        rows = [(row["digest"], row["what"]) for row in db.execute("SELECT * FROM forgotten")]
+    except sqlite3.Error as error:
+        # Another format may lack these tables. Any other failure that does not prove damage, such
+        # as a busy file, must not cost the user the forget list.
+        missing = getattr(error, "sqlite_errorcode", 0) == sqlite3.SQLITE_ERROR
+        if not _proves_damage(error) and not (missing and state != "ready"):
+            raise
+        salt = None
+    if salt is None:
+        return "unreadable", secrets.token_bytes(32), []
+    if state in ("older", "newer"):
+        return "scope names only", salt, [row for row in rows if row[1] == "scope"]
+    return "kept", salt, rows
 
-    The forget list moves to the new index. Import each scope again afterwards.
+
+def _rebuild_plan(path: Path, preview_id: str | None, *found: Any) -> Row:
+    state, scopes, forget_list, _digest_of_file = found
+    current = _preview_id("rebuild", *found)
+    return {
+        "state": state,
+        "index": str(path),
+        "scopes_removed": scopes,
+        "forget_list": forget_list,
+        "preview_id": current,
+        "executed": _approved(preview_id, current),
+    }
+
+
+def rebuild(preview_id: str | None = None) -> dict[str, Any]:
+    """Preview emptying the index; with that preview's id, empty it.
+
+    The forget list stays. Import each scope again afterwards.
     """
-    path = index_path()
-    with _alone(path):
-        state, scopes, salt, forgotten = "absent", [], secrets.token_bytes(32), []
-        old = core.digest(path) if path.exists() else None
-        readable = True
-        if old is not None:
-            _recognize(path)
-            state, scopes, readable = "damaged", None, False
-            try:
-                with _connect(path) as db:
-                    db.execute("BEGIN")
-                    state = _state(db)
-                    scopes = _scopes(db) if state == "ready" else None
-                    salt = _salt(db)
-                    forgotten = [
-                        tuple(row) for row in db.execute("SELECT digest, what FROM forgotten")
-                    ]
-                    readable = True
-            except (sqlite3.Error, TypeError) as error:
-                # Another format may lack these tables. Anything else that is not proven damage,
-                # such as a busy file, must not cost the user the forget list.
-                missing = getattr(error, "sqlite_errorcode", 1) == sqlite3.SQLITE_ERROR
-                if not (missing and state != "ready") and not (
-                    isinstance(error, sqlite3.Error) and _proves_damage(error)
-                ):
-                    raise OSError(f"The evidence index could not be read: {error}") from error
-                salt, forgotten = secrets.token_bytes(32), []
-        forget_list = "kept" if readable else "unreadable"
-        current = _preview_id("rebuild", state, scopes, forget_list, old)
-        plan = {
-            "state": state,
-            "index": str(path),
-            "scopes_removed": scopes,
-            "forget_list": forget_list,
-            "preview_id": current,
-            "executed": _approved(preview_id, current),
-        }
-        if plan["executed"]:
-            _install(path, salt, forgotten, old)
+    path = _existing()
+    _recognize(path)
+    salt, forgotten = secrets.token_bytes(32), []
+    try:
+        with _connect(path) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            state, old = _state(db), core.digest(path)
+            scopes = _scopes(db) if state == "ready" else None
+            forget_list, salt, forgotten = _forget_list(db, state)
+            plan = _rebuild_plan(path, preview_id, state, scopes, forget_list, old)
+            if plan["executed"] and state != "damaged":
+                find = "SELECT name FROM sqlite_master WHERE type = 'table'"
+                for table in TABLES & {row["name"] for row in db.execute(find)}:
+                    db.execute(f"DROP TABLE {table}")
+                _create(db, salt, forgotten)
+    except sqlite3.Error as error:
+        if not _proves_damage(error):
+            raise OSError(f"The evidence index could not be read: {error}") from error
+        old = core.digest(path)
+        plan = _rebuild_plan(path, preview_id, "damaged", None, "unreadable", old)
+    if plan["executed"] and plan["state"] == "damaged":
+        _install(path, salt, forgotten, old)
     return plan
