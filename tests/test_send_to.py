@@ -151,6 +151,26 @@ def test_installer_uses_durable_shortcut_and_rejects_multiple_sources(tmp_path):
 
 
 @pytest.mark.parametrize("script", ["archivebench-send-to.ps1", "archivebench-desktop.ps1"])
+def test_second_launch_works_while_the_first_holds_the_log(tmp_path, script):
+    shutil.copy(WINDOWS / script, tmp_path)
+    log = "terminal" if "send-to" in script else "desktop"
+    command = (
+        f"$held = [IO.File]::Open('{log}-last-launch.log', 'Create', 'Write', 'None'); "
+        f"try {{ & ./{script} }} catch {{ }}; "
+        "$Error | ForEach-Object { [Console]::Error.WriteLine($_.Exception.Message) }"
+    )
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Command", command],
+        cwd=tmp_path,
+        input="\n",
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert "exactly one" in result.stderr
+
+
+@pytest.mark.parametrize("script", ["archivebench-send-to.ps1", "archivebench-desktop.ps1"])
 def test_interactive_errors_do_not_terminate_powershell(script):
     result = subprocess.run(
         [
