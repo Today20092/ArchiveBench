@@ -362,6 +362,8 @@ def submit_eye_calibration(
 
     with locked(root):
         result = json.loads(result_path.read_text(encoding="utf-8"))
+        if result["config"].get("goal"):
+            raise ValueError("Use a Preset Pack for calibration. A single-goal choice is frozen.")
         keys = ("variant", "encoder", "effort", "quality")
         row = next(
             (r for r in aggregate_configs(result) if all(r[k] == stop[k] for k in keys)), None
@@ -419,6 +421,8 @@ def apply_quality_floor(
         raise ValueError("No results.json found in run directory")
     with locked(root):
         result = json.loads(result_path.read_text(encoding="utf-8"))
+        if result["config"].get("goal"):
+            raise ValueError("A single-goal floor is frozen. Use optimize for a stricter check.")
         pack = build_preset_pack(result, quality_floor=quality_floor)
         clamped = pack["quality_floor"]
         result["preset_pack"] = pack

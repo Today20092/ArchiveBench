@@ -1942,7 +1942,9 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                                 "presets",
                             ]
                         )
-                    ],
+                    ]
+                    if built["slots"] and built.get("goal_qualified", True)
+                    else [],
                 }
                 emit(built_out)
         elif args.command == "calibrate":

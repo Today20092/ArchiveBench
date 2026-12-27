@@ -1104,23 +1104,26 @@ def build_preset_pack(
     quality_floor: float | None = None,
 ) -> dict[str, Any]:
     """Build 4-slot goal-based Preset Packs per variant and overall from benchmark results."""
-    if result.get("config", {}).get("goal") and quality_floor is None:
-        quality_floor = result["config"]["quality_floor"]
+    config = result.get("config", {})
     if quality_floor is not None and (
         type(quality_floor) not in (int, float) or not math.isfinite(quality_floor)
     ):
         raise ValueError("Quality floor must be finite")
+    if config.get("goal"):
+        # A stricter read of a frozen goal is allowed. A failed holdout must stay failed.
+        quality_floor = max(config["quality_floor"], quality_floor or 0)
     clamped_floor = (
         max(75.0, min(99.0, float(quality_floor))) if quality_floor is not None else None
     )
     rows = aggregate_configs(result)
-    if result.get("config", {}).get("goal"):
+    if config.get("goal"):
         chosen = result.get("discovery", {}).get("winner")
         rows = [
             row
             for row in rows
             if chosen
             and row["complete"]
+            and row["variant"] == chosen.get("variant", row["variant"])
             and all(row[k] == chosen[k] for k in ("encoder", "effort", "quality"))
         ]
     by_variant: dict[str, list[dict[str, Any]]] = {}
@@ -1131,7 +1134,7 @@ def build_preset_pack(
         for variant, vrows in by_variant.items()
     }
     slots = _select_pack_slots(result, rows, quality_floor=clamped_floor)
-    pareto_analysis = storage_summary(rows, result.get("config", {}), clamped_floor)
+    pareto_analysis = storage_summary(rows, config, clamped_floor)
     savings_vs_default_pct: float | None = None
     savings_vs_default_bps: float | None = None
     if clamped_floor is not None and rows:
@@ -1159,9 +1162,9 @@ def build_preset_pack(
                     - float(custom_bal["video_bytes_per_second"]),
                     1,
                 )
-    return {
+    pack = {
         "version": 1,
-        "depth": result.get("config", {}).get("depth", "custom"),
+        "depth": config.get("depth", "custom"),
         "benchmark_identity": result.get("identity"),
         "quality_floor": clamped_floor,
         "savings_vs_default_pct": savings_vs_default_pct,
@@ -1170,6 +1173,9 @@ def build_preset_pack(
         "slots": slots,
         "variants": variant_packs,
     }
+    if config.get("goal"):
+        pack["goal_qualified"] = len(slots) == 1 and slots[0]["evidence_status"] == "validated"
+    return pack
 
 
 def _validation_candidates(pack: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1233,6 +1239,8 @@ def save_pack_to_library(
     overwrite: bool = False,
 ) -> list[dict[str, Any]]:
     """Validate and write selected Preset Pack slots as portable archive-preset JSON files."""
+    if pack.get("goal_qualified") is False:
+        raise ValueError("The selected goal needs passing fresh checks before saving")
     dest_dir = safe(library_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     source_slots = pack.get("variants", {}).get(variant, []) if variant else pack.get("slots", [])

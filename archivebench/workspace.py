@@ -314,7 +314,8 @@ def record_benchmark(
     pack = build_preset_pack(result, quality_floor=saved_floor(result))
 
     saved_presets: list[dict[str, Any]] = []
-    if save_presets and pack.get("slots"):
+    failed_goal = pack.get("goal_qualified") is False
+    if save_presets and pack.get("slots") and not failed_goal:
         saved_presets = save_pack_to_library(pack, ws / "02_presets", overwrite=True)
 
     run_dir = res_file.parent
@@ -341,6 +342,8 @@ def record_benchmark(
         f"- **{item['label']}:** [{Path(item['path']).name}](../02_presets/{Path(item['path']).name})"
         for item in saved_presets
     ]
+    if failed_goal:
+        preset_lines.append("- No preset saved. The selected goal needs passing fresh checks.")
     adv_lines = [f"- `{a['severity']}` **{a['title']}** — {a['action']}" for a in advisories] or [
         "- None detected."
     ]
@@ -382,6 +385,8 @@ def record_benchmark(
     check_dir = bench_dir / run_slug
     check_dir.mkdir(parents=True, exist_ok=True)
     check_line = "pass" if status == "completed" else f"fail: benchmark status is {status}"
+    if failed_goal:
+        check_line = "fail: the selected goal needs passing fresh checks"
     (check_dir / "check.md").write_text(
         f"{check_line}\n\nRecorded {datetime.now(timezone.utc).isoformat()}.\n",
         encoding="utf-8",
