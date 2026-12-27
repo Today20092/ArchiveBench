@@ -920,7 +920,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Auto-suggest non-overlapping sample scenes from footage",
     )
     scenes_cmd.add_argument("sources", type=Path, nargs="+", help="Clips or folders")
-    scenes_cmd.add_argument("--count", type=int, default=3, help="Number of scenes")
+    scenes_cmd.add_argument(
+        "--count",
+        type=int,
+        default=3,
+        help="Number of scenes, 1 to 6. From 2 up, the darkest section can add one (six in all)",
+    )
     scenes_cmd.add_argument(
         "--sample-seconds", type=float, default=5.0, help="Length of each scene"
     )
@@ -1010,7 +1015,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pbench.add_argument("--sample-seconds", type=float, default=5.0, help="Length of each scene")
     pbench.add_argument(
-        "--scenes", type=int, help="Tuning sections (default one, up to three for a single goal)"
+        "--scenes",
+        type=int,
+        help="Tuning sections (default one, up to three for a single goal). From 2 up, the darkest section can add one (six in all)",
     )
     pbench.add_argument(
         "--scoring",
@@ -2003,6 +2010,14 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         bench_config["purpose"] = args.purpose
                     if args.prior_run:
                         bench_config["prior_seed"] = prior_suggestion(args.prior_run, bench_config)
+                footage = sum(float(s["seconds"]) for s in scenes)
+                print(
+                    f"Sections to encode for each setting: {len(scenes)} ({footage:g} s of footage)",
+                    file=sys.stderr,
+                )
+                for scene in scenes:
+                    note = f": {scene['reason']}" if scene.get("reason") else ""
+                    print(f"  {scene['label']} at {scene['start']:g} s{note}", file=sys.stderr)
                 value = run_progressive(bench_config, args.output)
             if args.json:
                 next_cmds = [
