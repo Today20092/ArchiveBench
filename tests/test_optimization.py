@@ -224,10 +224,42 @@ def test_exact_tolerance_and_deterministic_ties():
     assert explore(result, tolerance=0)["choices"]["fastest"]["quality"] == 30
 
 
+def test_personal_choice_and_runner_up_stay_inside_tolerance():
+    result = run((89, 92, 94, 94.3, 94.4))
+    wide = explore(result, quality_floor=93, priority="time", tolerance=0.5)
+    strict = explore(result, quality_floor=93, priority="time", tolerance=0.05)
+    assert wide["choices"]["personal"]["encode_seconds"] == 90
+    assert wide["choices"]["alternative"]["encode_seconds"] == 120
+    assert strict["choices"]["personal"]["encode_seconds"] == 150
+    assert strict["choices"]["alternative"] is None
+    assert "within tolerance" in strict["choices"]["summary"]
+    for key in ("time", "storage", "options"):
+        assert wide[key] == strict[key]
+
+
+def test_failed_and_incomplete_settings_stay_observations_only():
+    result = run((95.5, 95.7, 96))
+    validate(result, [89, None, 96])
+    domain = explore(result, priority="quality")
+    assert [p["evidence_status"] for p in domain["time"]["frontier"]] == [
+        "failed",
+        "incomplete",
+        "validated",
+    ]
+    for key in ("personal", "fastest", "smallest"):
+        assert domain["choices"][key]["vmaf"] == 96
+    assert domain["choices"]["alternative"] is None
+    # A failed tuning leader still cannot promote the next setting.
+    assert explore(result, priority="time")["choices"]["personal"] is None
+
+
 def test_time_cap_quality_and_personal_priorities():
     result = run()
     assert explore(result, priority="quality")["choices"]["personal"]["quality"] == 30
-    capped = explore(result, max_hours_per_hour=6, priority="time")["choices"]
+    assert (
+        explore(result, max_hours_per_hour=6, priority="time")["choices"]["personal"]["vmaf"] == 95
+    )
+    capped = explore(result, max_hours_per_hour=6, priority="time", tolerance=5)["choices"]
     assert capped["personal"]["quality"] == 32
     assert capped["alternative"]["quality"] == 31
     assert capped["alternative"]["delta_encode_seconds"] == 30
@@ -242,7 +274,7 @@ def test_time_cap_quality_and_personal_priorities():
 def test_cost_of_extra_time_and_run_size_cap():
     result = run()
     result["trials"][0]["bytes"] = 3 * GIB
-    limits = {"priority": "storage", "max_minutes_per_gib": 0.5}
+    limits = {"priority": "storage", "max_minutes_per_gib": 0.5, "tolerance": 5}
     choices = explore(result, **limits)["choices"]
     assert choices["baseline"]["quality"] == 32
     assert choices["personal"]["quality"] == 31

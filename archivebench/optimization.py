@@ -351,9 +351,12 @@ def _rank(options: list[Row], priority: str) -> list[Row]:
 
 
 def _choices(options: list[Row], preferences: Row, reason: str) -> Row:
-    ranked = _rank(options, preferences["priority"]) if options else []
+    best = max((r["vmaf"] for r in options), default=0)
+    near = [r for r in options if r["vmaf"] >= best - preferences["tolerance"]]
+    ranked = _rank(near, preferences["priority"]) if near else []
+    blocked = ("failed", "incomplete")
     # Keep the tuning ranking fixed. A failed check cannot promote the runner-up.
-    if ranked and ranked[0]["evidence_status"] in ("failed", "incomplete"):
+    if ranked and ranked[0]["evidence_status"] in blocked:
         reason = (
             f"The tuning leader {_name(ranked[0])} has {ranked[0]['evidence_status']} validation."
         )
@@ -368,8 +371,7 @@ def _choices(options: list[Row], preferences: Row, reason: str) -> Row:
             "reason": reason,
             "summary": f"No winner. {reason}",
         }
-    best = max(r["vmaf"] for r in options)
-    near = [r for r in options if r["vmaf"] >= best - preferences["tolerance"]]
+    ranked = [r for r in ranked if r["evidence_status"] not in blocked]
     pick = ranked[0]
     alternative = None
     summary = (
@@ -386,10 +388,10 @@ def _choices(options: list[Row], preferences: Row, reason: str) -> Row:
             f"{alternative['delta_bytes'] / _GIB:+.3g} GiB."
         )
     else:
-        summary += " No other efficient setting meets the limits."
+        summary += " No other eligible setting is within tolerance of the best VMAF."
     return {
-        "fastest": _point(min(near, key=_fastest)),
-        "smallest": _point(min(near, key=_smallest)),
+        "fastest": _point(min(ranked, key=_fastest)),
+        "smallest": _point(min(ranked, key=_smallest)),
         "personal": _point(pick),
         "alternative": alternative,
         "best_vmaf": best,
@@ -516,7 +518,8 @@ def analyze(
         "basis": (
             "Measured tuning samples only. Savings use duration-weighted original video rates. "
             "The baseline is the fastest setting meeting the other limits. Slower settings must "
-            "save space against it when extra minutes per GiB are capped. Balanced priority "
+            "save space against it when extra minutes per GiB are capped. All choices stay "
+            "within tolerance of the best VMAF after these limits. Balanced priority "
             "weights the observed quality, time and size ranges equally."
         ),
         "frozen": frozen,

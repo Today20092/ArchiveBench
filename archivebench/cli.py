@@ -830,7 +830,11 @@ def build_parser() -> argparse.ArgumentParser:
     optimize.add_argument("run", type=Path, help="Run directory or results.json")
     optimize.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     optimize.add_argument("--quality-floor", type=float, help="Minimum VMAF on every section")
-    optimize.add_argument("--tolerance", type=float, help="Near-best VMAF gap (default 0.5)")
+    optimize.add_argument(
+        "--tolerance",
+        type=float,
+        help="Maximum VMAF loss from the best eligible setting for all choices (default 0.5)",
+    )
     optimize.add_argument("--priority", choices=optimization.PRIORITIES)
     optimize.add_argument("--max-hours-per-hour", type=float, help="Encoding hours per source hour")
     optimize.add_argument(
