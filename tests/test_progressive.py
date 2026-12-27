@@ -583,7 +583,7 @@ def synthetic_thorough(tmp_path, monkeypatch):
     return config
 
 
-@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError])
+@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError, KeyError, TypeError, ZeroDivisionError])
 def test_interrupted_run_preserves_last_checkpoint_and_identity(
     tmp_path, synthetic_thorough, error
 ):

@@ -73,6 +73,16 @@ def test_slider_uses_the_hardest_scene_and_useful_settings_only(tmp_path):
     assert len(rows) == 5
     assert (qualities[0], qualities[-1]) == (40, 20)
     assert not {24, 1} & set(qualities)
+    # Both the blind comparison and the slider use only matched scoring.
+    for trial in result["trials"]:
+        trial["subsample"] = 1 if trial["quality"] in (40, 30, 20) else 4
+        trial["scoring_backend"] = "libvmaf_cuda" if trial["quality"] == 30 else "libvmaf"
+    assert [row["quality"] for row in _slider_stops(result)[1]] == [40, 20]
+    for trial in result["trials"]:
+        if trial["sample"] == "easy":
+            trial["subsample"] = 2
+    with pytest.raises(ValueError, match="scoring"):
+        _slider_stops(result)
     output.unlink()
     with pytest.raises(ValueError, match="intact files"):
         _slider_stops(result)

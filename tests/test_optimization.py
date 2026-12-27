@@ -120,6 +120,47 @@ def test_unmatched_measurements_are_excluded(change):
     json.dumps(analyze(result), allow_nan=False)
 
 
+def test_upgrade_uses_one_scoring_cadence_before_thresholds_and_fresh_checks():
+    result = run((93.1, 94.6, 99))
+    validate(result, [94, 95, 100])
+    result["config"].update(strategy="progressive", depth="thorough", quality_floor=93)
+    result["depth_history"] = ["quick", "thorough"]
+    result["trials"][2]["subsample"] = 4
+    before = deepcopy(result)
+    analysis = analyze(result)
+    assert result == before
+    for domain in analysis["variants"]["legacy"].values():
+        assert domain["choices"]["best_vmaf"] == 94.6
+        assert domain["choices"]["personal"]["quality"] == 31
+        assert [p["quality"] for p in domain["time"]["frontier"]] == [32, 31]
+        assert domain["storage"]["knee"] is None
+    note = analysis["scoring_notes"]["legacy"]
+    assert "every frame" in note and "Excluded 1" in note
+    assert note in describe(analysis)
+    assert public_result(result)["optimization"]["scoring_notes"]["legacy"] == note
+    assert not explore(result, quality_floor=96)["options"]
+    assert build_preset_pack(result)["pareto_analysis"]["knee"] is None
+    assert all(s["quality"] != 30 for s in build_preset_pack(result)["slots"])
+
+
+def test_sparse_scores_stay_useful_when_consistent_and_never_mix_backends():
+    result = run(seconds=(5, 6))
+    for t in result["trials"]:
+        t.update(subsample=4, scoring_backend="libvmaf")
+    assert len(explore(result)["options"]) == 3
+    assert "every 4 frames" in describe(analyze(result))
+    result["trials"][0]["subsample"] = 1
+    result["trials"][-1]["scoring_backend"] = "libvmaf_cuda"
+    assert [p["quality"] for p in explore(result)["options"]] == [31]
+    result["trials"][-2]["scoring_backend"] = "libvmaf_cuda"
+    assert [p["quality"] for p in explore(result)["options"]] == [31]
+    result["trials"].reverse()
+    assert [p["quality"] for p in explore(result)["options"]] == [31]
+    for trial in result["trials"]:
+        trial["subsample"] = 0
+    assert not explore(result)["options"]
+
+
 def test_holdout_gates_only_and_strict_floor():
     result = run()
     validate(result, [99, 89, 94])
