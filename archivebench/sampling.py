@@ -279,7 +279,7 @@ def add_grainiest(
     """Append the window with the most grain, and list the windows the time limit left out.
 
     Motion and detail are read from 64x36 thumbnails, where grain averages away. Each
-    measured window keeps its value as `grain` for `scan_report`.
+    measured window keeps its value as `grain` for `outliers`.
     """
     images = [w for w in windows if w["selection_method"] == "images"]
     skipped = []
