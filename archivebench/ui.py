@@ -1363,12 +1363,20 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
             state.active_run_dir = run_dir
             state.bench_running = True
             state.bench_stop.clear()
+            # A reconnected tab may have missed the start. Carry the run identity
+            # with progress and results so it can discard the previous project.
+            started = {
+                "run_id": run_id,
+                "run_dir": str(run_dir),
+                "depth": cfg["depth"],
+                "budget_minutes": cfg["budget_minutes"],
+            }
 
             def worker() -> None:
                 try:
 
                     def on_event(event: dict[str, Any]) -> None:
-                        state.broadcast({"type": "bench_event", "run_id": run_id, "event": event})
+                        state.broadcast({"type": "bench_event", **started, "event": event})
 
                     res = run_progressive(
                         cfg,
@@ -1379,7 +1387,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     )
                     event = {
                         "type": "bench_finished",
-                        "run_id": run_id,
+                        **started,
                         "status": res["status"],
                         "result": _sanitize_result_for_ui(res, run_id, run_dir),
                     }
@@ -1393,12 +1401,6 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
 
             thread = threading.Thread(target=worker, daemon=True)
             state.bench_thread = thread
-            started = {
-                "run_id": run_id,
-                "run_dir": str(run_dir),
-                "depth": cfg["depth"],
-                "budget_minutes": cfg["budget_minutes"],
-            }
             # Other tabs receive no POST response, and even the initiating tab
             # can receive an immediate failure before it handles that response.
             state.broadcast({"type": "bench_started", **started})

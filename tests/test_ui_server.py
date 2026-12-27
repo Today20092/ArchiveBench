@@ -378,7 +378,8 @@ def test_new_run_drops_the_previous_result(live_server, monkeypatch):
     base, state, tmp_path = live_server
     release = threading.Event()
 
-    def waiting_run(*_args, **_kwargs):
+    def waiting_run(*_args, on_event, **_kwargs):
+        on_event({"type": "progress", "stage": "preparation"})
         release.wait(10)
         raise RuntimeError("stopped")
 
@@ -402,6 +403,11 @@ def test_new_run_drops_the_previous_result(live_server, monkeypatch):
         assert started["run_id"] == state.active_run_id
         assert started["run_dir"] == body["output_dir"]
         assert started["budget_minutes"] > 0
+        assert events.get(timeout=2) == {
+            "type": "bench_event",
+            **started,
+            "event": {"type": "progress", "stage": "preparation"},
+        }
     finally:
         release.set()
         state.bench_thread.join(10)

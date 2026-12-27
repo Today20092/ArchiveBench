@@ -700,6 +700,7 @@ def _cpu_vmaf(config: dict[str, Any], trials: list[dict[str, Any]]) -> bool:
         or config.get("scoring") == "vmaf"
         or any(
             t.get("stage", "tuning") == "tuning"
+            and requested_setting(t, config)
             and t.get("subsample") == config.get("subsample")
             and _scored(t)
             and vmaf_backend(t) == "libvmaf"
