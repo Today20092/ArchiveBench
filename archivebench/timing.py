@@ -6,7 +6,6 @@ work is recorded. A prediction is never stored, and is never shown as a measurem
 
 import ctypes
 import json
-import math
 import os
 import statistics
 import sys
@@ -17,7 +16,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TypeGuard
 
-from .calibration import _profile_file
 from .core import fingerprint
 from .estimates import duration_label
 
@@ -38,7 +36,11 @@ PARTS = {
 
 def history_path() -> Path:
     override = os.environ.get("ARCHIVEBENCH_TIMING_PATH")
-    return Path(override) if override else _profile_file().parent / "timing.jsonl"
+    if override:
+        return Path(override)
+    from .calibration import _profile_file  # Imports the archive, which imports this.
+
+    return _profile_file().parent / "timing.jsonl"
 
 
 def storage(path: Path) -> dict[str, str]:
@@ -74,7 +76,7 @@ def context(
                 [video.get(k) for k in ("codec_name", "width", "height", "pix_fmt", "fps")]
             ),
         }
-    except KeyError, TypeError, OSError:
+    except KeyError, TypeError, ValueError, OSError:
         return None
 
 
@@ -82,12 +84,20 @@ def _positive(value: Any) -> TypeGuard[float]:
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value > 0
+        and 0 < value < 1e12  # Also refuses NaN, infinity and integers too large to divide.
     )
 
 
-def observe(stage: str, seconds: float, source_seconds: float, facts: dict) -> None:
+def clip_seconds(info: dict) -> float:
+    """The duration `probe` reported, or 0 when it is unknown. Never raises: 0 predicts nothing."""
+    try:
+        value = float(info["format"]["duration"])
+    except KeyError, TypeError, ValueError:
+        return 0.0
+    return value if _positive(value) else 0.0
+
+
+def observe(stage: str, seconds: float, source_seconds: float, facts: dict) -> dict[str, Any]:
     """Append one fresh, finished measurement."""
     if stage not in STAGES or not _positive(seconds) or not _positive(source_seconds):
         raise ValueError("Invalid timing observation")
@@ -97,6 +107,7 @@ def observe(stage: str, seconds: float, source_seconds: float, facts: dict) -> N
     # shortcut: one appended line per observation, never trimmed; compact it if it passes megabytes.
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(row, allow_nan=False) + "\n")
+    return row
 
 
 def history() -> list[dict]:
@@ -145,11 +156,11 @@ def estimate(
     return result
 
 
-def predict(facts: dict | None, source_seconds: float) -> dict[str, Any]:
-    """The stages an archive job runs for one file."""
-    rows = history()
+def predict(observations: list[dict], facts: dict | None, source_seconds: float) -> dict[str, Any]:
+    """The stages an archive job runs for one file, from a `history()` the caller read once."""
     return {
-        stage: estimate(rows, stage, facts, source_seconds) for stage in ("encode", "verification")
+        stage: estimate(observations, stage, facts, source_seconds)
+        for stage in ("encode", "verification")
     }
 
 
@@ -177,16 +188,20 @@ def prediction_text(prediction: dict) -> str:
 
 @contextmanager
 def measured(
-    stage: str, facts: dict | None, source_seconds: float, log: Callable[..., None]
+    stage: str,
+    facts: dict | None,
+    source_seconds: float,
+    log: Callable[..., None],
+    observations: list[dict],
 ) -> Generator[None]:
     """Time the block, and record it only when it finishes. Timing never stops an archive."""
     started = time.monotonic()
     yield
     seconds = time.monotonic() - started
     log(f"Measured {stage}: {duration_label(seconds)}", flush=True)
-    if facts:
+    if facts and source_seconds:
         try:
-            observe(stage, seconds, source_seconds, facts)
+            observations.append(observe(stage, seconds, source_seconds, facts))
         except (OSError, ValueError) as error:
             log(f"Timing not saved: {error}", flush=True)
 

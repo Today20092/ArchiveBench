@@ -30,6 +30,7 @@ from .jobs import create_job, discover_job, plan_report, resume_destination, run
 from .selection import selected_job
 from .choices import OPTIONS, USES, job_parts, option_presets
 from .contents import contents_text, preview_contents, shorten
+from .copies import copies_text, find_copies
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
 from . import recovery as archive_recovery
@@ -251,6 +252,9 @@ EXAMPLES = {
     "doctor": "archivebench doctor",
     "scan": "archivebench --json scan D:/Footage",
     "contents": "archivebench contents D:/Projects/Finished --copy-gb 150 --destination E:/Archive",
+    "copies": "archivebench copies D:/Projects/Finished --records E:/Archive",
+    "selections": "archivebench selections D:/Projects/Finished --edit D:/Edits/film.otio",
+    "reframe": "archivebench --json reframe D:/Footage --delivery 1080x1920 --compare 1080p",
     "benchmark": "archivebench benchmark local-config.json --output runs/my-test",
     "plan": "archivebench plan local-config.json",
     "status": "archivebench status runs/my-test",
@@ -269,7 +273,9 @@ EXAMPLES = {
     "pack": "archivebench --json pack runs/scout/results.json --save D:/ArchivePresets",
     "calibrate": "archivebench --json calibrate apply runs/scout/results.json --floor 90",
     "workspace": "archivebench --json workspace init D:/ArchiveWorkspace",
+    "ownership": "archivebench --json ownership ownership.json",
     "evidence": 'archivebench --json evidence import runs/scout --scope "Client A"',
+    "defects": "archivebench --json defects clip.mov encode.mkv --start 12 --seconds 10",
     "ui": "archivebench ui --run runs/scout",
 }
 
@@ -708,7 +714,68 @@ def build_parser() -> argparse.ArgumentParser:
     add_choice_arguments(contents)
     add_policy_arguments(contents)
     contents.add_argument(
+        "--fit-reserve-bytes",
+        type=int,
+        metavar="BYTES",
+        help="Also propose one option per group that fits on --destination, keeping this margin free",
+    )
+    contents.add_argument(
         "--files", action="store_true", help="List every file with its group and reason"
+    )
+    copies = commands.add_parser(
+        "copies",
+        help="List identical files and copies that archive records know; changes nothing",
+    )
+    copies.add_argument("source", type=Path, help="Folder (read only)")
+    copies.add_argument(
+        "--records",
+        type=Path,
+        action="append",
+        metavar="FOLDER",
+        help="Archive output or recovery folder elsewhere, repeatable",
+    )
+    marked = commands.add_parser(
+        "selections",
+        help="Show what your marks and an editor's timeline say about each file; changes nothing",
+    )
+    marked.add_argument("source", type=Path, help="Project folder (read only)")
+    marked.add_argument(
+        "--marks", type=Path, metavar="LIST.json", help="Your saved decision list of marks"
+    )
+    marked.add_argument(
+        "--edit", type=Path, metavar="EDIT.otio", help="OpenTimelineIO export of one edit"
+    )
+    reframing = commands.add_parser(
+        "reframe",
+        help="Show what room each picture size leaves to crop for a delivery size; changes nothing",
+    )
+    reframing.add_argument("source", type=Path, help="One clip or a folder (read only)")
+    reframing.add_argument(
+        "--delivery",
+        required=True,
+        metavar="WxH",
+        help="Delivery size in pixels, such as 1080x1920",
+    )
+    reframing.add_argument(
+        "--position",
+        nargs=2,
+        type=float,
+        metavar=("X", "Y"),
+        help="Crop centre as shares of the picture as played, each between 0 and 1",
+    )
+    reframing.add_argument(
+        "--compare",
+        nargs="+",
+        default=[],
+        metavar="SIZE",
+        help="Also show these smaller sizes: 2160p 1440p 1080p 720p (default: source only)",
+    )
+    reframing.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Protected original, as a path inside the folder; repeatable",
     )
     bench = commands.add_parser("benchmark", help="Run or resume a saved experiment")
     bench.add_argument("config", type=Path, help="Saved configuration from setup")
@@ -1113,6 +1180,11 @@ def build_parser() -> argparse.ArgumentParser:
     ws.add_argument("--no-presets", action="store_true", help="Skip saving presets on record-bench")
     ws.add_argument("--job", type=Path, help="Job JSON path for record-job")
     ws.add_argument("--shoot", help="Shoot slug for record-job")
+    ownership = commands.add_parser(
+        "ownership",
+        help="Compare keeping, adding a viewing copy and replacing originals from your own assumptions (read-only)",
+    )
+    ownership.add_argument("assumptions", type=Path, help="JSON file of your own assumptions")
     evidence = commands.add_parser(
         "evidence",
         help="Keep a private index of saved runs and archive jobs, per client or project",
@@ -1167,6 +1239,20 @@ def build_parser() -> argparse.ArgumentParser:
                 "--execute", action="store_true", help="Do it; without it only the preview prints"
             )
             action.add_argument("--preview-id", help="The preview's preview_id; needs --execute")
+    defects = commands.add_parser(
+        "defects",
+        help="Compare a source section with its encode: what was there and what the encode added",
+        description="Measure blocking, softening, banding, tone, colour and temporal change on "
+        "matching frames. Read-only and advisory: no score, approval or cleanup.",
+    )
+    defects.add_argument("source", type=Path, help="Original clip")
+    defects.add_argument("encode", type=Path, help="Encode of that section")
+    defects.add_argument(
+        "--start", type=float, default=0, help="Source seconds where the encode begins"
+    )
+    defects.add_argument(
+        "--seconds", type=float, help="Length of the section; default: to the end of the source"
+    )
     ui = commands.add_parser(
         "ui",
         help="Launch the local ArchiveBench Web UI",
@@ -1628,6 +1714,11 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         "next": [shlex.join(every)] if cut else [],
                     }
                 )
+        elif args.command == "reframe":
+            from .reframe import reframe
+
+            require_sources([args.source])
+            emit(reframe(args.source, args.delivery, args.position, args.compare, args.keep))
         elif args.command == "contents":
             require_sources([args.source])
             if os.name == "nt" and any('"' in word for word in sys.argv):
@@ -1640,6 +1731,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 copy_gb=args.copy_gb,
                 copy_of=args.copy_of,
                 destination=args.destination,
+                fit_reserve_bytes=args.fit_reserve_bytes,
                 **choice_inputs(args),
             )
             steps = []
@@ -1662,6 +1754,29 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     )
             if contents["status"] == "interrupted":
                 raise KeyboardInterrupt
+        elif args.command == "copies":
+            require_sources([args.source, *(args.records or [])])
+            found = find_copies(args.source, args.records)
+            if args.json:
+                emit(found)
+            else:
+                print(copies_text(found))
+        elif args.command == "selections":
+            from .selections import contents_words, preview_selections, selections_text
+
+            require_sources([path for path in (args.source, args.marks, args.edit) if path])
+            selected = preview_selections(args.source, marks=args.marks, edit=args.edit)
+            if words := contents_words(selected):
+                selected["next"] = [shell_join(words)]
+                needs = [name for name in ("PRESET.json", "FEWER-PIXELS.json") if name in words]
+                if needs:
+                    selected["next_needs_values"] = needs
+            if args.json:
+                emit(selected)
+            else:
+                print(selections_text(selected))
+                if words:
+                    print(f"\nNext: preview these choices.\n  {selected['next'][0]}")
         elif args.command == "benchmark":
             with recoverable(args.output), identified(args.output):
                 result = benchmark(args.config, args.output)
@@ -2306,6 +2421,18 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     raise ValueError("Supply --job path/to/job.json")
                 ws_out = record_archive_job(args.folder, args.job, shoot=args.shoot)
             emit(ws_out)
+        elif args.command == "defects":
+            from .defects import compare
+
+            emit(compare(args.source, args.encode, args.start, args.seconds))
+        elif args.command == "ownership":
+            from .ownership import calculate, format_text, load_assumptions
+
+            result = calculate(load_assumptions(args.assumptions))
+            if args.json:
+                emit(result)
+            else:
+                print(format_text(result))
         elif args.command == "evidence":
             run_evidence(args, emit)
         elif args.command == "ui":

@@ -1,10 +1,13 @@
 """Recorded numbers only: nothing here times this computer."""
 
+import json
+
 import pytest
 
-from archivebench import timing
+from archivebench import archive as archive_module
+from archivebench import jobs, timing
 from archivebench.archive import MANIFEST, archive
-from archivebench.core import run, save
+from archivebench.core import probe, run, save
 
 HARDWARE = {
     "platform": "Windows-11",
@@ -68,7 +71,7 @@ def test_only_finished_work_is_recorded_and_damaged_lines_are_skipped(tmp_path):
     context = facts(tmp_path)
     with (
         pytest.raises(KeyboardInterrupt),
-        timing.measured("encode", context, 10, lambda *a, **k: None),
+        timing.measured("encode", context, 10, lambda *a, **k: None, []),
     ):
         raise KeyboardInterrupt
     assert timing.history() == []
@@ -85,7 +88,11 @@ def test_project_eta_needs_every_pending_file_and_skips_finished_ones(tmp_path):
         timing.observe("encode", seconds, 10, context)
         timing.observe("verification", seconds / 10, 10, context)
     rows = [
-        {"source": name, "output": name + ".mkv", "timing": timing.predict(context, 100)}
+        {
+            "source": name,
+            "output": name + ".mkv",
+            "timing": timing.predict(timing.history(), context, 100),
+        }
         for name in ("a", "b", "done")
     ]
     digest = "a" * 64
@@ -94,7 +101,7 @@ def test_project_eta_needs_every_pending_file_and_skips_finished_ones(tmp_path):
     total = timing.project(rows, tmp_path)
     assert (total["status"], total["files"]) == ("predicted", 2)
     assert (total["low_seconds"], total["high_seconds"]) == (220, 660)
-    rows[0]["timing"] = timing.predict(None, 100)
+    rows[0]["timing"] = timing.predict([], None, 100)
     unknown = timing.project(rows, tmp_path)
     assert (unknown["status"], unknown["unknown_files"]) == ("unknown", 1)
     assert "unknown" in timing.project_text(unknown)
@@ -124,3 +131,107 @@ def test_archive_records_fresh_work_once_and_nothing_for_a_skipped_file(tmp_path
     assert [row["stage"] for row in timing.history()] == ["encode", "verification"]
     assert sum(line.startswith("Predicted: encode unknown") for line in lines) == 1
     assert sum(line.startswith("Measured ") for line in lines) == 2
+
+
+def two_clip_job(tmp_path, **extra):
+    source = tmp_path / "originals"
+    source.mkdir()
+    for name in ("one.mkv", "two.mkv"):
+        run(
+            ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"]
+            + ["testsrc2=size=64x64:rate=10", "-t", "1", "-c:v", "ffv1", str(source / name)]
+        )
+    preset = {
+        "version": 2,
+        "type": "archive-settings",
+        "encoder": "libx264",
+        "quality": 30,
+        "pixel_format": "source",
+    }
+    job = {**jobs.create_job(source, tmp_path / "archive", preset), **extra}
+    path = tmp_path / "job.json"
+    save(path, job)
+    return path
+
+
+def quiet(*args, **options):
+    pass
+
+
+def test_new_measurements_change_predictions_but_nothing_that_was_approved(tmp_path):
+    path = two_clip_job(tmp_path)
+    before = jobs.run_job(path, accept_uncertain_suitability=True, log=quiet)
+    saved = path.read_bytes()
+    context = timing.context(
+        before["files"][0]["footage"],
+        before["files"][0]["settings"],
+        before["hardware"],
+        tmp_path / "originals" / "one.mkv",
+        tmp_path / "archive",
+    )
+    for row in before["files"]:
+        assert row["timing"]["encode"]["status"] == "unknown"
+    assert context is not None
+    # inspect_source adds the frame rate and codec that the saved footage facts leave out.
+    video = archive_module.inspect_source(tmp_path / "originals" / "one.mkv", 0, 1, "ffprobe")
+    context = timing.context(
+        video,
+        before["files"][0]["settings"],
+        before["hardware"],
+        tmp_path / "originals" / "one.mkv",
+        tmp_path / "archive",
+    )
+    assert context is not None
+    for seconds in (1, 2, 3):
+        timing.observe("encode", seconds, 1, context)
+        timing.observe("verification", seconds, 1, context)
+    after = jobs.run_job(path, log=quiet)
+    assert after["files"][0]["timing"]["encode"]["status"] == "predicted"
+    assert after["timing"]["status"] == "predicted"
+    assert after["suitability"] == before["suitability"]
+    assert after["suitability"]["status"] == "accepted-uncertain"
+    assert path.read_bytes() == saved
+
+    def approved(plan):
+        return [{k: v for k, v in row.items() if k != "timing"} for row in plan["files"]]
+
+    assert approved(after) == approved(before)
+    # The saved job still matches its manifest, and the cleanup preview does not move.
+    jobs.run_job(path, execute=True, log=quiet)
+    preview = archive_module.cleanup(tmp_path / "archive", False, False)["preview_id"]
+    timing.observe("encode", 50, 1, context)
+    jobs.run_job(path, execute=True, log=quiet)
+    assert archive_module.cleanup(tmp_path / "archive", False, False)["preview_id"] == preview
+
+
+def test_history_is_read_once_per_plan_and_per_archive_run(tmp_path, monkeypatch):
+    path = two_clip_job(tmp_path)
+    read, reads = timing.history, []
+    monkeypatch.setattr(timing, "history", lambda: reads.append(1) or read())
+    jobs.run_job(path, execute=True, accept_uncertain_suitability=True, log=quiet)
+    assert len(reads) == 2  # One plan, one archive run.
+
+
+def test_unreadable_duration_or_drive_does_not_stop_the_batch(tmp_path, monkeypatch):
+    path = two_clip_job(tmp_path, continue_on_error=True)
+
+    def damaged(source, ffprobe="ffprobe"):
+        info = probe(source, ffprobe)
+        if source.name == "one.mkv":
+            info["format"]["duration"] = "N/A"
+        return info
+
+    def no_drive(path):
+        raise OSError("drive query failed")
+
+    monkeypatch.setattr(jobs, "probe", damaged)
+    monkeypatch.setattr(timing, "storage", no_drive)
+    plan = jobs.run_job(path, execute=True, accept_uncertain_suitability=True, log=quiet)
+    assert [row["action"] for row in plan["files"]] == ["keep-original", "encode"]
+    records = json.loads((tmp_path / "archive" / MANIFEST).read_text(encoding="utf-8"))["records"]
+    assert [r["status"] == "keep_original" for r in records] == [True, False]
+    assert records[1]["status"] in ("verified", "not_worth_encoding")
+    assert timing.history() == []
+    assert (tmp_path / "originals" / "one.mkv").is_file()
+    for info in ({}, {"format": {}}, {"format": {"duration": "N/A"}}):
+        assert timing.clip_seconds(info) == 0

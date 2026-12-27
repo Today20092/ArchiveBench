@@ -4,7 +4,7 @@ Read `summary.project` from `archivebench --json job inspect JOB.json --files`. 
 
 ## Recovery
 
-Export before moving a saved job archive. Use a new bundle outside originals and outputs. Copy only explicitly selected companion files with relative slash-separated names. Copy the archive media separately.
+Export before moving a saved job archive. Use a new bundle outside originals and outputs. Copy only explicitly selected companion files with relative slash-separated names. Copy the archive media separately. An archive that has already moved, also from another system, can still be exported from its new folder; `job` and `cleanup` refuse it there.
 
 ```powershell
 archivebench recovery export ARCHIVE BUNDLE --project Shoot --assets-from PROJECT --asset Edit.drp
@@ -12,7 +12,7 @@ archivebench recovery check BUNDLE MOVED_ARCHIVE
 archivebench recovery history BUNDLE_PARENT --search Shoot
 ```
 
-History shows export snapshots. Read check results even on exit 1. Check `complete` and `originals_needed`. Report missing, changed, duplicate and unarchived items and unknown selection. Keep originals for every gap even when `ok` is true. Restore companions separately. Use `relink.txt` on a project copy only. Reopen and verify paths, edits, sync, channels, color, timecode and metadata. The bundle grants no editor acceptance, replacement consent or deletion approval.
+History shows export snapshots. Read check results even on exit 1. Check `complete` and `originals_needed`. Report missing, changed, duplicate and unarchived items and unknown selection. `found_as` names a matching file whose letter case or accents changed in the copy. If a job plan has `summary.name_clashes`, tell the user before encoding: those files cannot both be copied to Windows or another disk that ignores letter case. Keep originals for every gap even when `ok` is true. Restore companions separately. Use `relink.txt` on a project copy only. Reopen and verify paths, edits, sync, channels, color, timecode and metadata. The bundle grants no editor acceptance, replacement consent or deletion approval.
 
 ## Job execution
 

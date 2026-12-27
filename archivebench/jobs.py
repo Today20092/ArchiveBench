@@ -4,21 +4,23 @@ import copy
 import json
 import shutil
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from fractions import Fraction
 from uuid import uuid4
 from pathlib import Path
 from typing import Any
 
-from .advisories import clip_summary, collect_advisories
+from .advisories import _advisory, clip_summary, collect_advisories
 from .archive import (
     CROP_LOST,
     MINIMUM_SAVING,
     archive,
     candidates,
+    clash_warning,
     encode_command,
     manifest_owned,
+    name_clashes,
     read_manifest,
     restore_boxes,
     safe,
@@ -169,6 +171,54 @@ def selected_sources(
     return [path for name, path in names.items() if name in selected]
 
 
+def exceptions_by_file(job: dict[str, Any], names: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """The exception of each of `names`, by the file's exact relative name.
+
+    An exact name always wins. Another letter case, which jobs made on Windows may hold, counts
+    only when it can mean one file. Exceptions without a file are left out.
+    """
+    names, alike, found = set(names), {}, {}
+    for name in names:
+        alike.setdefault(name.casefold(), []).append(name)
+    items = [(relative_path(item["path"]), item) for item in job["exceptions"]]
+    for path, item in sorted(items, key=lambda pair: pair[0] not in names):
+        same = [path] if path in names else alike.get(path.casefold(), [])
+        if len(same) > 1 or found.keys() & same:
+            raise ValueError(
+                f"Exception path {item['path']!r} could mean more than one exception or file; "
+                "create a new job with the exact name"
+            )
+        if same and same != [path] and item["action"] == "other-resolution":
+            raise ValueError(
+                f"Exception path {item['path']!r} is not the exact name of {same[0]!r}; "
+                "create a new job with the exact name"
+            )
+        found.update(dict.fromkeys(same, item))
+    return found
+
+
+def refuse_moved_exceptions(
+    job: dict[str, Any], source: Path, output: Path, exceptions: dict[str, dict[str, Any]]
+) -> None:
+    """Refuse when a file that this job already listed gained or lost its exception.
+
+    A file added later can have the exact name that an older job wrote for another one.
+    """
+    manifest = read_manifest(output)
+    if manifest is None or manifest.get("job") != job:
+        return
+    listed = manifest.get("selected_sources", [r["source"] for r in manifest["records"]])
+    names = [Path(value).relative_to(source).as_posix() for value in listed]
+    before = exceptions_by_file(job, names)
+    for name in names:
+        if before.get(name) is not exceptions.get(name):
+            raise ValueError(
+                f"The exceptions of this job no longer fit {name!r}, because a file with nearly "
+                "the same name was added or removed. Undo that, or create a new job with exact "
+                "names and another destination"
+            )
+
+
 def completed_deletions(job: dict[str, Any]) -> dict[str, dict]:
     """Missing originals are complete only when their checkpoint replacements still match."""
     source, output = safe(Path(job["source_root"])), safe(Path(job["output_root"]))
@@ -184,21 +234,16 @@ def completed_deletions(job: dict[str, Any]) -> dict[str, dict]:
         raise ValueError(
             "Existing archive belongs to another source/settings; choose another output"
         )
-    exceptions = {item["path"].casefold(): item for item in job["exceptions"]}
-    missing = {
-        safe(Path(value), source)
-        for value in manifest.get(
-            "selected_sources", [record["source"] for record in manifest["records"]]
-        )
-        if not Path(value).is_file()
-    }
+    chosen = manifest.get("selected_sources", [record["source"] for record in manifest["records"]])
+    exceptions = exceptions_by_file(job, [Path(p).relative_to(source).as_posix() for p in chosen])
+    missing = {safe(Path(value), source) for value in chosen if not Path(value).is_file()}
     if missing - {Path(record["source"]) for record in records}:
         raise ValueError("Selected file missing or excluded")
     completed = {}
     for record in records:
         original = safe(Path(record["source"]), source)
         relative = original.relative_to(source).as_posix()
-        exception = exceptions.get(relative.casefold(), {})
+        exception = exceptions.get(relative, {})
         settings = resolve_settings(exception.get("preset", job["preset"]))
         replacement = safe(Path(record["output"]), output)
         if (
@@ -259,7 +304,7 @@ def validate_job(job: dict[str, Any]) -> None:
             or any(not isinstance(p, str) for p in selected)
         ):
             raise ValueError("Select at least one relative file")
-        paths = [relative_path(p).casefold() for p in selected]
+        paths = [relative_path(p) for p in selected]
         if len(set(paths)) != len(paths):
             raise ValueError("Duplicate selected file")
     if "source_identities" in job:
@@ -286,9 +331,9 @@ def validate_job(job: dict[str, Any]) -> None:
         ):
             raise ValueError("Exceptions require a path and action")
         key = relative_path(item["path"])
-        if key.casefold() in seen:
+        if key in seen:
             raise ValueError("Duplicate exception path")
-        seen.add(key.casefold())
+        seen.add(key)
         if item["action"] == "other-resolution":
             if not isinstance(item.get("preset"), dict):
                 raise ValueError("Other-resolution exceptions require a preset snapshot")
@@ -524,6 +569,8 @@ def summary_text(summary: dict[str, Any]) -> str:
             lines.append(
                 f"Chroma reduced: {change['files']} files {change['from']} -> {change['to']}"
             )
+    if "name_clashes" in summary:
+        lines.append(f"Warning: {clash_warning(summary['name_clashes'])}")
     if "estimates" in summary:
         e = summary["estimates"]
         lines.append(
@@ -565,6 +612,17 @@ def plan_report(job: dict[str, Any], plan: dict[str, Any], files: bool = False) 
         estimated_output_bytes=summary.get("project", {}).get("output_bytes") or est_bytes or None,
         estimated_seconds=est_seconds or None,
     )
+    if "name_clashes" in summary:
+        advisories.append(
+            _advisory(
+                "names-differ-by-case",
+                "warning",
+                "storage",
+                "File names differ only by letter case",
+                clash_warning(summary["name_clashes"]),
+                "Rename one of the originals first if the archive must work on such a disk.",
+            )
+        )
     report: dict[str, Any] = {
         "summary": summary,
         "settings": settings,
@@ -625,6 +683,8 @@ def inspect_job(
 ) -> dict[str, Any]:
     plan = _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware)
     plan["summary"] = summarize(plan)
+    if "name_clashes" in plan:
+        plan["summary"]["name_clashes"] = plan.pop("name_clashes")
     plan["summary"]["project"] = project_plan(
         Path(job["source_root"]), Path(job["output_root"]), plan
     )
@@ -641,31 +701,26 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
     source, output = safe(Path(job["source_root"])), safe(Path(job["output_root"]))
     if not source.is_dir() or source == output or source.is_relative_to(output):
         raise ValueError("Invalid job roots")
-    exceptions = {
-        relative_path(item["path"]).casefold(): item for item in job.get("exceptions", [])
-    }
-    rows, destinations, used = [], set(), set()
+    rows = []
+    observed = timing.history()
     deleted = completed_deletions(job)
-    used.update(key for key in exceptions if key in {relative.casefold() for relative in deleted})
-    available = selected_sources(job, source, candidates(source), deleted)
+    used = set(deleted)
+    everything = candidates(source)
+    # Files outside the selection count too, or their exception could move to another file.
+    exceptions = exceptions_by_file(
+        job, [*deleted, *(path.relative_to(source).as_posix() for path in everything)]
+    )
+    refuse_moved_exceptions(job, source, output, exceptions)
+    available = selected_sources(job, source, everything, deleted)
     require_same_sources(job, available)
     for path in available:
         if path.is_relative_to(output):
             continue
         relative = path.relative_to(source).as_posix()
-        item = exceptions.get(relative.casefold(), {})
-        if item.get("action") == "other-resolution" and relative_path(item["path"]) != relative:
-            raise ValueError(
-                f"Exception path {item['path']!r} is not the exact name of {relative!r}; "
-                "create a new job with the exact name"
-            )
-        if item:
-            used.add(relative.casefold())
+        item = exceptions.get(relative, {})
+        used.add(relative)
         settings = resolve_settings(item.get("preset", job["preset"]))
         destination = safe(output / (relative + suffix(settings)), output)
-        if str(destination).casefold() in destinations:
-            raise ValueError("Archive destination collision")
-        destinations.add(str(destination).casefold())
         row: dict[str, Any] = {
             "source": str(path),
             "source_bytes": path.stat().st_size,
@@ -743,7 +798,7 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
                 )
                 row["estimates"] = file_estimates(info, settings, evidence, row["source_bytes"])
                 facts = timing.context(video, settings, hardware, path, output)
-                row["timing"] = timing.predict(facts, float(info["format"]["duration"]))
+                row["timing"] = timing.predict(observed, facts, timing.clip_seconds(info))
             except (ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
                 row.update(
                     action="keep-original",
@@ -754,8 +809,18 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
                     gaps=[str(error)],
                 )
         rows.append(row)
-    if set(exceptions) != used:
+    if len(exceptions) != len(job["exceptions"]) or exceptions.keys() - used:
         raise ValueError("Exception path does not match an eligible source file")
+    clashes = name_clashes(
+        [
+            Path(row["output"]).relative_to(output).as_posix()
+            for row in (*rows, *deleted.values())
+            if row["output"]
+        ]
+        if any(row["output"] for row in rows)  # Nothing to encode needs no writable folder.
+        else [],
+        output,
+    )
     ancestor = output
     while not ancestor.exists():
         ancestor = ancestor.parent
@@ -764,6 +829,7 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
         "hardware": hardware,
         "completed_deletions": list(deleted.values()),
         "timing": timing.project(rows, output),
+        **({"name_clashes": clashes} if clashes else {}),
         "preflight": {
             "maximum_frames_per_file": 1,
             "timeout_seconds_per_probe": 30,
@@ -807,7 +873,7 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
             candidate["selected_files"] = [row["relative"] for row in rows]
             candidate.pop("source_identities", None)  # Checked above for the job itself.
             candidate["exceptions"] = [
-                item for item in job["exceptions"] if item["path"] not in deleted
+                item for name, item in exceptions.items() if name not in deleted
             ]
             document = json.loads(path.read_text(encoding="utf-8"))
             candidate["preset"] = document

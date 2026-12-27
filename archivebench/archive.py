@@ -4,8 +4,9 @@ import json
 import os
 import shutil
 import subprocess
+import unicodedata
 from fractions import Fraction
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 from collections.abc import Callable
 
@@ -67,8 +68,8 @@ def read_manifest(output_root: Path) -> dict[str, Any] | None:
 
 def manifest_owned(
     manifest: dict[str, Any],
-    source_root: Path,
-    output_root: Path,
+    source_root: PurePath,
+    output_root: PurePath,
     settings: dict[str, Any],
     job: dict[str, Any] | None,
 ) -> bool:
@@ -95,6 +96,66 @@ def safe(path: Path, root: Path | None = None) -> Path:
     if root is not None and (full == root.resolve() or not full.is_relative_to(root.resolve())):
         raise ValueError("Path outside selected root")
     return full
+
+
+def named(path: Path, root: Path) -> bool:
+    """True when the folders list this exact name; some disks also open it in other letter case."""
+    return all(
+        part.name in os.listdir(part.parent)
+        for part in (path, *path.parents)
+        if part != root and part.is_relative_to(root)
+    )
+
+
+def identity(path: Path) -> tuple[int, int, int, int]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def shares_file(path: Path, name: str, seen: dict[str, list[Path]]) -> bool:
+    """True when `path` is one file with an earlier one whose name differs only by letter case."""
+    same = seen.setdefault(name.casefold(), [])
+    same.append(path)
+    return any(path.samefile(other) for other in same[:-1])
+
+
+def name_clashes(names: list[str], output_root: Path) -> list[list[str]]:
+    """Groups of relative output names that a disk ignoring letter case would merge.
+
+    Refuses when the destination itself merges them. It is tried there, because a disk on Linux
+    can ignore letter case and a folder on Windows can respect it.
+    """
+    from .jobs import preflight_scratch
+
+    alike: dict[str, list[str]] = {}
+    for name in names:
+        alike.setdefault(unicodedata.normalize("NFC", name).casefold(), []).append(name)
+    groups = [group for group in alike.values() if len(group) > 1]
+    if groups:
+        with preflight_scratch(output_root) as scratch:
+            for number, group in enumerate(groups):
+                for name in group:
+                    trial = scratch / str(number) / name
+                    try:
+                        # A FAT disk on Linux can refuse even a folder in another letter case.
+                        trial.parent.mkdir(parents=True, exist_ok=True)
+                        trial.touch(exist_ok=False)
+                    except FileExistsError:
+                        raise ValueError(
+                            "The destination treats these names as one file, so one archive would "
+                            f"be lost: {', '.join(group)}. Rename one original or choose another "
+                            "destination"
+                        ) from None
+    # Sharp s and stored accents differ on Windows too, so only letter case earns the warning.
+    return [group for group in groups if len({name.lower() for name in group}) < len(group)]
+
+
+def clash_warning(clashes: list[list[str]]) -> str:
+    return (
+        "These archive names differ only by letter case. You cannot copy them to Windows, or to "
+        "another disk that ignores letter case, without losing one: "
+        + "; ".join(", ".join(group) for group in clashes)
+    )
 
 
 def candidates(root: Path) -> list[Path]:
@@ -470,6 +531,18 @@ def archive(
     )
     for path in files:
         log(path.relative_to(source_root))
+    if job is None:  # A job's preflight already did this.
+        outputs = [path.relative_to(source_root).as_posix() + suffix(settings) for path in files]
+        try:
+            if clashes := name_clashes(outputs, output_root):
+                log(f"Warning: {clash_warning(clashes)}")
+        except OSError as error:
+            if execute:
+                raise
+            log(
+                "Warning: some archive names are nearly the same, and the destination could not be "
+                f"tried, so it may treat them as one file: {error}"
+            )
     if not execute:
         log("Add --execute after reviewing this list to encode.")
         return files
@@ -520,6 +593,7 @@ def archive(
             manifest["last_run"] = "running"
             manifest["hardware"] = hardware
             save(manifest_path, manifest)
+            observed = timing.history()
             for file_number, path in enumerate(files, 1):
                 if stop_requested and stop_requested():
                     raise KeyboardInterrupt
@@ -608,7 +682,7 @@ def archive(
                 gaps = stream_gaps(info, settings)
                 if gaps:
                     raise ValueError("; ".join(gaps))
-                length = float(info["format"]["duration"])
+                length = timing.clip_seconds(info)
                 facts = timing.context(video, settings, hardware, path, output_root)
                 output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -627,15 +701,15 @@ def archive(
                         output_root,
                     )
                     args = encode_command(ffmpeg, path, info, video, settings, temporary)
-                    log(timing.prediction_text(timing.predict(facts, length)), flush=True)
+                    log(timing.prediction_text(timing.predict(observed, facts, length)), flush=True)
                     log(f"Encoding: {path.name}", flush=True)
                     try:
                         from .progress import encode_progress
 
-                        with timing.measured("encode", facts, length, log):
+                        with timing.measured("encode", facts, length, log, observed):
                             encode_progress(
                                 args,
-                                length,
+                                float(info["format"]["duration"]),
                                 stop_requested,
                                 check_storage=check_storage,
                                 visible=bool(job and job.get("progress")),
@@ -643,7 +717,7 @@ def archive(
                             )
                         restore_boxes(path, temporary, settings)
                         log("Verifying complete output...", flush=True)
-                        with timing.measured("verification", facts, length, log):
+                        with timing.measured("verification", facts, length, log, observed):
                             verify_archive(temporary, path, settings, ffmpeg, ffprobe)
                     except (RuntimeError, ValueError) as error:
                         record.update(status="failed", error=str(error))
@@ -709,6 +783,7 @@ def _legacy_replacements(
     if source_root == output_root or source_root.is_relative_to(output_root):
         raise ValueError("Invalid cleanup source root")
     items, blocked = [], []
+    seen: dict[str, list[Path]] = {}
     for record in manifest["records"]:
         if record["status"] != "verified":
             continue
@@ -720,6 +795,8 @@ def _legacy_replacements(
                 output != expected
                 or not matches(source, record["source_hash"])
                 or not matches(output, record["output_hash"])
+                or not named(Path(record["source"]), source_root)
+                or shares_file(output, str(output), seen)
             ):
                 raise ValueError("Source/output changed or path mismatch; cleanup refused")
             if not meets_minimum_saving(
@@ -837,8 +914,13 @@ def cleanup(
         try:
             for item in plan["files"]:
                 source, output = Path(item["source"]), Path(item["output"])
+                checked = identity(source)
                 if not (
-                    matches(source, item["source_hash"]) and matches(output, item["output_hash"])
+                    matches(source, item["source_hash"])
+                    and matches(output, item["output_hash"])
+                    and named(source, Path(manifest["source_root"]))
+                    # Hashing takes time. This leaves only an instant to replace the original.
+                    and identity(source) == checked
                 ):
                     raise ValueError(f"Files changed during cleanup checks: {source}")
                 source.unlink()
