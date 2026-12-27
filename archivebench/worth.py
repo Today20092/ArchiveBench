@@ -83,8 +83,14 @@ def from_search(
     seconds_left: float,
     trials_left: int,
     untested: int,
+    setup_seconds: float | None = None,
+    project_seconds: float | None = None,
 ) -> Row:
-    """Advice for one Bayesian proposal of the single-goal search."""
+    """Advice for one Bayesian proposal of the single-goal search.
+
+    `setup_seconds` is one trial's recorded setup and output checks. `project_seconds` is the
+    whole project's footage as the owner gave it; without it, only the sampled sources count.
+    """
     if goal != "fastest":
         return {
             "verdict": "cannot decide",
@@ -92,23 +98,37 @@ def from_search(
             "untested": untested,
         }
     durations = {s["source_id"]: s.get("source_seconds") for s in samples}
-    project = None
+    project = project_seconds
     known = [d for d in durations.values() if isinstance(d, (int, float)) and d > 0]
-    if len(known) == len(durations):
+    if project is None and len(known) == len(durations):
         project = float(sum(known))
+    trial = prediction["evaluation_seconds"]["mean"]
+    if trial is not None and setup_seconds is not None:
+        trial += setup_seconds
     result = worth(
         baseline=best["encode_seconds"] / sum(s["seconds"] for s in samples),
         # The search's expected gain already includes its chance of passing.
         improvement=ExpectedSaving(prediction["expected_improvement_pct"] / 100),
-        trial_seconds=prediction["evaluation_seconds"]["mean"],
+        trial_seconds=trial,
         project_seconds=project,
         seconds_left=seconds_left,
         trials_left=trials_left,
         untested=untested,
     )
+    result["setup_and_verification_seconds"] = setup_seconds
+    footage = (
+        f"{len(durations)} sampled source(s) only, not other footage"
+        if project_seconds is None
+        else f"the whole project of {project_seconds / 3600:g} h, as you gave it"
+    )
+    setup = (
+        "of unknown length and left out"
+        if setup_seconds is None
+        else f"measured at {setup_seconds:.1f}s per test"
+    )
     result["basis"] = (
-        f"model estimate for {len(durations)} sampled source(s) only, video encode time; "
-        "excludes setup, verification, transfer and other footage"
+        f"model estimate for {footage}, video encode time; setup and verification of a test "
+        f"{setup}; excludes transfer"
     )
     return result
 

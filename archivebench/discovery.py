@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 import math
+import statistics
 from typing import Any
 
 from .bayesian import propose
@@ -150,6 +151,8 @@ def search(
     # Sample-byte sums preserve the ordering for one source with equal section lengths.
     comparable = len({(s["source_id"], s["seconds"]) for s in samples}) == 1
     required = [s["id"] for s in samples]
+    # Recorded time of each fresh trial beyond its encode and scoring: setup and output checks.
+    overheads: list[float] = []
     total_seconds = sum(s["seconds"] for s in samples)
     if (
         not required
@@ -247,6 +250,16 @@ def search(
                             break
                         record["evaluation_seconds"] += cost
                     record["scores"][sid] = score
+                    work = trial.get("work_seconds")
+                    if work and trial.get("cache_hit", "miss") == "miss":
+                        overheads.append(
+                            max(
+                                0.0,
+                                work
+                                - trial.get("encode_seconds", 0)
+                                - trial.get("scoring_seconds", 0),
+                            )
+                        )
                     observations[sid].append((q, score))
                     record["bytes"] += trial["bytes"]
                     record["encode_seconds"] += trial["encode_seconds"]
@@ -349,6 +362,10 @@ def search(
                                     seconds_left(),
                                     7 - len(tried),
                                     untested - len(tried),
+                                    statistics.mean(overheads) * len(required)
+                                    if overheads
+                                    else None,
+                                    config.get("project_footage_seconds"),
                                 )
                             if "quality" not in suggestion:
                                 stop = {"reason": "below minimum improvement", **suggestion}
