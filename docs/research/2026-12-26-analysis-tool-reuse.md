@@ -138,8 +138,29 @@ A 140 s reel of 14 clips, 1280×720 10-bit HEVC, 3,500 frames, 133 MB. Each scan
 - **All three presets were reported as qualified**, with nothing skipped and a passing fresh section (95.1, 98.3 and 99.7). The fresh section did not reveal the weak ones, because it was not one of them. Section choice moved the answer by 10 quality steps and almost 3× in size.
 - **Packet bytes find grain and motion only.** B never looked at low light, focus or gradients: those sections are cheap to store and still the weakest after encoding.
 - **The full pass cost 37 s more** than the sparse scan. A had its worst section, low light, among its six windows but did not pick it.
-- **Best next step for #74:** keep the sparse sampler and add "darkest" and "flattest" windows to its picks. This needs its own test on footage.
+- **Best next step for #74:** keep the sparse sampler and add "darkest" and "flattest" windows to its picks. This needs its own test on footage. [Tested on generated clips](#adding-the-darkest-section).
 - **Operator review time was not measured.** No person took part. As a rough guide, A gives nothing to review, B 8 events and C 55.
+
+### Adding the darkest section
+
+Follow-up for #74, run 2026-12-27 with `uv run tests/measure_analysis_tools.py picks` (about 2 minutes). The 14 clips above, 5 s each, were joined in 12 different orders, with each clip played once (5 s sections) or twice (10 s sections). A reel's preset is the most compressed libx264 setting (CRF 14 to 29 in steps of 3) at which every chosen section reaches VMAF 93. Totals over 12 reels:
+
+| Sections | Picks | Lifted over the floor | Left weak | Newly weak | Picks that changed nothing | Seconds encoded per setting |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 5 s | Three, as before | – | 27 | – | – | 180 |
+| 5 s | **Plus darkest (shipped)** | 5 | 22 | 0 | 6 of 10 | 230 (+28%) |
+| 5 s | Plus darkest and flattest | 6 | 21 | 0 | 10 of 15 | 255 (+42%) |
+| 5 s | Same number, replacing similar picks | 6 | 33 | 12 | 9 of 15 | 180 |
+| 10 s | Three, as before | – | 20 | – | – | 180 |
+| 10 s | **Plus darkest (shipped)** | 1 | 19 | 0 | 5 of 6 | 210 (+17%) |
+| 10 s | Plus darkest and flattest | 1 | 19 | 0 | 12 of 13 | 245 (+36%) |
+| 10 s | Same number, replacing similar picks | 1 | 20 | 1 | 12 of 13 | 180 |
+
+- **Most weak sections are still missed:** 41 of 47. The sampler looks at six moments, and a weak section between them stays unseen. Low light was the one left most often.
+- **Flattest was dropped.** 11 of its 12 picks changed nothing. **Replacing was dropped:** it loses picks that were holding the quality up.
+- "Darkest" is chosen before "flattest", so its rows come from the same run: in every reel with both, removing "flattest" left the preset as it was. The mode in the repository now measures only the shipped picks; the others are in commit `5fd571a`.
+- **Scan time** on a 140 s 720p reel with both added: 2.01 s (1.88–2.06) against 1.58 s (1.57–1.64), five alternating rounds. The extra is two thumbnails, so one should cost about half; that was not timed on an idle machine.
+- The 10 s layout was added after the 5 s result, because most 5 s windows straddled two clips.
 
 ### Added loss in matched pairs
 

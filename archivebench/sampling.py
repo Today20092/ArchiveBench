@@ -9,6 +9,9 @@ from typing import Any
 
 from . import core
 from .budget import timeout
+from .validation import validation_sections
+
+MAX_SCENES = 6
 
 
 def source_groups(sources: list[Path], ffprobe: str) -> dict[str, list[dict[str, Any]]]:
@@ -151,3 +154,50 @@ def rank_windows(
         )
         demanding_first = not demanding_first
     return picks
+
+
+def add_darkest(
+    picks: list[dict[str, Any]], windows: list[dict[str, Any]], count: int
+) -> dict[str, Any]:
+    """Append the darkest observed window to `picks`, or say why it is not added.
+
+    Low light is cheap to store, so activity and packet volume miss it, yet it can be the
+    weakest section after encoding. The picks already there stay as they are: a resumed
+    search compares their saved fields.
+    """
+    images = [w for w in windows if w["selection_method"] == "images"]
+    unmeasured = len({w["path"] for w in windows}) - len({w["path"] for w in images})
+
+    def brightness(window: dict[str, Any]) -> float:
+        return window["observations"]["brightness"]
+
+    # A black frame holds no picture to judge.
+    seen = [w for w in images if brightness(w) >= 1]
+    scene = None
+    if not images:
+        reason = "Not measured: no usable images"
+    elif not seen:
+        reason = "Not measured: every window looked at is black"
+    else:
+        best = min(seen, key=brightness)
+        picked = {(p["path"], p["start"]): f"scene-{i}" for i, p in enumerate(picks, 1)}
+        near = min(
+            (w for w in seen if (w["path"], w["start"]) in picked), key=brightness, default=None
+        )
+        same_clip = [p for p in picks if p["path"] == best["path"]]
+        [fresh] = validation_sections(
+            [*same_clip, best], {str(Path(best["path"]).resolve()): best["duration"]}
+        )
+        reason = f"Darkest of {len(seen)} windows looked at"
+        # Within 5% of a section that is already there, another encode adds little.
+        if near and brightness(best) >= 0.95 * brightness(near):
+            scene = picked[near["path"], near["start"]]
+            reason += ", or within 5% of it; already suggested"
+        elif count == 1 or len(picks) >= MAX_SCENES:
+            reason = "Not added: the suggestions reached their limit"
+        elif "unavailable" in fresh:
+            reason = "Not added: no room would remain for a separate fresh section"
+        else:
+            picks.append({**best, "role": "darkest", "reason": reason})
+            scene = f"scene-{len(picks)}"
+    return {"scene": scene, "reason": reason, "clips_not_measured": unmeasured}
