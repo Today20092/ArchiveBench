@@ -56,6 +56,26 @@ def test_sample_reference_is_made_once_and_rejected_after_tampering(tmp_path):
         sample_reference(directory, source, 0, video, "ffmpeg", 60)
 
 
+def test_reference_rejects_damage_to_marker_or_a_change_during_verification(tmp_path, monkeypatch):
+    from archivebench import core
+
+    clip = tmp_path / "reference.mkv"
+    clip.write_bytes(b"intact")
+    marker = clip.with_suffix(".json")
+    for text in ("invalid", "{}", "null"):
+        marker.write_text(text)
+        assert reference_sha(clip) is None
+    original = core.digest(clip)
+    core.save(marker, {"sha256": original})
+
+    def change_during_read(path):
+        path.write_bytes(b"changed")
+        return original
+
+    monkeypatch.setattr(core, "digest", change_during_read)
+    assert reference_sha(clip) is None
+
+
 def test_machine_records_inventory_facts(monkeypatch):
     from archivebench import core
 

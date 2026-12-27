@@ -12,7 +12,7 @@ from archivebench import progressive
 from archivebench.archive import archive
 from archivebench.calibration import apply_quality_floor
 from archivebench.cli import main
-from archivebench.core import reference_sha, sample_reference
+from archivebench.core import sample_reference_with_sha
 from archivebench.encoders import available_efforts, is_hardware_encoder, options
 from archivebench.presets import resolve_settings
 from archivebench.progressive import (
@@ -584,8 +584,9 @@ def synthetic_thorough(tmp_path, monkeypatch):
         "collect_advisories",
     ):
         monkeypatch.setattr(progressive, name, lambda *a, **kw: {})
-    for name in ("toolchain", "machine", "preview", "sample_reference", "reference_sha"):
+    for name in ("toolchain", "machine", "preview"):
         monkeypatch.setattr(progressive.core, name, lambda *a: "fixture")
+    monkeypatch.setattr(progressive.core, "sample_reference_with_sha", lambda *a: ("fixture", "sha"))
     monkeypatch.setattr(progressive.core, "probe", lambda *a: {"format": {"duration": 30}})
     monkeypatch.setattr(
         progressive.core, "inspect_source", lambda *a: {"duration": 30, "frames": 120, "fps": "24"}
@@ -752,7 +753,7 @@ def test_thorough_resume_rechecks_each_target(tmp_path, monkeypatch, synthetic_t
 
     def prepare(directory, source, start, video, ffmpeg, timeout):
         fmt = dict(index=0, width=32, height=32, pix_fmt="yuv420p")
-        return sample_reference(directory, source, start, {**video, **fmt}, ffmpeg, timeout)
+        return sample_reference_with_sha(directory, source, start, {**video, **fmt}, ffmpeg, timeout)
 
     def encode_reference(args, _timeout):
         assert Path(args[-1]).name == "reference.partial.mkv"
@@ -761,8 +762,7 @@ def test_thorough_resume_rechecks_each_target(tmp_path, monkeypatch, synthetic_t
     monkeypatch.setattr(progressive.core, "run", encode_reference)
     monkeypatch.setattr("archivebench.scoring.x264_lossless_pix_fmts", lambda _: set())
     monkeypatch.setattr(progressive.core, "digest", track_read)
-    monkeypatch.setattr(progressive.core, "sample_reference", prepare)
-    monkeypatch.setattr(progressive.core, "reference_sha", reference_sha)
+    monkeypatch.setattr(progressive.core, "sample_reference_with_sha", prepare)
 
     def measure(result, stage, sample_id, variant, encoder, quality, **kw):
         if stage == "validation":

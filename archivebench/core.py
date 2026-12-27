@@ -252,18 +252,38 @@ def machine(hardware: dict[str, Any], ffmpeg: str | None = None) -> dict[str, An
     return environment
 
 
+def file_version(path: Path) -> tuple[int, int, int]:
+    """Detect a replacement during a read. Never use this instead of a content hash."""
+    stat = path.stat()
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
 def reference_sha(reference: Path) -> str | None:
     """The sha256 recorded beside a sample reference, or None if missing or the file changed."""
     identity = reference.with_name("reference.json")
     if not reference.is_file() or not identity.is_file():
         return None
-    recorded = json.loads(identity.read_text())["sha256"]
-    return recorded if digest(reference) == recorded else None
+    marker = file_version(identity)
+    try:
+        recorded = json.loads(identity.read_text(encoding="utf-8"))["sha256"]
+    except ValueError, KeyError, TypeError:
+        return None
+    before = file_version(reference)
+    if digest(reference) != recorded or before != file_version(reference):
+        return None
+    return recorded if marker == file_version(identity) else None
 
 
 def sample_reference(
     directory: Path, source: Path, start: float, video: dict[str, Any], ffmpeg: str, timeout: float
 ) -> Path:
+    """Prepare and verify a lossless reference for callers that only need its path."""
+    return sample_reference_with_sha(directory, source, start, video, ffmpeg, timeout)[0]
+
+
+def sample_reference_with_sha(
+    directory: Path, source: Path, start: float, video: dict[str, Any], ffmpeg: str, timeout: float
+) -> tuple[Path, str]:
     """The lossless reference for one sample in `directory`, made once and verified on reuse.
 
     Uses bit-exact libx264 ultrafast (-qp 0) when supported for this exact pixel format (faster
@@ -275,9 +295,10 @@ def sample_reference(
     directory.mkdir(exist_ok=True)
     reference = directory / "reference.mkv"
     if reference.exists():
-        if reference_sha(reference) is None:
+        sha = reference_sha(reference)
+        if sha is None:
             raise ValueError(f"Cached reference is unverified or changed: {directory.name}")
-        return reference
+        return reference, sha
     frames = video["width"] * video["height"] * 4 * video["frames"]
     if shutil.disk_usage(directory).free < frames + 256 * 1024**2:
         raise ValueError("Insufficient scratch space for a lossless reference")
@@ -320,8 +341,12 @@ def sample_reference(
             timeout,
         )
     temporary.replace(reference)
-    save(reference.with_name("reference.json"), {"sha256": digest(reference)})
-    return reference
+    before = file_version(reference)
+    sha = digest(reference)
+    save(reference.with_name("reference.json"), {"sha256": sha})
+    if before != file_version(reference):
+        raise ValueError(f"Reference changed during preparation: {directory.name}")
+    return reference, sha
 
 
 def encode_args(

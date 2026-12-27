@@ -62,11 +62,6 @@ def _matches_clip(trial: Row, video: Row, ffprobe: str) -> bool:
     )
 
 
-def _version(path: Path) -> tuple[int, int, int]:
-    stat = path.stat()
-    return stat.st_ino, stat.st_size, stat.st_mtime_ns
-
-
 def _scene(
     root: Path, result: Row, purpose: str
 ) -> tuple[Row, list[Row], str, dict[Path, tuple[int, int, int]]]:
@@ -82,7 +77,7 @@ def _scene(
     ):
         raise ValueError(_MISSING)
     reference = safe(root / sample["id"] / "reference.mkv", root)
-    files = {p: _version(p) for p in (reference, reference.with_suffix(".json"))}
+    files = {p: core.file_version(p) for p in (reference, reference.with_suffix(".json"))}
     ref_sha = core.reference_sha(reference)
     if not ref_sha:
         raise ValueError(_MISSING)
@@ -92,7 +87,7 @@ def _scene(
         trial = next(t for t in row["trials"] if t["sample"] == sample["id"])
         encoder = row["encoder"]
         path = safe(Path(trial["output"]), root)
-        version = _version(path)
+        version = core.file_version(path)
         if (
             trial.get("sha256") in seen
             or trial.get("scoring_backend") not in (None, "libvmaf", "libvmaf_cuda")
@@ -288,7 +283,7 @@ class BlindComparison:
         def check_current() -> None:
             if (
                 _history(path, scope, gaps) != counts
-                or any(_version(p) != version for p, version in files.items())
+                or any(core.file_version(p) != version for p, version in files.items())
                 or results.read_bytes() != snapshot
                 or lock.exists()
             ):

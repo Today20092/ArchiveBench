@@ -2021,7 +2021,7 @@ def run_progressive(
                     src_path, float(sample["start"]), float(sample["seconds"]), ffprobe
                 )
                 ref_dir = output / sample_id
-                ref_path = core.sample_reference(
+                ref_path, ref_sha = core.sample_reference_with_sha(
                     ref_dir,
                     src_path,
                     float(sample["start"]),
@@ -2029,9 +2029,6 @@ def run_progressive(
                     ffmpeg,
                     max(1.0, work_end - time.monotonic()),
                 )
-                ref_sha = core.reference_sha(ref_path)
-                if ref_sha is None:
-                    raise ValueError(f"Reference verification failed for {sample_id}")
                 contexts[sample_id] = video
                 references[sample_id] = (ref_path, ref_sha)
                 if not any(s["id"] == sample_id for s in result["samples"]):
@@ -2527,7 +2524,7 @@ def run_progressive(
                             vvideo = core.inspect_source(
                                 vpath, float(section["start"]), float(section["seconds"]), ffprobe
                             )
-                            vref = core.sample_reference(
+                            vref, vref_sha = core.sample_reference_with_sha(
                                 vref_dir,
                                 vpath,
                                 float(section["start"]),
@@ -2545,9 +2542,6 @@ def run_progressive(
                                 }
                             )
                             break
-                        vref_sha = core.reference_sha(vref)
-                        if vref_sha is None:
-                            continue
                         val_refs[vid] = (vref, vref_sha, vvideo, section)
                         if not any(s["id"] == vid for s in result["samples"]):
                             result["samples"].append(
