@@ -210,19 +210,24 @@ def inspect_source(path: Path, start: float, seconds: float, ffprobe: str) -> di
 
 def color_args(video: dict[str, Any], codec: str | None = None) -> list[str]:
     args: list[str] = []
+    signal_rec709 = codec in ("h264", "hevc") and all(
+        video.get(key) == "bt709" for key in ("color_primaries", "color_transfer", "color_space")
+    )
     for key, flag in [
         ("color_range", "-color_range"),
         ("color_space", "-colorspace"),
         ("color_transfer", "-color_trc"),
         ("color_primaries", "-color_primaries"),
     ]:
+        # Requesting an output matrix can make FFmpeg convert untagged decoded
+        # frames, even with a lossless encoder. Signal it after encoding instead.
+        if signal_rec709 and key == "color_space":
+            continue
         if video.get(key) not in (None, "unknown", "unspecified"):
             args.extend([flag, video[key]])
     # If only the container signals Rec.709, decoded frames can lack primaries
     # and transfer. Carry the explicit declaration into the coded video too.
-    if codec in ("h264", "hevc") and all(
-        video.get(key) == "bt709" for key in ("color_primaries", "color_transfer", "color_space")
-    ):
+    if signal_rec709:
         args.extend(
             [
                 "-bsf:v:0",

@@ -495,6 +495,7 @@ def test_preflight_probe_runs_the_archive_command_cut_short():
         "ffmpeg", Path("in.mov"), 0, 1, Path("test.mkv"), "hevc_nvenc", 31, "yuv420p10le", video
     )
     for command in (sample, short, full):
+        assert "-colorspace" not in command
         assert command[command.index("-bsf:v:0") + 1] == (
             "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"
         )
