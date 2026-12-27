@@ -2290,6 +2290,7 @@ def run_progressive(
                         preferred=preferred,
                         first_pass=first_pass,
                     )
+                    timing["search_finished_seconds"] = time.monotonic() - started
                 # Single-goal search replaces the four-goal exploration phases only.
                 first_sample = None
                 active_sample_ids = []

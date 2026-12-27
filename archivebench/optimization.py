@@ -504,6 +504,70 @@ def _domains(rows: list[Row], preferences: Row, reason: str) -> Row:
     }
 
 
+def _search_payback(result: Row, candidates: list[Row], selected: Row | None) -> Row | None:
+    """Compare a fresh-checked Fastest choice with the first complete tuning pass."""
+    decision = result.get("discovery", {})
+    if not selected or result.get("status") != "completed" or not decision.get("frozen"):
+        return None
+    timing = result.get("session_timing", {})
+    # A replay can have an almost free search but historical encode durations.
+    if timing.get("trial_counts") != {"miss": len(result.get("trials", []))}:
+        return None
+    start = timing.get("first_provisional_seconds")
+    end = timing.get("search_finished_seconds")
+    pack = timing.get("pack_seconds")
+    fresh = timing.get("validation_seconds")
+    if not all(_finite(t) and t >= 0 for t in (start, pack, fresh)):
+        return None
+    includes_pack = "search_finished_seconds" not in timing
+    if includes_pack:
+        end = pack - fresh
+    if not _finite(end) or not 0 < start <= end <= pack - fresh:
+        return None
+
+    def measured(attempt: Row) -> Row | None:
+        for row in candidates:
+            if not all(row[k] == attempt.get(k) for k in ("encoder", "effort", "quality")):
+                continue
+            if (
+                row["evidence_status"] not in ("provisional", "validated")
+                or any(t.get("subsample", 1) != 1 for t in row["trials"])
+                or attempt.get("scores") != {t["sample"]: t["vmaf"] for t in row["trials"]}
+                or attempt.get("bytes") != row["bytes"]
+                or not _finite(attempt.get("encode_seconds"))
+                or not math.isclose(attempt["encode_seconds"], row["encode_seconds"])
+            ):
+                return None
+            return row
+        return None
+
+    passed = [a for a in decision.get("attempts", []) if a.get("status") == "passed tuning"]
+    winner = decision["winner"]
+    if not passed or winner not in passed:
+        return None
+    first, final = measured(passed[0]), measured(winner)
+    if not first or not final or _key(final) != _key(selected):
+        return None
+    limit = result["config"].get("max_gib_hour")
+    if limit is not None and first["bytes"] * 3600 / first["sample_seconds"] / _GIB > limit:
+        return None
+    margin = (first["encode_seconds"] - final["encode_seconds"]) / first["sample_seconds"]
+    if margin < 0 or not math.isfinite(margin * 3600):
+        return None
+    cost = end - start
+    break_even = cost / margin if margin else None
+    if break_even is not None and not math.isfinite(break_even):
+        return None
+    return {
+        "first": _point(first),
+        "winner": _point(final),
+        "extra_search_seconds": cost,
+        "includes_pack": includes_pack,
+        "seconds_saved_per_hour": 3600 * margin,
+        "break_even_source_seconds": break_even,
+    }
+
+
 def analyze(
     result: Row,
     *,
@@ -553,17 +617,19 @@ def analyze(
         groups["legacy"] = []
     variants = {}
     scoring_notes = {}
+    payback = None
     for variant, rows in groups.items():
         if not isinstance(variant, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", variant):
             raise ValueError("Invalid format id")
         matched, scoring_notes[variant] = matched_scoring(rows, config)
-        eligible = _eligible(matched, floor)
+        candidates = _eligible(matched, floor)
+        eligible = candidates
         reason = "No complete tuning measurements meet the quality floor."
         if frozen:
             reason = "The frozen setting is missing, incomplete or below the quality floor."
             eligible = [
                 r
-                for r in eligible
+                for r in candidates
                 if winner
                 and variant == winner.get("variant", variant)
                 and all(r[k] == winner.get(k) for k in ("encoder", "effort", "quality"))
@@ -578,6 +644,9 @@ def analyze(
             eligible = [r for r in eligible if r["gib_per_source_hour"] <= size_limit]
             reason = "No setting meets the run's GiB per source hour limit."
         variants[variant] = _domains(eligible, preferences, reason)
+        if config.get("goal") == "fastest" and len(groups) == 1:
+            selected = variants[variant]["validated"]["choices"]["personal"]
+            payback = _search_payback(result, candidates, selected)
     return {
         "quality_floor": floor,
         "max_gib_hour": size_limit,
@@ -594,6 +663,7 @@ def analyze(
         "frozen": frozen,
         "variants": variants,
         "scoring_notes": scoring_notes,
+        "search_payback": payback,
         "uncertainty": {
             "method": "Paired median change across sources, exact two-sided sign intervals (at least 95%).",
             "units": "Weakest tuning VMAF within each source, encoding hours and video GiB per source hour.",
@@ -609,6 +679,23 @@ def describe(analysis: Row) -> str:
         lines.append(f"Run limit {analysis['max_gib_hour']:g} GiB per source hour.")
     if analysis["frozen"]:
         lines.append("Only the frozen selection can qualify.")
+    if payoff := analysis.get("search_payback"):
+        first, final = payoff["first"], payoff["winner"]
+        inclusion = " including pack assembly" if payoff["includes_pack"] else ""
+        lines.append(
+            f"After the first tuning pass ({_name(first)}, VMAF {first['vmaf']:.3f}), "
+            f"testing took {payoff['extra_search_seconds']:.3g} more seconds{inclusion}, "
+            f"excluding fresh checks. The validated choice was {_name(final)} "
+            f"(tuning VMAF {final['vmaf']:.3f})."
+        )
+        if payoff["break_even_source_seconds"] is None:
+            lines.append("No measured encoding time gain over the first tuning pass.")
+        else:
+            lines.append(
+                f"Projected saving on similar footage is {payoff['seconds_saved_per_hour'] / 60:.3g} "
+                f"min per source hour. Break-even at {payoff['break_even_source_seconds'] / 60:.3g} "
+                "min of footage. The baseline is tuning only. One timing can be noisy."
+            )
     for variant, domains in analysis["variants"].items():
         if note := analysis.get("scoring_notes", {}).get(variant):
             lines.append(f"{variant} · {note}")
