@@ -177,9 +177,16 @@ def _snapshot(root: Path) -> tuple[PurePath, dict]:
 
 
 def _check(
-    data: dict, root: Path, bundle: Path, sums: dict[str, list[str]] | None = None
+    data: dict,
+    root: Path,
+    bundle: Path,
+    sums: dict[str, list[str]] | None = None,
+    unreadable: bool = False,
 ) -> dict[str, Any]:
-    """Check every listed file. `sums` collects SHA-256 list lines of the matching ones."""
+    """Check every listed file. `sums` collects SHA-256 list lines of the matching ones.
+
+    With `unreadable`, a file that the system cannot read is "unknown" instead of an error.
+    """
     results = []
     duplicates = []
     originals = set()
@@ -206,24 +213,32 @@ def _check(
                 raise ValueError("Duplicate inventory path")
             seen.add(name)
             expected = check_hash(row["hash"])
-            found = _find(folder, name, taken)
-            path = safe(folder / (found or name), folder)
-            status = "missing"
-            if found and path.is_file():
-                taken.add(found)
-                also = None
-                if sums is not None and expected.startswith("blake3:"):
-                    also = hashlib.sha256()
-                actual = file_hash(path, expected, also)
-                status = "match" if actual == expected else "changed"
-                if sums is not None and status == "match":
-                    value = also.hexdigest() if also else actual
-                    sums.setdefault(group, []).append(f"{value}  {found}\n")
-                # shortcut: equal files hashed with different algorithms are not reported as
-                # duplicates; hash both ways if a mixed archive ever needs that.
-                if actual in hashes:
-                    duplicates.append({"group": group, "first": hashes[actual], "duplicate": name})
-                hashes.setdefault(actual, name)
+            found = None
+            try:
+                found = _find(folder, name, taken)
+                path = safe(folder / (found or name), folder)
+                status = "missing"
+                if found and path.is_file():
+                    taken.add(found)
+                    also = None
+                    if sums is not None and expected.startswith("blake3:"):
+                        also = hashlib.sha256()
+                    actual = file_hash(path, expected, also)
+                    status = "match" if actual == expected else "changed"
+                    if sums is not None and status == "match":
+                        value = also.hexdigest() if also else actual
+                        sums.setdefault(group, []).append(f"{value}  {found}\n")
+                    # shortcut: equal files hashed with different algorithms are not reported as
+                    # duplicates; hash both ways if a mixed archive ever needs that.
+                    if actual in hashes:
+                        duplicates.append(
+                            {"group": group, "first": hashes[actual], "duplicate": name}
+                        )
+                    hashes.setdefault(actual, name)
+            except OSError:
+                if not unreadable:
+                    raise
+                status = "unknown"
             results.append({"group": group, "output": name, "status": status})
             if found not in (None, name):
                 results[-1]["found_as"] = found
@@ -231,6 +246,7 @@ def _check(
     matched = (
         not counts["missing"]
         and not counts["changed"]
+        and not counts["unknown"]
         and counts["match"] > len(data["companions"])
     )
     return {

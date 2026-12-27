@@ -1181,6 +1181,26 @@ def export(scopes: list[str] | None) -> dict[str, Any]:
     return {"type": "archivebench-evidence", "version": SCHEMA_VERSION, "scopes": exported}
 
 
+def build_identity(tools: dict[str, Any]) -> str | None:
+    """The build a run with these `programs.toolchain()` facts would record; None if unproven."""
+    return _tools(tools)[1]
+
+
+def usable_documents(scope: str) -> list[Row]:
+    """One scope's documents with their observations and corrections, without any document that
+    shares evidence with something forgotten since its import."""
+    with _transaction(_existing()) as db:
+        _require_list(db)
+        gone = _forgotten().get(_salt(db).hex(), {})
+        digest = _scope_key_digest(db, scope)
+        found = []
+        for document in _documents(db, _scope_id(db, scope)):
+            marks = db.execute("SELECT digest FROM mark WHERE document_id = ?", (document["id"],))
+            if not any(mark["digest"] in gone for mark in marks):
+                found.append(_with_observations(db, document, digest))
+        return found
+
+
 # --- Corrections.
 
 

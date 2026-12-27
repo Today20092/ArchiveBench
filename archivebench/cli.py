@@ -33,7 +33,8 @@ from .contents import contents_text, preview_contents, shorten
 from .copies import copies_text, find_copies
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
-from . import problems
+from . import clients, health, problems
+from . import overview as archive_overview
 from . import recovery as archive_recovery
 from .hardware_limits import check_capability, LAYOUTS
 from . import optimization, worth
@@ -269,6 +270,7 @@ EXAMPLES = {
     "recovery": "archivebench --json recovery history D:/Recovery",
     "acceptance": "archivebench acceptance inspect --output E:/Archive",
     "problem": "archivebench --json problem list --output E:/Archive",
+    "overview": "archivebench overview E:/Archive F:/Backup --redact",
     "matrix": "archivebench --json matrix D:/Footage/clip.mov",
     "scenes": "archivebench --json scenes D:/Footage/clip.mov --count 3",
     "bench": "archivebench --json bench D:/Footage/clip.mov --output runs/scout --depth scout",
@@ -278,6 +280,8 @@ EXAMPLES = {
     "workspace": "archivebench --json workspace init D:/ArchiveWorkspace",
     "ownership": "archivebench --json ownership ownership.json",
     "evidence": 'archivebench --json evidence import runs/scout --scope "Client A"',
+    "client": "archivebench --json client check project-job.json --rules client-a.json",
+    "suggest": 'archivebench --json suggest clip.mov --scope "Client A" --goal smallest',
     "defects": "archivebench --json defects clip.mov encode.mkv --start 12 --seconds 10",
     "look": "archivebench --json look clip.mov encode.mkv --lut my.cube --lut-kind look",
     "ui": "archivebench ui --run runs/scout",
@@ -953,6 +957,27 @@ def build_parser() -> argparse.ArgumentParser:
     check = actions.add_parser("check", help="Check inventoried files on this or another drive")
     check.add_argument("bundle", type=Path, help="Existing recovery folder")
     check.add_argument("archive", type=Path, help="Current root of the archived files")
+    state = actions.add_parser(
+        "health", help="Show what is verified now and earlier; writes only with --record"
+    )
+    state.add_argument("bundle", type=Path, help="Existing recovery folder")
+    state.add_argument("archive", type=Path, help="Current root of the archived files")
+    state.add_argument(
+        "--record", action="store_true", help="Add a dated record to the recovery folder"
+    )
+    state.add_argument("--next-review", metavar="YYYY-MM-DD", help="With --record: check again by")
+    rehearsal = actions.add_parser(
+        "rehearse", help="Copy chosen files to a new folder and check their hashes there"
+    )
+    rehearsal.add_argument("bundle", type=Path, help="Existing recovery folder")
+    rehearsal.add_argument("archive", type=Path, help="Current root of the archived files")
+    rehearsal.add_argument("target", type=Path, help="New or empty folder")
+    rehearsal.add_argument(
+        "--file",
+        action="append",
+        required=True,
+        help="Original's name as inventoried, or companions/NAME; repeatable",
+    )
     history = actions.add_parser(
         "history", help="Search recovery folders directly under a directory"
     )
@@ -993,6 +1018,18 @@ def build_parser() -> argparse.ArgumentParser:
         commands.add_parser(
             "problem", help="Report a problem with an archived clip; changes nothing else"
         )
+    )
+    clients.add_arguments(
+        commands.add_parser(
+            "client", help="Check a plan against one client's rules, or preview what to share"
+        )
+    )
+    totals = commands.add_parser(
+        "overview", help="Add up the archive folders you name, from their saved records (read-only)"
+    )
+    totals.add_argument("folders", type=Path, nargs="+", help="Archive folders")
+    totals.add_argument(
+        "--redact", action="store_true", help="Leave out paths, file names and notes"
     )
     matrix = commands.add_parser(
         "matrix",
@@ -1215,6 +1252,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compare keeping, adding a viewing copy and replacing originals from your own assumptions (read-only)",
     )
     ownership.add_argument("assumptions", type=Path, help="JSON file of your own assumptions")
+    add_suggest_parser(commands)
     evidence = commands.add_parser(
         "evidence",
         help="Keep a private index of saved runs and archive jobs, per client or project",
@@ -1357,6 +1395,28 @@ def build_parser() -> argparse.ArgumentParser:
             "--json", action="store_true", default=argparse.SUPPRESS, help="Machine output"
         )
     return parser
+
+
+def add_suggest_parser(commands: Any) -> None:
+    summary = "Order one client's past settings as fresh tests for a clip and a goal (read-only)"
+    action = commands.add_parser("suggest", help=summary, description=summary)
+    action.add_argument("clip", type=Path, help="Video clip to test next")
+    action.add_argument("--scope", required=True, help="Client or project whose evidence to use")
+    action.add_argument(
+        "--goal", required=True, choices=("smallest", "fastest"), help="What to order by"
+    )
+    action.add_argument("--floor", type=float, default=93, help="Minimum VMAF (default 93)")
+    action.add_argument("--preset", type=Path, help="Your own saved preset; it is listed first")
+    action.add_argument("--as-of", help="Ignore evidence imported after this ISO time")
+    action.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable")
+    action.add_argument("--ffprobe", default="ffprobe", help="ffprobe executable")
+
+
+def run_suggest(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
+    from .suggest import suggest
+
+    names = ("goal", "floor", "preset", "as_of", "ffmpeg", "ffprobe")
+    emit(suggest(args.clip, args.scope, **{name: getattr(args, name) for name in names}))
 
 
 def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
@@ -1503,6 +1563,10 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 )
             elif args.operation == "check":
                 result = archive_recovery.recheck(args.bundle, args.archive)
+            elif args.operation == "health":
+                result = health.check(args.bundle, args.archive, args.record, args.next_review)
+            elif args.operation == "rehearse":
+                result = health.rehearse(args.bundle, args.archive, args.target, args.file)
             else:
                 result = archive_recovery.history(args.directory, args.search)
             emit(result)
@@ -1526,6 +1590,19 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             emit(value)
         elif args.command == "problem":
             emit(problems.run_command(args))
+        elif args.command == "client":
+            value = clients.run_command(args)
+            emit(value)
+            if value.get("ok") is False:
+                raise SystemExit(1)
+        elif args.command == "overview":
+            report = archive_overview.overview(args.folders)
+            if args.redact:
+                report = archive_overview.redacted(report)
+            if args.json:
+                emit(report)
+            else:
+                print(archive_overview.overview_text(report))
         elif args.command == "plan":
             config = json.loads(args.config.read_text(encoding="utf-8"))
             validate_config(config)
@@ -2578,6 +2655,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 print(format_text(result))
         elif args.command == "evidence":
             run_evidence(args, emit)
+        elif args.command == "suggest":
+            run_suggest(args, emit)
         elif args.command == "ui":
             from .ui import serve_ui
 
