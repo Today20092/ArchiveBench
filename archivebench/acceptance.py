@@ -9,8 +9,10 @@ from .archive import (
     MINIMUM_SAVING,
     manifest_owned,
     meets_minimum_saving,
+    named,
     read_manifest,
     safe,
+    shares_file,
     verify_archive,
 )
 from .core import fingerprint, probe, save
@@ -53,7 +55,7 @@ def preservation_gaps(
 def inspect_acceptance(
     output_root: Path, ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe"
 ) -> dict[str, Any]:
-    from .jobs import validate_job
+    from .jobs import exceptions_by_file, validate_job
 
     root = safe(output_root)
     manifest = read_manifest(root)
@@ -73,8 +75,12 @@ def inspect_acceptance(
         or source_root.is_relative_to(root)
     ):
         raise ValueError("Invalid acceptance roots/manifest or settings differ from saved job")
-    exceptions = {item["path"].casefold(): item for item in job["exceptions"]}
+    chosen = manifest.get("selected_sources", [r["source"] for r in manifest["records"]])
+    exceptions = exceptions_by_file(
+        job, [Path(value).relative_to(source_root).as_posix() for value in chosen]
+    )
     mapping, seen, gaps = [], set(), []
+    outputs: dict[str, list[Path]] = {}
     for record in manifest["records"]:
         if record["status"] != "verified":
             continue
@@ -83,15 +89,18 @@ def inspect_acceptance(
         relative = source.relative_to(source_root).as_posix()
         if "selected_files" in job and relative not in job["selected_files"]:
             raise ValueError("Record is outside the saved file selection")
-        exception = exceptions.get(relative.casefold(), {})
+        exception = exceptions.get(relative, {})
         settings = resolve_settings(exception.get("preset", job["preset"]))
         if exception.get("action") == "keep-original" or record.get("settings") != settings:
             raise ValueError("Record settings differ from saved job/exception")
-        if relative.casefold() in seen or output != root / (relative + suffix(settings)):
+        if relative in seen or output != root / (relative + suffix(settings)):
             raise ValueError("Duplicate record or mapping mismatch")
-        seen.add(relative.casefold())
+        seen.add(relative)
         if not (matches(source, record["source_hash"]) and matches(output, record["output_hash"])):
             raise ValueError("Source/output changed; acceptance invalid")
+        # A disk that ignores letter case opens a renamed file, or one file for two records.
+        if not named(Path(record["source"]), source_root) or shares_file(output, relative, outputs):
+            raise ValueError("File name differs from its record; acceptance invalid")
         if not meets_minimum_saving(
             source.stat().st_size,
             output.stat().st_size,
