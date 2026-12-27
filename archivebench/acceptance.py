@@ -52,6 +52,65 @@ def preservation_gaps(
     return gaps
 
 
+def _row(source: str, output: str, record: dict, settings: dict) -> dict[str, Any]:
+    """One entry of the mapping that an acceptance is bound to."""
+    return {
+        "source": source,
+        "output": output,
+        "source_hash": record["source_hash"],
+        "output_hash": record["output_hash"],
+        "settings": settings,
+        "retained_requirements": retention(settings),
+    }
+
+
+def _accepts(decisions: dict, binding: str) -> bool:
+    """Whether the recorded decisions accept exactly the files that `binding` names."""
+
+    def current_acceptance(kind):
+        record = decisions.get(kind)
+        return (
+            isinstance(record, dict)
+            and record.get("binding") == binding
+            and record.get("decision") == "accept"
+            and not record.get("unmet_requirements")
+        )
+
+    return (
+        all(current_acceptance(kind) for kind in ("visual", "editor"))
+        or (
+            current_acceptance("quality-tradeoff")
+            and all(
+                not isinstance(decisions.get(kind), dict)
+                or decisions[kind].get("binding") != binding
+                or decisions[kind].get("decision") != "reject"
+                or decisions["quality-tradeoff"].get("recorded_at", "")
+                > decisions[kind].get("recorded_at", "")
+                for kind in ("visual", "editor")
+            )
+        )
+    ) and not any(
+        isinstance(record, dict)
+        and record.get("binding") == binding
+        and record.get("unmet_requirements")
+        for record in decisions.values()
+    )
+
+
+def saved_acceptance(manifest: dict[str, Any]) -> set[str]:
+    """Recorded sources of the verified copies that the saved decisions still cover.
+
+    From records alone, for reports: cleanup still needs `inspect_acceptance`, which checks files.
+    """
+    verified = [r for r in manifest["records"] if r["status"] == "verified"]
+    if "job" not in manifest or not verified:
+        return set()
+    mapping = [_row(r["source"], r["output"], r, r["settings"]) for r in verified]
+    binding = fingerprint({"job": manifest["job"], "mapping": mapping})
+    decisions = manifest.get("replacement_acceptance", {})
+    return {r["source"] for r in verified} if _accepts(decisions, binding) else set()
+
+
 def inspect_acceptance(
     output_root: Path, ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe"
 ) -> dict[str, Any]:
@@ -109,56 +168,19 @@ def inspect_acceptance(
             raise ValueError("Insufficient actual savings")
         verify_archive(output, source, settings, ffmpeg, ffprobe)
         gaps.extend(preservation_gaps(source, probe(source, ffprobe), settings))
-        mapping.append(
-            {
-                "source": str(source),
-                "output": str(output),
-                "source_hash": record["source_hash"],
-                "output_hash": record["output_hash"],
-                "settings": settings,
-                "retained_requirements": retention(settings),
-            }
-        )
+        mapping.append(_row(str(source), str(output), record, settings))
     binding = fingerprint({"job": job, "mapping": mapping})
     from .clients import deletion_refusal
 
     refusal = deletion_refusal(root, manifest)
     decisions = manifest.get("replacement_acceptance", {})
 
-    def current_acceptance(kind):
-        record = decisions.get(kind)
-        return (
-            isinstance(record, dict)
-            and record.get("binding") == binding
-            and record.get("decision") == "accept"
-            and not record.get("unmet_requirements")
-        )
-
-    accepted = (
-        all(current_acceptance(kind) for kind in ("visual", "editor"))
-        or (
-            current_acceptance("quality-tradeoff")
-            and all(
-                not isinstance(decisions.get(kind), dict)
-                or decisions[kind].get("binding") != binding
-                or decisions[kind].get("decision") != "reject"
-                or decisions["quality-tradeoff"].get("recorded_at", "")
-                > decisions[kind].get("recorded_at", "")
-                for kind in ("visual", "editor")
-            )
-        )
-    ) and not any(
-        isinstance(record, dict)
-        and record.get("binding") == binding
-        and record.get("unmet_requirements")
-        for record in decisions.values()
-    )
     return {
         "binding": binding,
         "mapping": mapping,
         "gaps": gaps,
         "attestations": decisions,
-        "eligible": mapping if accepted and not gaps and not refusal else [],
+        "eligible": mapping if _accepts(decisions, binding) and not gaps and not refusal else [],
         **({"client_rule": refusal} if refusal else {}),
         "caveat": "Quality-tradeoff acceptance does not claim visual/editor inspection. "
         "Unknown proprietary metadata and sidecar requirements must be reported as unmet.",
