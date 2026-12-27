@@ -9,10 +9,14 @@ from subprocess import CompletedProcess
 
 import pytest
 
-from archivebench import cli, core, fixed, programs, progressive
+from archivebench import cli, core, fixed, hardware, programs, progressive
 
 VERSION = "ffmpeg version 8.1.2-full Copyright\nbuilt with gcc\nconfiguration: --enable-libvmaf"
-PROGRAM = b"MZ\0configuration:\0--enable-libvmaf\0%s version 8.1.2-full\0"
+TEXT = b"configuration:\0--enable-libvmaf\0%s version 8.1.2-full\0"
+# The start of a Windows program: at byte 60, the position of its PE header.
+WINDOWS = b"MZ".ljust(60, b"\0") + (64).to_bytes(4, "little") + b"PE\0\0"
+PROGRAM = WINDOWS + TEXT
+SCOOP = WINDOWS + b"the same shim.exe for every program: Cannot open shim file for read.\n"
 SHIMGEN = "--shimgen-noop".encode("utf-16-le")
 NOTE = (
     "[shim]: Set up Shim to run with the following parameters:\n"
@@ -30,12 +34,12 @@ def write(path, content):
 
 def chocolatey(path, target, added=""):
     write(path.with_suffix(".note"), NOTE.format(target=target, added=added))
-    return write(path, b"MZ launcher" + SHIMGEN)
+    return write(path, WINDOWS + SHIMGEN)
 
 
 def scoop(path, target, more=""):
     write(path.with_suffix(".shim"), f'path = "{target}"\r\n{more}')
-    return write(path, b"MZ the same shim.exe for every program")
+    return write(path, SCOOP)
 
 
 def link(path, target):
@@ -113,7 +117,17 @@ UNKNOWN = {
         path, write(path.with_name("old.bin"), PROGRAM.replace(b"8.1.2", b"8.1.1"))
     ),
     "starts itself": lambda path, target: scoop(path, path),
-    "unrecognized": lambda path, target: write(path, b"MZ some other launcher"),
+    "unrecognized": lambda path, target: write(path, WINDOWS + b"some other launcher"),
+    "not a program": lambda path, target: write(path, b"MZ" + TEXT),
+    "old Scoop note beside a launcher": lambda path, target: write(
+        scoop(path, target), WINDOWS + b"some other launcher"
+    ),
+    "old Scoop note beside a script": lambda path, target: write(
+        scoop(path, target), '#!/bin/sh\nexport A=1\nexec /opt/ffmpeg "$@"\n'
+    ),
+    "script with FFmpeg's text": lambda path, target: write(
+        path, b"#!/bin/sh\n# " + TEXT.replace(b"\0", b" ") + b'\nexec $REAL_FFMPEG "$@"\n'
+    ),
     "script sets a variable": lambda path, target: script(
         path, target, 'export LD_LIBRARY_PATH=/x\nexec "{}" "$@"'
     ),
@@ -135,7 +149,7 @@ def test_a_run_from_before_this_rule_keeps_its_record(tmp_path, tools):
     launchers = launch(scoop, tmp_path / "bin", tools)
     old = core.toolchain(*map(str, launchers))
     assert identity(*launchers, recorded=old) == old
-    launchers[0].write_bytes(b"MZ a new shim")
+    launchers[0].write_bytes(SCOOP + b"a new version")
     assert identity(*launchers, recorded=old) != old
     direct = core.toolchain(*map(str, tools))
     assert identity(*tools, recorded=direct) == direct == programs.comparable(identity(*tools))
@@ -209,6 +223,96 @@ def test_an_unfinished_fixed_run_resumes(tmp_path, tools, monkeypatch, started_b
     tools[0].write_bytes(PROGRAM + b"another build")
     changed = resume()
     assert ("Source/toolchain changed" in changed) == new
+
+
+@pytest.mark.parametrize("header", [b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"])
+def test_programs_of_other_systems_are_recognized(tmp_path, tools, header):
+    program = write(tmp_path / "ffmpeg.exe", header + TEXT)
+    assert identity(program, tools[1])["ffmpeg"]["identity_of"] == "program"
+
+
+def test_only_proven_programs_share_scores_between_runs(tmp_path, tools):
+    launcher = write(tmp_path / "bin/ffmpeg.exe", WINDOWS + b"some other launcher")
+    runs = [tmp_path / "a", tmp_path / "b"]
+    proven, unproven = identity(*tools), identity(launcher, tools[1])
+    older = core.toolchain(*map(str, tools))
+    for recorded, shared in ((proven, True), (unproven, False), (older, False)):
+        first, second = (programs.cache_identity(recorded, run) for run in runs)
+        assert (first == second) == shared
+        assert first == programs.cache_identity(recorded, runs[0])
+    # Scores that an older version cached for this very program still match.
+    assert programs.cache_identity(proven, runs[0]) == older
+
+
+def test_an_unfinished_target_run_resumes(tmp_path, tools, monkeypatch):
+    launchers = launch(scoop, tmp_path / "bin", tools)
+    source = write(tmp_path / "clip.mov", b"sample")
+    plan = {
+        "version": 1,
+        "mode": "quick",
+        "profile": "compact",
+        "pixel_format": "source",
+        "budget_minutes": 1,
+        "encoders": ["libx265"],
+        "samples": [{"path": str(source), "start": 0, "seconds": 1}],
+        "ffmpeg": str(launchers[0]),
+        "ffprobe": str(launchers[1]),
+    }
+    config = write(tmp_path / "config.json", json.dumps(plan))
+    folder = tmp_path / "run"
+    video = {"frames": 24, "fps": "24", "duration": 10, "pix_fmt": "yuv420p"}
+    target = {"width": 320, "height": 240, "pix_fmt": "yuv420p"}
+    answer, encoded, scored = core.run, [], []
+
+    def run(args, timeout=120):
+        if args[1] in ("-version", "-filters"):
+            return answer(args)
+        if args[1] == "-encoders":
+            return " V....D libx265 encoder"
+        encoded.append(Path(args[-1]).parent.name)
+        Path(args[-1]).write_bytes(b"encoded")
+
+    def score(*args, **kwargs):
+        if len(scored) == 2:
+            raise KeyboardInterrupt("stopped while tuning")
+        scored.append(Path(args[1]).parent.name)
+        return {"vmaf": 90.0, "vmaf_p5": 90.0, "ssim": 0.99}
+
+    for name, value in {
+        "run": run,
+        "score": score,
+        "machine": lambda *a: {},
+        "inspect_source": lambda *a: video,
+        "output_video": lambda *a: target,
+        "sample_reference": lambda *a: source,
+        "encode_args": lambda *a, **kw: ["ffmpeg", "encode", str(a[4])],
+        "validate_output": lambda *a: None,
+        "preview": lambda *a: "",
+    }.items():
+        monkeypatch.setattr(core, name, value)
+    monkeypatch.setattr(hardware, "inventory", lambda *a: {})
+    monkeypatch.setattr(hardware, "availability", lambda *a, **kw: {"checks": []})
+
+    def saved():
+        return json.loads((folder / "results.json").read_text())
+
+    # Started by an older version, which hashed the launcher.
+    with pytest.raises(KeyboardInterrupt, match="stopped while tuning"):
+        core.benchmark(config, folder)
+    first = saved()
+    assert len(first["trials"]) == len(first["screening"]) == 1
+    assert "identity_of" not in first["tools"]["ffmpeg"]
+    finished = [Path(first[key][0]["output"]).parent.name for key in ("screening", "trials")]
+    encoded.clear()
+    command = ["archivebench", "benchmark", str(config), "--output", str(folder)]
+    monkeypatch.setattr(sys, "argv", command)
+    with pytest.raises((KeyboardInterrupt, SystemExit)):
+        cli.main()
+    progress = json.loads((folder / "progress.json").read_text())
+    assert progress["error"] == "stopped while tuning"
+    again = saved()
+    assert all(again[key] == first[key] for key in ("identity", "tools", "trials", "screening"))
+    assert encoded and not set(encoded) & set(finished)
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")

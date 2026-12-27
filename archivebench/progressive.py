@@ -1404,7 +1404,7 @@ def _measure_trial(
         encoder=encoder,
         effort=effort,
         quality=quality,
-        tools=programs.comparable(result["tools"]),
+        tools=programs.cache_identity(result["tools"], output),
         environment=result["environment"],
     )
 

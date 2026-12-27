@@ -586,7 +586,8 @@ def synthetic_thorough(tmp_path, monkeypatch):
         monkeypatch.setattr(progressive, name, lambda *a, **kw: {})
     for name in ("machine", "preview"):
         monkeypatch.setattr(progressive.core, name, lambda *a: "fixture")
-    tools = {"ffmpeg": {"sha256": "fixture"}}
+    tool = {"sha256": "fixture", "identity_of": "program"}
+    tools = {"ffmpeg": tool, "ffprobe": tool}
     monkeypatch.setattr(progressive.programs, "toolchain", lambda *a: tools)
     monkeypatch.setattr(
         progressive.core, "sample_reference_with_sha", lambda *a: ("fixture", "sha")
@@ -1079,6 +1080,20 @@ def test_incomplete_cached_score_can_be_rebuilt(cached_run, tmp_path):
     assert sorted(t["vmaf"] for t in result["trials"]) == [70, 97]
 
 
+def test_an_unproven_launcher_shares_no_scores_between_runs(cached_run, monkeypatch):
+    run, inputs = cached_run
+    proven = {"sha256": "fixture", "identity_of": "program"}
+    tools = {"ffmpeg": {"sha256": "shim", "identity_of": "launcher"}, "ffprobe": proven}
+    monkeypatch.setattr(progressive.programs, "toolchain", lambda *a: tools)
+    run("quick")
+    first = list(inputs["encodes"])
+    run("quick")
+    assert inputs["encodes"] == first  # One run still reuses its own work.
+    result = run("quick", folder="b")
+    assert inputs["encodes"] == first * 2
+    assert {t["cache_hit"] for t in result["trials"]} == {"miss"}
+
+
 @pytest.mark.parametrize("changed", ["source", "tools", "machine"])
 def test_refinement_checks_run_identity_before_adding_trials(
     cached_run, synthetic_thorough, monkeypatch, tmp_path, changed
@@ -1489,7 +1504,7 @@ def test_bayesian_cli_seeds_from_tuning_only_and_freezes_before_validation(
     prior: dict = dict(
         strategy="progressive",
         environment="fixture",
-        tools={"ffmpeg": {"sha256": "fixture"}},
+        tools=dict.fromkeys(("ffmpeg", "ffprobe"), {"sha256": "fixture"}),
         skipped=[],
         config=dict(
             samples=[{"path": "secret-source"}],

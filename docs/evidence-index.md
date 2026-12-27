@@ -47,7 +47,7 @@ It keeps the facts that such a comparison needs. Each measurement has these iden
 - `source` and `section`: the file and the part of it
 - `setting`, `build` and `machine`
 
-An identity that the record does not prove is `null`. For example, fixed and target-tuned runs do not save which file they used, and an archive record does not name the tool build of each file. A run names its tool build only when its hashes are [proven to be of the real programs](benchmark.md#which-ffmpeg-a-run-used); runs from older versions do not. No record shows whether two files come from the same shoot. Benchmarks and archive jobs identify files with different hashes, so the index cannot match a benchmark clip to an archived file. It also does not check whether reviewed media still matches.
+An identity that the record does not prove is `null`. For example, fixed and target-tuned runs do not save which file they used, and an archive record does not name the tool build of each file. A run names its tool build only when its hashes are [identified as those of programs, not launchers](benchmark.md#which-ffmpeg-a-run-used); runs from older versions do not. No record shows whether two files come from the same shoot. Benchmarks and archive jobs identify files with different hashes, so the index cannot match a benchmark clip to an archived file. It also does not check whether reviewed media still matches.
 
 When a record contradicts itself, the index stores the fact as unknown. A visual review names a trial only if it judged that trial's exact output in the same experiment; otherwise the review stays, without a trial. A file that waits in an archive job shows the settings of its own exception, not the job's default.
 

@@ -120,7 +120,7 @@ WORDS = {
     *"h264 hevc av1 vp9 prores dnxhd mjpeg mpeg2video mpeg4 ffv1".split(),
     *"fixed tune progressive tuning validation capability".split(),
     *"libvmaf libvmaf_cuda xpsnr mov mp4 mkv copy aac none drop preserve reject accept".split(),
-    *"program launcher native browser editor running completed budget_exhausted interrupted failed pending".split(),
+    *"native browser editor running completed budget_exhausted interrupted failed pending".split(),
     *"verified keep_original not_worth_encoding original_deleted finished stopped".split(),
     *"accepted-uncertain historical-scope-matches no-compatible-encodes".split(),
     *"validated incomplete unavailable".split(),
@@ -253,7 +253,9 @@ def _tools(tools: Row) -> tuple[Row, str | None]:
         # The rest of the version text names the packager and lists build paths.
         version = re.match(r"\w+ version n?(\d+(?:\.\d+)+)", str(tool.get("version")), re.ASCII)
         known[name] = {"version": version and version[1], "sha256": _sha(tool.get("sha256"))}
-        known[name]["identity_of"] = _word(tool.get("identity_of"))
+        note = tool.get("identity_of")
+        # Exact, because `_word` drops what follows punctuation, such as "program (unverified)".
+        known[name]["identity_of"] = note if note in ("program", "launcher") else None
     return known, _build(known)
 
 

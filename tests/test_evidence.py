@@ -346,6 +346,7 @@ def test_only_proven_programs_name_a_tool_build(tmp_path, monkeypatch):
 
     assert build("Proven", "program")
     assert build("Launcher", "launcher") is build("Older version", None) is None
+    assert build("Unknown note", "program (unverified)") is None
     # An index that an older version filled stays readable, without its unproven build.
     with closing(sqlite3.connect(evidence.index_path())) as db, db:
         db.execute("UPDATE observation SET build = ?", ("0" * 64,))

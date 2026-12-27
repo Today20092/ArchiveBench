@@ -85,13 +85,13 @@ Before resuming or measuring another point in a pack, ArchiveBench checks the re
 
 ### Which FFmpeg a run used
 
-A run records the version text and SHA-256 of `ffmpeg` and `ffprobe`. Chocolatey and Scoop put a small launcher on PATH, and Linux systems can use a wrapper script. ArchiveBench looks behind these and hashes the real program, so a launcher and a direct path to the same program count as the same tool. Symbolic links, which winget and most Linux systems use, need no extra step.
+A run records the version text and SHA-256 of `ffmpeg` and `ffprobe`. Chocolatey and Scoop put a small launcher on PATH, and Linux systems can use a wrapper script. ArchiveBench looks behind these when it recognizes them, and hashes the real program, so a launcher and a direct path to the same program count as the same tool. Symbolic links, which winget and most Linux systems use, need no extra step.
 
 In `results.json`, each tool says what its hash is of:
 
-- `"identity_of": "program"`: the file contains the version and build options it reported, so it is FFmpeg itself.
-- `"identity_of": "launcher"`: the real program was not found. This happens when the launcher adds arguments, sets variables or is of an unknown kind. A new FFmpeg build with the same version text then goes unnoticed. To avoid that, set the `ffmpeg` and `ffprobe` fields of the config, or PATH, to the real programs.
-- No `identity_of`: an older version made the run, and its hash can be of a launcher. The run can still resume, and keeps that record and the older check.
+- `"identity_of": "program"`: the hash is of a compiled program that contains the version and build options it printed. FFmpeg has them built in, and the known launchers do not. This is strong evidence, not proof: a compiled launcher that also contains that text would pass.
+- `"identity_of": "launcher"`: the real program was not found. This happens when the launcher adds arguments, sets variables or is of an unknown kind. A new FFmpeg build with the same version text then goes unnoticed within that run, so its scores are never reused in another run. To avoid that, set the `ffmpeg` and `ffprobe` fields of the config, or PATH, to the real programs.
+- No `identity_of`: an older version made the run, and its hash can be of a launcher. The run can still resume, and keeps that record and the older check. It does not share cached scores with other runs.
 
 A run started through a launcher in an older version cannot guide a new run with `--prior-run`, and its cached scores are not reused. The machine facts still name the launched file, so do not switch between a launcher and a direct path within one run. The hash covers the program file only, not shared FFmpeg libraries that a Linux distribution installs separately.
 

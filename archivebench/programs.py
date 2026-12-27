@@ -22,29 +22,42 @@ launched_toolchain = core.toolchain
 # A shell script that only passes its arguments on. One that sets variables or adds arguments
 # runs the program differently, so it is not the same tool.
 PASS_ON = re.compile(r"""(?:exec\s+)?(?:'(/[^']+)'|"(/[^"$`\\]+)"|(/[\w@%+=:,./-]+))\s+"\$@";?""")
+# ELF, then Mach-O: 32-bit, 64-bit and universal, in both byte orders.
+UNIX_PROGRAMS = {
+    bytes.fromhex(magic)
+    for magic in "7f454c46 cefaedfe cffaedfe feedface feedfacf cafebabe cafebabf".split()
+}
+# Text inside each shim.exe that Scoop ships: 71 and kiennq, then scoopcs.
+SCOOP_SHIMS = (
+    b"Cannot open shim file for read.",
+    b"Scoop helper program for shimming executables.",
+)
+
+
+def _native(data: bytes | mmap.mmap) -> bool:
+    """Whether this is a compiled program for Windows, Linux or macOS, not a script or text."""
+    header = int.from_bytes(data[60:64], "little")
+    windows = data[:2] == b"MZ" and data[header : header + 4] == b"PE\0\0"
+    return windows or data[:4] in UNIX_PROGRAMS
 
 
 def _printed(path: Path, version: str) -> bool:
-    """Whether this file holds the version and build options it printed; FFmpeg compiles them in."""
+    """Whether this is a compiled program that holds the version and build options it printed.
+
+    FFmpeg compiles them in, and the launchers seen so far do not hold them.
+    """
     release = re.match(r"\S+ version (\S+)", version)
     options = re.search(r"^\s*configuration:[ \t]*(.*?)\s*$", version, re.MULTILINE)
     if not release or not options or not path.stat().st_size:
         return False
     with path.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        return all(
+        return _native(data) and all(
             data.find(text.encode()) >= 0 for text in ("configuration:", release[1], options[1])
         )
 
 
 def _target(path: Path) -> Path | None:
     """The program a launcher says it starts, when it starts it unchanged."""
-    # Scoop: a copy of one shared shim.exe, with the path in a text file beside it.
-    note = path.with_suffix(".shim")
-    if note.is_file():
-        lines = note.read_text(encoding="utf-8-sig").splitlines()
-        fields = [tuple(map(str.strip, line.partition("=")[::2])) for line in lines if line.strip()]
-        # Other fields add arguments or environment variables.
-        return Path(fields[0][1].strip('"')) if [name for name, _ in fields] == ["path"] else None
     # An unrecognized program can be large; launchers are not.
     if path.stat().st_size > 4 * 1024 * 1024:
         return None
@@ -54,6 +67,14 @@ def _target(path: Path) -> Path | None:
         commands = [line for line in lines if line and not line.startswith("#")]
         found = PASS_ON.fullmatch(commands[0]) if len(commands) == 1 else None
         return Path(next(filter(None, found.groups()))) if found else None
+    if not _native(data):
+        return None
+    # Scoop: a copy of one shared shim.exe, with the path in a text file beside it.
+    if any(text in data for text in SCOOP_SHIMS):
+        lines = path.with_suffix(".shim").read_text(encoding="utf-8-sig").splitlines()
+        fields = [tuple(map(str.strip, line.partition("=")[::2])) for line in lines if line.strip()]
+        # Other fields add arguments or environment variables.
+        return Path(fields[0][1].strip('"')) if [name for name, _ in fields] == ["path"] else None
     # Chocolatey: every shim explains itself without starting its program, and then exits with 1.
     if "shimgen-noop".encode("utf-16-le") in data:
         text = capture([str(path), "--shimgen-noop"], 10).stdout
@@ -106,6 +127,14 @@ def comparable(tools: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
         else tool
         for name, tool in tools.items()
     }
+
+
+def cache_identity(tools: dict[str, dict[str, str]], run: Path) -> dict[str, Any]:
+    """The tools a cached score belongs to; without two proven programs, only this run's own."""
+    proven = all(
+        tools.get(name, {}).get("identity_of") == "program" for name in ("ffmpeg", "ffprobe")
+    )
+    return comparable(tools) if proven else {**tools, "run": str(run.resolve())}
 
 
 @contextmanager
