@@ -1743,3 +1743,20 @@ def test_a_changed_or_proxy_source_marks_every_observation_of_it(tmp_path):
     assert again["results"] == {"imported": 1}
     assert stale() == [["source-changed"], ["proxy"], ["source-changed"]]
     assert str(tmp_path).encode() not in evidence.index_path().read_bytes()
+
+
+def test_explained_run_holds_no_private_word_or_file_hash(tmp_path):
+    from archivebench.explain import explain_record
+
+    run = tmp_path / "run"
+    run.mkdir()
+    save(run / "results.json", run_record([trial("one", 2.0), trial("two", 3.0, quality=28)]))
+    told = explain_record(run)
+    text = json.dumps(told["records"])
+    assert "Smith" not in text and sha("one") not in text and sha("card one") not in text
+    [record] = told["records"]
+    [first, second] = [o for o in record["observations"] if o["reference"].startswith("trials/")]
+    # The same section keeps one id, so a reader can still compare settings on it.
+    assert first["section"] == second["section"] and first["setting"] != second["setting"]
+    assert first["facts"]["settings"]["quality"] == {"value": 24, "unit": "encoder quality scale"}
+    assert {"name": "vmaf", "value": 95.5, "unit": "VMAF 0-100"} in first["facts"]["values"]

@@ -188,7 +188,7 @@ ArchiveBench works without an agent. An optional skill teaches an agent to run t
 npx skills add Today20092/ArchiveBench --skill archivebench
 ```
 
-Any other agent can read [`archivebench explain`](docs/agent-explanation.md): one JSON explanation of a saved job or a folder preview, without paths or file names unless you ask for them.
+Any other agent can read [`archivebench explain`](docs/agent-explanation.md): one JSON explanation of a saved job, a folder preview or a finished folder, without paths or file names unless you ask for them.
 
 Then use `$archivebench` in Codex or `/archivebench` in Claude Code. The skill needs Node.js to install. See [skill installation](docs/installation.md#install-the-optional-agent-skill) for one-time use.
 

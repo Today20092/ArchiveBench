@@ -103,6 +103,23 @@ def test_lost_grain_and_a_one_frame_freeze_show_as_lost_change(tmp_path: Path) -
     assert (worst["frame"], worst["source_seconds"], worst["encode"]) == (10, 0.4, 0)
 
 
+@pytest.mark.parametrize("pix", ["yuv420p", "yuv420p10le", "yuvj420p"])
+def test_new_black_and_frozen_frames_are_kept_apart_from_a_fade(tmp_path: Path, pix: str) -> None:
+    # Frames 0-3 are black in the source itself: a fade from black.
+    source = make(tmp_path / "source.mkv", SOURCE + ",fade=in:3:8", pix)
+    same = compare(source, encode(source, "same.mkv", *FFV1))["black_and_frozen"]
+    assert same["black"]["source_frames"] == same["black"]["encode_frames"] > 1
+    assert same["black"]["only_in_encode"] == same["frozen"]["only_in_encode"] == 0
+
+    graph = "split[a][b];[a][b]freezeframes=first=15:last=16:replace=14,"
+    graph += "drawbox=t=fill:c=black:enable='eq(n,20)'"
+    broken = encode(source, "broken.mkv", "-filter_complex", graph, *FFV1)
+    found = compare(source, broken)["black_and_frozen"]
+    assert found["black"]["first_only_in_encode"] == [{"frame": 20, "source_seconds": 0.8}]
+    assert [m["frame"] for m in found["frozen"]["first_only_in_encode"]] == [15, 16]
+    assert found["frozen"]["only_in_encode"] == 2
+
+
 def test_section_of_a_longer_source(tmp_path: Path) -> None:
     source = make(tmp_path / "source.mkv", "testsrc2=s=320x240:r=25:d=3")
     excerpt = source.with_name("excerpt.mkv")

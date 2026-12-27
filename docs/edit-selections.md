@@ -43,7 +43,16 @@ Marks are in a small JSON file that you write, or that an agent writes for you:
 - Only marks with the source `person` follow your rules. Marks from an edit have the source `imported edit` and are suggestions. To use one, change its source to `person`.
 - A file that an unclear clip could mean stays unchanged, even if your rule says something else. To use your rule, fix the clip in the editor and export again, or leave out `--edit`.
 
-The command ends with an `archivebench contents` command that has a `--pick` for each file. Run it to see the result, then create a job as usual. A file without a pick still follows the options you add there, such as `--prefer`. On Windows a command can hold about 32,000 characters, so a few hundred picks may be too many.
+The command ends with an `archivebench contents` command that has a `--pick` for each file. Run it to see the result, then create a job as usual. A file without a pick still follows the options you add there, such as `--prefer`.
+
+When the list is long, the command has `--picks SELECTIONS.json` instead, because Windows limits the length of a command. Save the result first, then run the command with the name of your file:
+
+```powershell
+archivebench --json selections PROJECT --marks marks.json > selections.json
+archivebench contents PROJECT --picks selections.json
+```
+
+`archivebench job create` takes `--picks` too. A saved result works only for the folder it was made for.
 
 To save the marks together with the suggestions, save the `--json` result and pass that file to `--marks` later. A mark for a file that is not there stays in the list, and the result names it.
 
@@ -60,6 +69,18 @@ Each file is then one of these:
 | Unused in this edit | No clip points to it |
 
 **Unused in this edit never means low value.** An export can hold only a part of your work, and a shot can matter for the next film. ArchiveBench never suggests a mark for an unused file.
+
+## Hand a project over
+
+With `--edit`, the result also shows what the edit needs, so that you can check it before you give the project to another editor or archive it:
+
+- **Used parts and handles.** For each used file, the frames that clips use, counted from the start of the file, and the spare frames before and after them. They are unknown when the export leaves out the length or start of the media, or gives them in another frame rate.
+- **Clips outside their file.** A clip asks for frames that its media does not have. Relink it in the editor.
+- **Files beside a clip.** Captions, looks, separate sound and camera metadata in the same folder with the clip's name. Keep them together with the clip.
+- **Look files.** Each LUT that the export names, and whether a file with that name is in the project folder. Editors can leave LUTs out of an export, so an empty list does not prove that the edit has none.
+- **Missing files.** Unresolved clips that are not in the project folder, such as music on another drive. In `--json`, `type` is `audio` for sound files.
+
+`--json` holds the whole list in one file, with your marks. It contains file names and folder paths, so check it before you share it.
 
 ## How a clip finds its file
 
@@ -78,7 +99,11 @@ ArchiveBench compares paths in the edit as text. It never opens them, because an
 
 Drop-frame timecode is counted correctly at 29.97 and 59.94 frames per second. Sound files have no video timecode here, so they need the same path.
 
-Limits: the import does not list LUTs, sidecar files, handles or the exact part of a clip that is used. Speed changes that the editor leaves out of the export cannot be seen. The reader is tested with generated timelines, not yet with a real export from Resolve or Premiere.
+Limits: speed changes that the editor leaves out of the export cannot be seen. The reader is tested with generated timelines, not yet with a real export from Resolve or Premiere.
+
+## Selections from Cutdown
+
+Cutdown can export its selects as OpenTimelineIO. Use that file with `--edit`. ArchiveBench does not read Cutdown's CSV report: the report names each clip without its folder, and two cameras can use the same name.
 
 ## Why OpenTimelineIO
 
@@ -90,4 +115,4 @@ Limits: the import does not list LUTs, sidecar files, handles or the exact part 
 
 FCPXML and OpenTimelineIO give equally good paths. OpenTimelineIO was chosen because editors on Windows can export it, it is plain JSON, and it marks speed changes and offline media by type.
 
-Sources: [OpenTimelineIO file format](https://github.com/AcademySoftwareFoundation/OpenTimelineIO/blob/main/docs/tutorials/otio-serialized-schema.md), [FCPXML asset](https://developer.apple.com/documentation/professional-video-applications/asset), [OTIO in Premiere](https://community.adobe.com/announcements-732/now-released-otio-import-and-export-311699), [OTIO export in Resolve 18.5 and later](https://github.com/AcademySoftwareFoundation/OpenTimelineIO/wiki/AWS-Picchu-Edit-OTIO-Conversion-Notes).
+Sources: [Cutdown exports](https://cutdown.app/help/exporting/), [OpenTimelineIO file format](https://github.com/AcademySoftwareFoundation/OpenTimelineIO/blob/main/docs/tutorials/otio-serialized-schema.md), [FCPXML asset](https://developer.apple.com/documentation/professional-video-applications/asset), [OTIO in Premiere](https://community.adobe.com/announcements-732/now-released-otio-import-and-export-311699), [OTIO export in Resolve 18.5 and later](https://github.com/AcademySoftwareFoundation/OpenTimelineIO/wiki/AWS-Picchu-Edit-OTIO-Conversion-Notes).

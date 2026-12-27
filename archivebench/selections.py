@@ -19,7 +19,17 @@ from urllib.parse import unquote
 
 from .archive import safe
 from .choices import FEWER_PIXELS, KEEP, OPTIONS, SMALLER
-from .contents import BY_TYPE, SHOWN, _in_proxies, _is_proxy_of, _line, _look, _scan
+from .contents import (
+    BY_TYPE,
+    COMPANIONS,
+    SHOWN,
+    TYPES,
+    _in_proxies,
+    _is_proxy_of,
+    _line,
+    _look,
+    _scan,
+)
 from .core import primary, probe
 from .mux import timecode
 
@@ -33,6 +43,7 @@ MARKS = {
 PERSON, IMPORTED = "person", "imported edit"
 USED, UNCLEAR, UNUSED = "used in this edit", "possibly used; unresolved", "unused in this edit"
 MAX_BYTES = 32 * 1024 * 1024
+MAX_PICKS = 8000  # Characters. cmd.exe stops at 8,191.
 RETIME = re.compile(r"time|speed|freeze", re.IGNORECASE)
 
 
@@ -159,6 +170,75 @@ def _schema(item: Any) -> str:
     return str(item.get("OTIO_SCHEMA", "")).partition(".")[0] if isinstance(item, dict) else ""
 
 
+def _look_files(document: Any) -> list[str]:
+    """Every text in the edit that names a LUT or another look file; compared, never opened."""
+    found, waiting = set(), [document]
+    while waiting:
+        item = waiting.pop()
+        if isinstance(item, dict):
+            waiting += item.values()
+        elif isinstance(item, list):
+            waiting += item
+        elif isinstance(item, str) and item.lower().endswith(tuple(TYPES["luts"].split())):
+            found.add(item)
+    return sorted(found)
+
+
+def _part(clip: dict[str, Any]) -> tuple[int, int, int, float] | None:
+    """First frame, end frame and frame count of the media a clip uses, counted from its start.
+
+    None when the edit does not say it in the media's own frame rate.
+    """
+    media, used = clip["media"], clip["range"]
+    if not media or not used:
+        return None
+    if any(not math.isclose(rate, media[2], abs_tol=0.005) for rate in (*used[2:], media[3])):
+        return None
+    start = used[0] - media[0]
+    return start, start + used[1], media[1], media[2]
+
+
+def _parts(found: list[tuple[int, int, int, float] | None]) -> dict[str, Any]:
+    """The parts of one file that the edit uses, and the frames left before and after them."""
+    known = {part for part in found if part}
+    lengths = {part[2:] for part in known}
+    inside = [p for p in known if 0 <= p[0] < p[1] <= p[2]]
+    # Handles are only sure when every clip gave its part and all describe the same media.
+    sure = len(lengths) == 1 and len(inside) == len(known) and None not in found
+    return {
+        "used_frames": sorted({part[:2] for part in inside}),
+        "handles": {
+            "before": min(part[0] for part in known),
+            "after": min(part[2] - part[1] for part in known),
+            "unit": "frames",
+            "frames_per_second": next(iter(lengths))[1],
+        }
+        if sure
+        else None,
+        "clips_without_part": found.count(None),
+        "clips_outside_media": sum(part is not None and part not in inside for part in found),
+    }
+
+
+def _sidecars(file: str, names: dict[str, str]) -> list[str]:
+    """Files beside a clip that carry its name, such as subtitles, looks and camera metadata."""
+    path = Path(file)
+    found = []
+    for name in names:
+        other = Path(name)
+        suffix = other.suffix.lower()
+        # Sony names the sidecar of C0001.MP4 C0001M01.XML.
+        stem = re.sub(r"m\d\d$", "", other.stem.casefold()) if suffix in COMPANIONS else ""
+        if (
+            name != file
+            and other.parent == path.parent
+            and path.stem.casefold() in (other.stem.casefold(), stem)
+            and (suffix in COMPANIONS or BY_TYPE.get(suffix) in ("audio", "subtitles", "luts"))
+        ):
+            found.append(name)
+    return found
+
+
 def _text(item: Any, key: str) -> str:
     value = item.get(key) if isinstance(item, dict) else None
     return value if isinstance(value, str) else ""
@@ -194,8 +274,13 @@ def _clips(document: Any) -> list[dict[str, Any]]:
             retimed = retimed or _retimed(item)
             waiting += [(child, retimed) for child in reversed(children)]
             continue
-        clip = {"name": _text(item, "name"), "target": "", "media": None, "problem": None}
-        clip["generated"] = False
+        clip: dict[str, Any] = {
+            "name": _text(item, "name"),
+            "target": "",
+            "media": None,
+            "problem": None,
+        }
+        clip |= {"generated": False, "range": None}
         found.append(clip)
         if schema != "Clip":
             clip["problem"] = f"ArchiveBench does not know this part of the edit: {schema or '?'}"
@@ -211,6 +296,8 @@ def _clips(document: Any) -> list[dict[str, Any]]:
         clip["target"] = _text(reference, "target_url")
         if kind == "ExternalReference" and clip["target"]:
             clip["media"] = _media_span(references[key].get("available_range"))
+            trim = item.get("source_range")
+            clip["range"] = _media_span(trim) if trim is not None else clip["media"]
         elif not clip["generated"]:
             clip["problem"] = "The clip is offline or names no single media file"
         if sum(_schema(other) == "ExternalReference" for other in references.values()) > 1:
@@ -299,12 +386,13 @@ def preview_selections(
         document, sha256 = _read(edit, "OpenTimelineIO edit")
         clips = _clips(document)
         summary = {"file": edit.name, "sha256": sha256, "format": "OpenTimelineIO"}
+        looks = _look_files(document)
 
     rows: list[dict] = []
     problems: list[dict] = []
     _scan(root, rows, problems)
     names = {row["path"]: _key(str(root / row["path"])) for row in rows}
-    uses: dict[str, int] = {}
+    uses: dict[str, list[tuple[int, int, int, float] | None]] = {}
     held: dict[str, str] = {}
     unresolved: dict[tuple, dict[str, Any]] = {}
     # One file is often used by many clips; match each different reference once.
@@ -314,12 +402,12 @@ def preview_selections(
         if clip["generated"] and not clip["problem"]:
             generated += 1
             continue
-        key = tuple(clip.values())
+        key = tuple(value for name, value in clip.items() if name != "range")
         if key not in matches:
             matches[key] = _match(clip, root, names, not problems, ffprobe)
         file, reason, candidates = matches[key]
         if file:
-            uses[file] = uses.get(file, 0) + 1
+            uses.setdefault(file, []).append(_part(clip))
             continue
         reason = str(reason)
         entry = unresolved.setdefault(
@@ -329,6 +417,7 @@ def preview_selections(
                 "target": clip["target"],
                 "reason": reason,
                 "candidates": candidates,
+                "type": BY_TYPE.get(posixpath.splitext(clip["target"] or clip["name"])[1].lower()),
                 "clips": 0,
             },
         )
@@ -338,6 +427,11 @@ def preview_selections(
     if summary and edit:
         missing = sum(item["clips"] for item in unresolved.values())
         summary |= {"clips": len(clips), "unresolved_clips": missing, "generated_clips": generated}
+        here = {posixpath.basename(name).casefold(): name for name in names}
+        summary["look_files"] = [
+            {"name": look, "in_project": here.get(re.split(r"[\\/]", look)[-1].casefold())}
+            for look in looks
+        ]
         for name in uses:
             if chosen.get(name, {}).get("source") != PERSON:
                 chosen[name] = {
@@ -379,7 +473,9 @@ def preview_selections(
                 else USED
                 if name in uses
                 else UNUSED,
-                "clips": uses.get(name, 0),
+                "clips": len(uses.get(name, [])),
+                **(_parts(uses[name]) if name in uses else {}),
+                **({"sidecars": _sidecars(name, names)} if name in uses else {}),
                 "choice": choice,
                 "why": why,
             }
@@ -413,23 +509,41 @@ def preview_selections(
             *("files[].path", "files[].why", "decision_list.marks[]", "marks_without_file[]"),
             *("unresolved[].name", "unresolved[].target", "unresolved[].reason"),
             *("unresolved[].candidates[]", "problems[].path", "plan.picks[]", "edit.file"),
+            *("edit.look_files[].name", "edit.look_files[].in_project", "files[].sidecars[]"),
         ],
     }
 
 
+def load_picks(path: Path, source: Path) -> list[str]:
+    """The choices of a saved `--json selections` result for the same project folder."""
+    document, _ = _read(path, "saved selections result")
+    try:
+        picks, root = document["plan"]["picks"], Path(document["source"])
+    except (KeyError, TypeError) as error:
+        raise ValueError("--picks needs a saved `archivebench --json selections` result") from error
+    if not isinstance(picks, list) or not all(isinstance(pick, str) for pick in picks):
+        raise ValueError("--picks needs a saved `archivebench --json selections` result")
+    # Cameras reuse names such as C0001.MP4, so another folder could match by accident.
+    if root != safe(source):
+        raise ValueError("The saved selections are for another folder; run selections again")
+    return picks
+
+
 def contents_words(report: dict[str, Any]) -> list[str]:
-    """The `contents` command that previews these choices; empty when there are none."""
+    """The `contents` command that previews these choices; empty when there are none.
+
+    A long list needs the saved result, because Windows stops a command at 32,767 characters.
+    """
     picks = report["plan"]["picks"]
     if not picks:
         return []
     options = {pick.rpartition("=")[2] for pick in picks}
-    # shortcut: one word per file, so Windows' 32,767-character command limit stops a list of
-    # several hundred files; let `contents` read a decision list when people reach it.
+    long = sum(len(pick) + 12 for pick in picks) > MAX_PICKS
     return [
         *("archivebench", "contents", report["source"]),
         *(["--preset", "PRESET.json"] if SMALLER in options else []),
         *(["--fewer-pixels", "FEWER-PIXELS.json"] if FEWER_PIXELS in options else []),
-        *(f"--pick={pick}" for pick in picks),
+        *(["--picks", "SELECTIONS.json"] if long else [f"--pick={pick}" for pick in picks]),
     ]
 
 
@@ -467,6 +581,38 @@ def selections_text(report: dict[str, Any]) -> str:
                 for u in report["unresolved"]
             ],
         )
+        listing(
+            "Clips that use frames outside their file; relink them before you archive",
+            [f["path"] for f in report["files"] if f.get("clips_outside_media")],
+        )
+        listing(
+            "Used files, with spare frames before and after the used parts",
+            [
+                f"{f['path']}: "
+                + (
+                    f"{f['handles']['before']} before, {f['handles']['after']} after"
+                    if f["handles"]
+                    else "unknown"
+                )
+                + (f"; beside it: {', '.join(f['sidecars'])}" if f["sidecars"] else "")
+                for f in report["files"]
+                if f["clips"]
+            ],
+        )
+        listing(
+            "Look files named in the edit",
+            [
+                f"{look['name']}: "
+                + (
+                    f"same name as {look['in_project']}"
+                    if look["in_project"]
+                    else "not in this project folder"
+                )
+                for look in summary["look_files"]
+            ],
+        )
+        if not summary["look_files"]:
+            lines.append("\nThe edit names no LUT. Editors can leave LUTs out of an export.")
         listing("Unused in this edit", [f["path"] for f in report["files"] if f["edit"] == UNUSED])
         lines.append(report["unused_note"])
     listing(
