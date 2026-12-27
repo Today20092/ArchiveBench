@@ -8,6 +8,8 @@ from archivebench.cli import main
 from archivebench.core import fingerprint
 from archivebench.overview import load_clients, overview, overview_text, redacted
 from archivebench.problems import add_report, retract_report
+from archivebench.recovery import export_inventory
+from archivebench.health import rehearse
 
 from test_acceptance import completed_job
 
@@ -279,3 +281,73 @@ def test_recorded_checks_of_a_recovery_folder(tmp_path):
     }
     assert report["incomplete"] == []
     assert "Last file check: 2027-03-04 (1 changed)" in overview_text(redacted(report))
+
+
+def test_groups_by_the_date_camera_and_format_a_record_holds(tmp_path):
+    held = {"archived_at": "2027-03-31T23:00:00+00:00", "camera": "Cam X"}
+    records = [
+        record("/disk/originals/a.mov", "verified") | held | {"footage_format": "h264 4K"},
+        record("/disk/originals/b.mov", "verified") | held | {"camera": None},
+        record("/disk/originals/c.mov", "verified")
+        | {"archived_at": "soon", "camera": 7, "footage_format": " "},
+        record("/disk/originals/d.mov", "verified"),
+    ]
+    report = overview([archive(tmp_path / "a", records)])
+    groups = report["groups"]
+    assert {k: r["files"] for k, r in groups["archive_date"].items()} == {
+        "2027-03": 2,
+        "not recorded": 2,
+    }
+    assert {k: r["files"] for k, r in groups["camera"].items()} == {"Cam X": 1, "not recorded": 3}
+    assert set(groups["footage_format"]) == {"h264 4K", "not recorded"}
+    for rows in groups.values():
+        for key, row in report["totals"].items():
+            assert sum(r["totals"][key]["bytes"] for r in rows.values()) == row["bytes"]
+    short = redacted(report)
+    for printed in (json.dumps(short), overview_text(short)):
+        assert "Cam X" not in printed and "h264" not in printed
+
+
+def test_empty_history(tmp_path):
+    for folders in ([], [archive(tmp_path / "a", [])]):
+        report = overview(folders)
+        assert all(total == {"bytes": 0, "at_least": False} for total in report["totals"].values())
+        assert not any(report["files"].values()) and not any(report["groups"].values())
+        short = redacted(report)
+        assert short["measured"]["lowest_preset_vmaf"] is None and short["incomplete"] == []
+        assert "Still kept: 0" in overview_text(short)
+
+
+def test_a_rehearsed_restore_adds_no_files_or_bytes(tmp_path):
+    _, root = completed_job(tmp_path)
+    export_inventory(root, tmp_path / "recovery", "P")
+    listed = json.loads((tmp_path / "recovery" / "inventory.json").read_text())["files"]
+    name = next(row["source"] for row in listed if "output" in row)
+    restored = tmp_path / "restored"
+    assert rehearse(tmp_path / "recovery", root, restored, [name])["ok"]
+
+    before, after = overview([root]), overview([root, restored])
+    assert after["files"] == before["files"] and after["archives"] == 1
+    for key, total_row in before["totals"].items():
+        assert after["totals"][key]["bytes"] == total_row["bytes"]
+    # A restored folder holds no record, so the report says it could not read it.
+    short = redacted(after)
+    assert short["totals"]["input"]["at_least"]
+    assert short["incomplete"] == ["1 folder(s) could not be read"]
+    assert "restored" not in overview_text(short)
+
+
+def test_preset_from_a_replaced_analyzer(tmp_path):
+    old = record("/disk/originals/a.mov", "verified")
+    old["settings"] = {
+        "encoder": "libx264",
+        "quality": 30,
+        "scoring_backend": "removed-analyzer",
+        "vmaf": "n/a",
+        "removed_analyzer_score": 3,
+    }
+    report = overview([archive(tmp_path / "a", [old])])
+    assert total(report, "copies") == (400, False) and report["incomplete"] == []
+    short = redacted(report)
+    assert short["measured"] == {"copies": 1, "with_preset_score": 0, "lowest_preset_vmaf": None}
+    assert "Picture quality score: not recorded" in overview_text(short)
