@@ -159,6 +159,16 @@ These commands only read your files. They change nothing.
 | Which defects did the encode add? | [`archivebench defects`](docs/added-defects.md) |
 | How much does the encode differ under my LUT? | [`archivebench look`](docs/look-check.md) |
 
+### Look after finished archives
+
+| Question | Command |
+| --- | --- |
+| Is my archive still intact? | [`archivebench recovery health`](docs/archive-health.md) |
+| Can I really restore from it? | [`archivebench recovery rehearse`](docs/archive-health.md#rehearse-a-restore) |
+| How much space did I gain, and what needs attention? | [`archivebench overview`](docs/overview.md) |
+| Does this plan fit my client's rules? | [`archivebench client check`](docs/client-rules.md) |
+| Which setting should I test first for this client? | [`archivebench suggest`](docs/suggestions.md) |
+
 After archiving, record what you saw in a clip with [`archivebench problem`](docs/problem-reports.md). Archive jobs also [learn how long each step takes](docs/timing.md) on your computer.
 
 The [archive guide](docs/archiving.md#reusable-project-jobs) covers container, timecode, camera data and audio options.

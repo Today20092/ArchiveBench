@@ -281,6 +281,7 @@ EXAMPLES = {
     "ownership": "archivebench --json ownership ownership.json",
     "evidence": 'archivebench --json evidence import runs/scout --scope "Client A"',
     "client": "archivebench --json client check project-job.json --rules client-a.json",
+    "suggest": 'archivebench --json suggest clip.mov --scope "Client A" --goal smallest',
     "defects": "archivebench --json defects clip.mov encode.mkv --start 12 --seconds 10",
     "look": "archivebench --json look clip.mov encode.mkv --lut my.cube --lut-kind look",
     "ui": "archivebench ui --run runs/scout",
@@ -1251,6 +1252,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compare keeping, adding a viewing copy and replacing originals from your own assumptions (read-only)",
     )
     ownership.add_argument("assumptions", type=Path, help="JSON file of your own assumptions")
+    add_suggest_parser(commands)
     evidence = commands.add_parser(
         "evidence",
         help="Keep a private index of saved runs and archive jobs, per client or project",
@@ -1393,6 +1395,28 @@ def build_parser() -> argparse.ArgumentParser:
             "--json", action="store_true", default=argparse.SUPPRESS, help="Machine output"
         )
     return parser
+
+
+def add_suggest_parser(commands: Any) -> None:
+    summary = "Order one client's past settings as fresh tests for a clip and a goal (read-only)"
+    action = commands.add_parser("suggest", help=summary, description=summary)
+    action.add_argument("clip", type=Path, help="Video clip to test next")
+    action.add_argument("--scope", required=True, help="Client or project whose evidence to use")
+    action.add_argument(
+        "--goal", required=True, choices=("smallest", "fastest"), help="What to order by"
+    )
+    action.add_argument("--floor", type=float, default=93, help="Minimum VMAF (default 93)")
+    action.add_argument("--preset", type=Path, help="Your own saved preset; it is listed first")
+    action.add_argument("--as-of", help="Ignore evidence imported after this ISO time")
+    action.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable")
+    action.add_argument("--ffprobe", default="ffprobe", help="ffprobe executable")
+
+
+def run_suggest(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
+    from .suggest import suggest
+
+    names = ("goal", "floor", "preset", "as_of", "ffmpeg", "ffprobe")
+    emit(suggest(args.clip, args.scope, **{name: getattr(args, name) for name in names}))
 
 
 def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
@@ -2631,6 +2655,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 print(format_text(result))
         elif args.command == "evidence":
             run_evidence(args, emit)
+        elif args.command == "suggest":
+            run_suggest(args, emit)
         elif args.command == "ui":
             from .ui import serve_ui
 

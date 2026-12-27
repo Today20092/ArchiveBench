@@ -100,6 +100,21 @@ A distinct bend where further gains in quality start to cost more. Time and stor
 **Expected improvement**:
 The model's estimate of the percentage reduction a test could deliver over the best passing size or encode time, accounting for the chance of success.
 
+**Check record**:
+A dated result of reading the files of a recovery folder. It never replaces a stored hash.
+
+**Restore rehearsal**:
+A hash-checked copy of chosen archived files into a new folder. It restores the copy, not the original.
+
+**Client rules**:
+What one client requires, written by the person. A rule only makes a plan stricter.
+
+**Shared observation**:
+A reviewed encode's settings and rounded scores, without anything that names the client or footage.
+
+**Overview**:
+Totals over the archive folders a person names, with unknowns shown as "at least".
+
 **Payback advice**:
 Whether one more search test is worth its time: continue, stop or cannot decide. It compares time only and never changes which tests run.
 
