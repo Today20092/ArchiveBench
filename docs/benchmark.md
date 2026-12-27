@@ -77,6 +77,8 @@ Check `discovery.search_complete` separately from the score. A setting can pass 
 
 For a pack, upgrade from Scout to Quick, Standard and Thorough in the same folder. Keep the original samples. Quick adds target predictions, Standard adds eligible effort profiles and Thorough reserves 30% of the remaining time for fresh checks. Allow time for preparation, scoring, the pack and report. Check `budget_overrun_seconds` and unfinished work.
 
+Before resuming or measuring another point in a pack, ArchiveBench checks the recorded source fingerprints, machine and toolchain. Use a new output folder if they changed. You can still explore the saved measurements without encoding.
+
 The [JSON](terminal-workflow.md#read-command-results) upgrade suggestion in `next_commands` carries forward the lanes, encoders, effort and scene options, scoring mode and any explicit budget. Review these before upgrading. For example, `--effort balanced` limits Standard to that effort. Earlier formats can remain in the results even when only selected formats receive new tests. Use a new folder to change the output policy of a named format.
 
 In the same folder, a shallower run keeps the finest frame interval already measured. For example, adding an encoder in Quick after Standard still scores every second frame. The time budget stays the same. In a new folder, ArchiveBench can reuse a verified encode from another run and rescore it at the requested interval.
@@ -141,7 +143,15 @@ The report includes matched native-size stills from up to three separated low-sc
 
 VMAF is a model score, not a percentage of original quality. SSIM provides another comparison against the reference. Review motion and detail in the saved clips at native size before accepting a setting.
 
-Scores use original-resolution VMAF, with `vmaf_4k_v0.6.1` at source widths of 3840 or more and `vmaf_v0.6.1` otherwise. Reduced-resolution candidates are upscaled against the original reference for scoring, so downscaling loss remains part of the comparison. Quick mode scores every second frame for VMAF; Thorough scores every frame. Frame counts are checked and timestamps aligned by frame index.
+Scores use original-resolution VMAF, with `vmaf_4k_v0.6.1` at source widths of 3840 or more and `vmaf_v0.6.1` otherwise. Reduced-resolution candidates are upscaled against the original reference for scoring, so downscaling loss remains part of the comparison. The scorer aligns timestamps by frame index.
+
+| Workflow | Frames used for VMAF |
+| --- | --- |
+| New progressive `bench` run | Every fourth frame in Scout and Quick, every second frame in Standard, every frame in Thorough |
+| Fixed comparison | Every frame |
+| Target-tuned `benchmark` plan | Every second frame in Quick, every frame in Thorough |
+
+Check the scoring note when reopening an upgraded progressive run. The folder can retain a finer frame interval. Fresh checks in a progressive run use every frame.
 
 Reference chroma is converted to the requested output format. Scores therefore do not measure all color-detail loss when converting original 4:2:2 footage to 4:2:0. Use named format variants within one experiment to compare format or resolution choices.
 

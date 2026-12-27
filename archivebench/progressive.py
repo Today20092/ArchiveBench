@@ -1724,7 +1724,9 @@ def _checked_inputs(
         if key not in source_fps:
             source_fps[key] = fast_source_fingerprint(path)
             if key in prior_sources and prior_sources[key] != source_fps[key]:
-                raise ValueError("Source footage changed since prior run. Choose a new output folder.")
+                raise ValueError(
+                    "Source footage changed since prior run. Choose a new output folder."
+                )
     hardware = inventory(ffmpeg, ffprobe)
     environment = core.machine(hardware)
     if result.get("environment") and result["environment"] != environment:
