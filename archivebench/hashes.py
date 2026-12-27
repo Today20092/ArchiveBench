@@ -9,6 +9,7 @@ stops runs in progress from resuming. Benchmarks keep `core.digest()`.
 
 import re
 from pathlib import Path
+from typing import Any
 
 from blake3 import blake3
 
@@ -29,8 +30,11 @@ def check_hash(recorded: object) -> str:
     return recorded
 
 
-def file_hash(path: Path, like: str | None = None) -> str:
-    """Hash a file for an archive record, with the algorithm of `like` when a hash exists."""
+def file_hash(path: Path, like: str | None = None, also: Any = None) -> str:
+    """Hash a file for an archive record, with the algorithm of `like` when a hash exists.
+
+    A BLAKE3 read also feeds `also`, a hashlib object, so both hashes describe the same bytes.
+    """
     if like is not None and ":" not in check_hash(like):
         return digest(path)
     # Read in order, since a memory map can make a hard drive seek, and reuse one buffer: a new one
@@ -41,6 +45,8 @@ def file_hash(path: Path, like: str | None = None) -> str:
         while size := stream.readinto(block):
             timeout()
             value.update(view[:size])
+            if also:
+                also.update(view[:size])
     return f"blake3:{value.hexdigest()}"
 
 
