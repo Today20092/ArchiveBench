@@ -1393,16 +1393,17 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
 
             thread = threading.Thread(target=worker, daemon=True)
             state.bench_thread = thread
+            started = {
+                "run_id": run_id,
+                "run_dir": str(run_dir),
+                "depth": cfg["depth"],
+                "budget_minutes": cfg["budget_minutes"],
+            }
+            # Other tabs receive no POST response, and even the initiating tab
+            # can receive an immediate failure before it handles that response.
+            state.broadcast({"type": "bench_started", **started})
             thread.start()
-            self._send_json(
-                HTTPStatus.ACCEPTED,
-                {
-                    "status": "started",
-                    "run_id": run_id,
-                    "run_dir": str(run_dir),
-                    "depth": cfg["depth"],
-                },
-            )
+            self._send_json(HTTPStatus.ACCEPTED, {"status": "started", **started})
 
     return ArchiveBenchHandler
 

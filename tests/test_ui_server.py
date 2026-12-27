@@ -389,15 +389,28 @@ def test_new_run_drops_the_previous_result(live_server, monkeypatch):
         "variants": [{"id": "match-source"}],
         "output_dir": str(tmp_path / "new-run"),
     }
+    events = state.subscribe()
     try:
-        status, _ = _req(
+        status, reply = _req(
             f"{base}/api/bench/start", method="POST", body=body, token=state.csrf_token
         )
         assert status == 202
         assert state.last_result is None
+        started = events.get(timeout=2)
+        assert started.pop("type") == "bench_started"
+        assert reply == {"status": "started", **started}
+        assert started["run_id"] == state.active_run_id
+        assert started["run_dir"] == body["output_dir"]
+        assert started["budget_minutes"] > 0
     finally:
         release.set()
         state.bench_thread.join(10)
+        state.unsubscribe(events)
+    assert events.get(timeout=2) == {
+        "type": "bench_error",
+        "run_id": started["run_id"],
+        "error": "stopped",
+    }
 
 
 @pytest.mark.parametrize("depth", ["quick", "standard", "thorough"])
