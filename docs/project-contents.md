@@ -19,7 +19,7 @@ Files are sorted into camera clips, finished exports, proxies, audio, subtitles,
 - A video gets a group when the file records its camera or editing program, or when two name or folder signs agree. One weak sign, or signs that disagree, puts it in **Review these yourself**.
 - A file in a `Proxy` folder counts as a proxy only when a clip with the same name exists outside it. Otherwise it may be your only copy.
 - Files inside an earlier ArchiveBench run or archive folder are counted, but stay unknown.
-- No group means that a file is unused or unwanted.
+- A group, or the lack of one, never means that a file is unused or unwanted.
 
 ## Storage choices
 

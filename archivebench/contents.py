@@ -461,7 +461,7 @@ def preview_contents(
             }
             for group in GROUPS
         },
-        "groups_note": "Suggestions only. No group means a file is unused or unwanted.",
+        "groups_note": "Suggestions only. A group, or the lack of one, never means a file is unused or unwanted.",
         "review": sorted(
             (row for row in rows if row["review"]),
             key=lambda row: (row["review"] != "ambiguous", -row["bytes"]),
