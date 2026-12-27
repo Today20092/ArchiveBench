@@ -273,12 +273,14 @@ def test_saved_preset_and_size_cap_are_binding():
 
 def test_known_optima_and_evaluation_counts_against_regular_search():
     summary = comparison()["summary"]
-    default, model, threshold = summary.values()
+    default, model, threshold = (summary[k] for k in ("default", "bayesian", "bayesian_5pct"))
     assert model["exact"] == model["feasible"] == 27
     assert model["better"] and model["worse"] == 0
     assert threshold["trials"] < default["trials"] < model["trials"]
     assert threshold["cost_delta_pct"] < 0 < model["cost_delta_pct"]
     assert threshold["feasible"] == 27 and threshold["misses"] > default["misses"]
+    assert summary["bayesian_9pct"]["feasible"] == 27
+    assert summary["bayesian_9pct"]["false_passes"] == 0
 
 
 def test_full_grid_and_seeded_stress_check_coverage_and_section_costs():

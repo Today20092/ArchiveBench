@@ -23,6 +23,7 @@ MODES = {
     "default": {},
     "bayesian": {"search": "bayesian"},
     "bayesian_5pct": {"search": "bayesian", "min_improvement_pct": 5},
+    "bayesian_9pct": {"search": "bayesian", "min_improvement_pct": 9},
 }
 _, _, LOW, HIGH, _ = SPECS["libx265"]
 CONTROLS = range(LOW, HIGH + 1)
