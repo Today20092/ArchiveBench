@@ -123,20 +123,21 @@ A 140 s reel of 14 clips, 1280×720 10-bit HEVC, 3,500 frames, 133 MB. Each scan
 
 | | A, sparse | B, high-risk | C, full pass |
 | --- | ---: | ---: | ---: |
-| Scan, s | 6.3 (6.0–7.0) | 8.4 (8.0–10.7) | 28.3 (27.6–32.0) |
+| Scan, s | 2.6 (2.4–2.7) | 8.4 (8.0–10.7) | 28.3 (27.6–32.0) |
 | Tune, validate, save and reload, s | 40.5 (38.6–45.1) | 35.3 (34.5–42.1) | 51.4 (50.5–56.4) |
-| **Total to a reloaded qualified preset, s** | **46.6 (44.6–51.5)** | **43.6 (42.8–52.8)** | **80.0 (79.0–85.1)** |
+| **Total to a reloaded qualified preset, s** | **43.0 (41.2–47.6)**, see note | **43.6 (42.8–52.8)** | **80.0 (79.0–85.1)** |
 | Labelled sections looked at, of 14 | 5 | 4 | 14 |
 | Named events (false alarms) | 0 (0) | 8 (3) | 55 (20) |
-| Peak committed memory of the scan, all processes, MiB | 175 | 203 | 205 |
-| Read, written, MB | 104, 0.1 | 244, 3.0 | 144, 9.9 |
+| Peak committed memory of the scan, all processes, MiB | 176 | 203 | 205 |
+| Read, written, MB | 47, 0.04 | 244, 3.0 | 144, 9.9 |
 | Preset found | q27 | q22 | q17 |
 | Reel size at that preset, MB | 19.1 | 31.1 | 56.3 |
 | **Sections of the reel under VMAF 93** | **3: grain 91.0, low light 88.2, repeats 92.9** | **1: low light 90.9** | **1: low light 92.9** |
 
+- **Note on A's time:** the first harness called the sampler twice. Its scan was measured again in five rounds alternating with B, on an idle machine. A's total adds that median to its five measured tuning times; the totals of B and C were measured in one piece.
 - **All three presets were reported as qualified**, with nothing skipped and a passing fresh section (95.1, 98.3 and 99.7). The fresh section did not reveal the weak ones, because it was not one of them. Section choice moved the answer by 10 quality steps and almost 3× in size.
 - **Packet bytes find grain and motion only.** B never looked at low light, focus or gradients: those sections are cheap to store and still the weakest after encoding.
-- **The full pass cost 33 s more** than the sparse scan. A had its worst section, low light, among its six windows but did not pick it.
+- **The full pass cost 37 s more** than the sparse scan. A had its worst section, low light, among its six windows but did not pick it.
 - **Best next step for #74:** keep the sparse sampler and add "darkest" and "flattest" windows to its picks. This needs its own test on footage.
 - **Operator review time was not measured.** No person took part. As a rough guide, A gives nothing to review, B 8 events and C 55.
 
