@@ -103,6 +103,14 @@ Run `archivebench --json job inspect project-job.json --files`. Use `summary.pro
 - **During encoding.** Allow room for originals and outputs together. Compare scratch and available bytes. Scratch uses source sizes and can underestimate peak use. Historical video rates project video size and encode time. The plan adds retained audio, subtitles, attachments and camera data using available rates, AAC targets or attachment sizes. Container overhead is extra. Missing rates or verification timings mean unknown, never zero.
 - **After cleanup.** Potential savings assume outputs below the minimum saving will be discarded. Hard links can make savings uncertain. Only completed deletions contribute to `actual_reclaimed_bytes`. A smaller verified copy still takes extra space while you keep both files.
 
+## After an interruption
+
+Run the same job or command again. Finished files are checked and skipped. The file that was being encoded starts again from the beginning, unless its encode was already verified:
+
+- **A verified encode is used again.** ArchiveBench records its hash before it moves the file into place. A restart accepts the file only if it still has that hash, and checks its streams, duration and frames again.
+- **Any other file in that place is refused.** The run stops, names the file and changes nothing. Move the file elsewhere and run again to encode it again. This also happens once for a file that an older version finished but had not recorded a hash for, because nothing proves which file it is.
+- **FFmpeg stops with ArchiveBench** on Windows and Linux, also when ArchiveBench is killed. macOS has no such link, so an FFmpeg there can run on after a kill. A restart deletes the unfinished `.partial` file before it encodes. Windows refuses this while a program has the file open; the run then stops and says so.
+
 ## How files are hashed
 
 `archive-manifest.json` keeps a hash of each original and each archived file. New hashes use BLAKE3 and are written as `blake3:` followed by 64 hex digits. A hash without a name is SHA-256, from an archive made before BLAKE3.

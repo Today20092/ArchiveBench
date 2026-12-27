@@ -418,6 +418,35 @@ def verify_archive(
     )
 
 
+def check_unfinished(output: Path, recorded: str) -> None:
+    """Refuse an unfinished file's existing output unless it is the one that was verified."""
+    if recorded and matches(output, recorded):
+        return
+    reason = (
+        "it is not the file that was verified before the interruption"
+        if recorded
+        else "no hash was recorded for it, as in runs interrupted under an older version"
+    )
+    raise ValueError(
+        f"Refusing the existing output {output}: {reason}. It and the original were kept. "
+        "Move that output elsewhere and run again to encode the file again."
+    )
+
+
+def discard_partial(temporary: Path) -> None:
+    """Delete an interrupted encode, so a left-over FFmpeg cannot write into the new one.
+
+    Windows refuses while a program has the file open. Linux detaches the file from its name.
+    """
+    try:
+        temporary.unlink(missing_ok=True)
+    except PermissionError as error:
+        raise OSError(
+            f"Another program still uses {temporary}, perhaps an FFmpeg left by a stopped run. "
+            "Wait for it to end or close it, then run again."
+        ) from error
+
+
 def archive(
     source_root: Path,
     output_root: Path,
@@ -577,6 +606,8 @@ def archive(
                             raise ValueError("Verified archive changed/missing")
                         log(f"Skip completed: {path.name}")
                         continue
+                    if output.exists():
+                        check_unfinished(output, record["output_hash"])
                 elif output.exists():
                     raise ValueError("Output exists without a manifest record; refusing overwrite")
                 if job is not None:
@@ -616,13 +647,24 @@ def archive(
                         raise OSError("Low disk space (less than 1 GiB free); stopping batch")
 
                 check_storage()
-                if not output.exists():
-                    temporary = safe(
-                        output.with_name(
-                            output.name + ".partial." + settings.get("container", "mkv")
-                        ),
-                        output_root,
-                    )
+                temporary = safe(
+                    output.with_name(output.name + ".partial." + settings.get("container", "mkv")),
+                    output_root,
+                )
+                finished = str(record["output_hash"])
+                if (
+                    finished
+                    and not output.exists()
+                    and temporary.exists()
+                    and matches(temporary, finished)
+                ):
+                    temporary.replace(output)  # Interrupted just before this move.
+                encode = not output.exists()
+                if encode:
+                    if finished:
+                        record["output_hash"] = ""
+                        save(manifest_path, manifest)
+                    discard_partial(temporary)
                     args = encode_command(ffmpeg, path, info, video, settings, temporary)
                     log(f"Encoding: {path.name}", flush=True)
                     try:
@@ -647,17 +689,20 @@ def archive(
                         check_storage()
                         log(f"Failed; original kept: {error}", flush=True)
                         continue
-                    temporary.replace(output)
                 else:
                     verify_archive(output, path, settings, ffmpeg, ffprobe)
                 if not matches(path, original_hash):
                     raise ValueError("Source changed during encoding")
+                if encode:
+                    # Saved before the move, so a restart can tell this file from any other.
+                    record["output_hash"] = file_hash(temporary)
+                    save(manifest_path, manifest)
+                    temporary.replace(output)
                 source_bytes = path.stat().st_size
                 output_bytes = output.stat().st_size
                 record["saving"] = (source_bytes - output_bytes) / source_bytes
                 record["source_bytes"] = source_bytes
                 record["output_bytes"] = output_bytes
-                record["output_hash"] = file_hash(output)
                 record["status"] = "verified"
                 if not meets_minimum_saving(
                     source_bytes, output_bytes, settings.get("minimum_saving", MINIMUM_SAVING)
