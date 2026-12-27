@@ -30,6 +30,7 @@ from .jobs import create_job, discover_job, plan_report, resume_destination, run
 from .selection import selected_job
 from .choices import OPTIONS, USES, job_parts, option_presets
 from .contents import contents_text, preview_contents, shorten
+from .copies import copies_text, find_copies
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
 from . import recovery as archive_recovery
@@ -251,6 +252,7 @@ EXAMPLES = {
     "doctor": "archivebench doctor",
     "scan": "archivebench --json scan D:/Footage",
     "contents": "archivebench contents D:/Projects/Finished --copy-gb 150 --destination E:/Archive",
+    "copies": "archivebench copies D:/Projects/Finished --records E:/Archive",
     "benchmark": "archivebench benchmark local-config.json --output runs/my-test",
     "plan": "archivebench plan local-config.json",
     "status": "archivebench status runs/my-test",
@@ -709,6 +711,18 @@ def build_parser() -> argparse.ArgumentParser:
     add_policy_arguments(contents)
     contents.add_argument(
         "--files", action="store_true", help="List every file with its group and reason"
+    )
+    copies = commands.add_parser(
+        "copies",
+        help="List identical files and copies that archive records know; changes nothing",
+    )
+    copies.add_argument("source", type=Path, help="Folder (read only)")
+    copies.add_argument(
+        "--records",
+        type=Path,
+        action="append",
+        metavar="FOLDER",
+        help="Archive output or recovery folder elsewhere, repeatable",
     )
     bench = commands.add_parser("benchmark", help="Run or resume a saved experiment")
     bench.add_argument("config", type=Path, help="Saved configuration from setup")
@@ -1662,6 +1676,13 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     )
             if contents["status"] == "interrupted":
                 raise KeyboardInterrupt
+        elif args.command == "copies":
+            require_sources([args.source, *(args.records or [])])
+            found = find_copies(args.source, args.records)
+            if args.json:
+                emit(found)
+            else:
+                print(copies_text(found))
         elif args.command == "benchmark":
             with recoverable(args.output), identified(args.output):
                 result = benchmark(args.config, args.output)
