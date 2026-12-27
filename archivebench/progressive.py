@@ -1821,9 +1821,7 @@ def run_progressive(
         work_end = validation_end
         result_path = output / "results.json"
         progress_path = output / "progress.json"
-        existing_result = (
-            json.loads(result_path.read_bytes()) if result_path.is_file() else None
-        )
+        existing_result = json.loads(result_path.read_bytes()) if result_path.is_file() else None
         # Another process can finish between a Resume click and this writer lock.
         if expected_checkpoint is not None and (
             existing_result is None or core.fingerprint(existing_result) != expected_checkpoint
