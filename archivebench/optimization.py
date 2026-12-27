@@ -149,6 +149,19 @@ def vmaf_backend(trial: Row) -> str | None:
     return backend
 
 
+def requested_setting(row: Row, config: Row) -> bool:
+    """A pack always measures balanced anchors in addition to any requested efforts."""
+    lanes = config.get("active_variant_ids")
+    encoders = config.get("encoders")
+    efforts = config.get("efforts")
+    effort = row.get("effort", "balanced")
+    return (
+        (not lanes or row.get("variant") in lanes)
+        and (not encoders or row.get("encoder") in encoders)
+        and (not efforts or effort in efforts or (effort == "balanced" and not config.get("goal")))
+    )
+
+
 def matched_scoring(
     rows: list[Row], config: Row, *, status: str | None = None
 ) -> tuple[list[Row], str]:
@@ -182,6 +195,15 @@ def matched_scoring(
                 groups.setdefault(signature, []).append(row)
     if not groups:
         return [], "No complete setting has consistent VMAF scoring across tuning sections."
+    # A previous encoder can have more scores than the entire current comparison.
+    # Select a protocol using the requested settings, then show comparable history.
+    counts = {key: len(group) for key, group in groups.items()}
+    if len(groups) > 1 and config.get("strategy") == "progressive":
+        counts = {
+            key: count
+            for key, group in groups.items()
+            if (count := sum(requested_setting(r, config) for r in group))
+        } or counts
     # One rescored anchor can otherwise displace the rest of an interrupted upgrade.
     # Once the fresh plan is frozen, a sparse group cannot supersede its full scores.
     partial = (
@@ -190,9 +212,9 @@ def matched_scoring(
         and status in ("running", "interrupted", "budget_exhausted", "failed")
     )
     if partial:
-        selected = min(groups, key=lambda key: (-len(groups[key]), key[0], key[1]))
+        selected = min(counts, key=lambda key: (-counts[key], key[0], key[1]))
     else:
-        selected = min(groups, key=lambda key: (key[0], -len(groups[key]), key[1]))
+        selected = min(counts, key=lambda key: (key[0], -counts[key], key[1]))
     matched = groups[selected]
     step, backend = selected
     frequency = "every frame" if step == 1 else f"one frame every {step} frames"

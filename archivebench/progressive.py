@@ -29,7 +29,13 @@ from .formats import VARIANT_PRESETS, format_variants, output_video
 from .hardware import availability, inventory, probe_encode
 from .hardware_limits import check_capability
 from .locks import locked
-from .optimization import matched_scoring, nondominated, storage_summary, vmaf_backend
+from .optimization import (
+    matched_scoring,
+    nondominated,
+    requested_setting,
+    storage_summary,
+    vmaf_backend,
+)
 from .presets import make_preset, resolve_settings
 from .scoring import (
     detect_scoring_backends,
@@ -2188,16 +2194,16 @@ def run_progressive(
             first_sample = active_sample_ids[0] if active_sample_ids else None
             blocked: set[tuple[str, str]] = set(unsupported_pairs)
             active_lanes = {v["id"]: v for v in variants}
+            active_config = {**normalized_config, "encoders": encoders}
 
             def active_trials() -> list[dict[str, Any]]:
-                # Keep history in the report, but never let an inactive encoder
+                # Keep history in the report, but never let an inactive setting
                 # eliminate a requested setting before the next phase.
                 return [
                     t
                     for t in result["trials"]
                     if t.get("stage", "tuning") == "tuning"
-                    and t["variant"] in active_lanes
-                    and t["encoder"] in encoders
+                    and requested_setting(t, active_config)
                     and (t["variant"], t["encoder"]) not in blocked
                 ]
 
@@ -2336,9 +2342,8 @@ def run_progressive(
                             return
                         screened = [
                             t
-                            for t in result["trials"]
-                            if t.get("stage", "tuning") == "tuning"
-                            and t["sample"] == first_sample
+                            for t in active_trials()
+                            if t["sample"] == first_sample
                             and t["variant"] == variant["id"]
                             and t["encoder"] == encoder
                             and t.get("vmaf") is None
@@ -2631,11 +2636,10 @@ def run_progressive(
                     shortlist = _validation_candidates(tentative_pack)
                     if shortlist:
                         timing.setdefault("first_provisional_seconds", time.monotonic() - started)
-                        result["config"]["validation_samples"] = proposals
-                        result["validation_required"] = len(proposals)
                     elif not result["validation_shortlist"]:
                         result["validation_status"] = "no tier-meeting candidates to validate"
                     val_refs: dict[str, tuple[Path, str, dict[str, Any], dict[str, Any]]] = {}
+                    new_sections: list[dict[str, Any]] = []
                     for vidx, section in enumerate(proposals if shortlist else [], 1):
                         vid = f"validation-{vidx}"
                         if stopped() or time.monotonic() >= work_end:
@@ -2692,7 +2696,7 @@ def run_progressive(
                             )
                         ]
                         if not any(s["id"] == vid for s in result["samples"]):
-                            result["samples"].append(
+                            new_sections.append(
                                 {
                                     "id": vid,
                                     "source_id": source_id_map.get(str(vpath), vid),
@@ -2711,12 +2715,15 @@ def run_progressive(
                     # Commit the new shortlist only when a check can actually start.
                     # Retain the history for other settings and inactive lanes.
                     if shortlist and val_refs and not stopped() and time.monotonic() < work_end:
+                        result["samples"].extend(new_sections)
+                        result["config"]["validation_samples"] = proposals
+                        result["validation_required"] = len(proposals)
                         keys = {_config_key(c) for c in shortlist}
                         retained = []
                         for old in result["validation_shortlist"]:
                             if _config_key(old) in keys:
                                 continue
-                            if old["variant"] in active_lanes and old["encoder"] in encoders:
+                            if requested_setting(old, active_config):
                                 old["superseded"] = True
                             retained.append(old)
                         result["validation_shortlist"] = [*shortlist, *retained]
@@ -2894,6 +2901,8 @@ def run_progressive(
             return result
         except (Exception, KeyboardInterrupt) as error:
             result["status"] = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
+            if isinstance(error, subprocess.TimeoutExpired) and time.monotonic() >= work_end:
+                result["status"] = "budget_exhausted"
             if published:
                 # Retain only the last coherent measurements. An early identity mismatch
                 # must leave an existing project untouched.
