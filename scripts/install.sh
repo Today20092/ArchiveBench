@@ -38,8 +38,8 @@ has_x264_x265() {
 }
 
 # Distribution FFmpeg packages lack libvmaf (checked: Ubuntu 24.04 and 26.04, Debian 13) or libx264 and
-# libx265 (Fedora 45), so fetch a pinned build. BtbN keeps a month's last build for two years: replace this one before August 2028,
-# together with the Linux pin in .github/actions/setup/action.yml.
+# libx265 (Fedora 45), so fetch a pinned build. BtbN keeps a month's last build for two years: replace
+# this one before August 2028, together with the Linux pin in .github/actions/setup/action.yml.
 install_linux_ffmpeg() {
   case "$(uname -m)" in
     x86_64) arch=linux64; sha=c733b4b2951e5957e15505f788b2c65a7a41b6da4b289e295852cc38079b4d2b ;;
