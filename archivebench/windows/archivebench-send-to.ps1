@@ -9,7 +9,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $exitCode = 0
 try {
-    Start-Transcript -Path (Join-Path $PSScriptRoot 'terminal-last-launch.log') -Force -ErrorAction SilentlyContinue | Out-Null
+    # The log is optional: another open launch may hold it, and -ErrorAction cannot silence that.
+    $logging = $false
+    try { Start-Transcript -Path (Join-Path $PSScriptRoot 'terminal-last-launch.log') -Force | Out-Null; $logging = $true } catch { }
     $command = Get-Command archivebench -CommandType Application -ErrorAction Stop | Select-Object -First 1
     function Invoke-ArchiveBench([string[]]$ArchiveArguments) {
         & $command.Source @ArchiveArguments
@@ -66,7 +68,7 @@ try {
     Write-Error $_ -ErrorAction Continue
     $exitCode = 1
 } finally {
-    Stop-Transcript -ErrorAction SilentlyContinue | Out-Null
+    if ($logging) { Stop-Transcript | Out-Null }
 }
 if (-not $InspectOnly -and -not $NoPause) { Read-Host 'Press Enter to finish; close this window when done' | Out-Null }
 if ($InspectOnly -or $NoPause) { exit $exitCode }
