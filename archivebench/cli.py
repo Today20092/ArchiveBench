@@ -275,6 +275,7 @@ EXAMPLES = {
     "scenes": "archivebench --json scenes D:/Footage/clip.mov --count 3",
     "bench": "archivebench --json bench D:/Footage/clip.mov --output runs/scout --depth scout",
     "optimize": "archivebench --json optimize runs/scout --priority time",
+    "timing": "archivebench --json timing runs/scout",
     "pack": "archivebench --json pack runs/scout/results.json --save D:/ArchivePresets",
     "calibrate": "archivebench --json calibrate apply runs/scout/results.json --floor 90",
     "workspace": "archivebench --json workspace init D:/ArchiveWorkspace",
@@ -1208,6 +1209,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--refine",
         help="Refine one point in an existing progressive run: variant:encoder:effort:quality",
     )
+    pbench.add_argument(
+        "--project-hours",
+        type=float,
+        help="Bayesian only. Hours of footage in the whole project, for the payback advice",
+    )
+    timed = commands.add_parser(
+        "timing", help="Check past time predictions and read stage times from saved runs"
+    )
+    timed.add_argument("runs", type=Path, nargs="*", help="Run folders or results.json files")
     optimize = commands.add_parser(
         "optimize", help="Compare measured tradeoffs without changing a run"
     )
@@ -1666,6 +1676,14 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 emit(report)
             else:
                 print(archive_overview.overview_text(report))
+        elif args.command == "timing":
+            from . import timing
+
+            found = timing.report(args.runs)
+            if args.json:
+                emit(found)
+            else:
+                print(timing.report_text(found))
         elif args.command == "plan":
             config = json.loads(args.config.read_text(encoding="utf-8"))
             validate_config(config)
@@ -2384,6 +2402,10 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     selected_encoders = bench_config.get("encoders", [])
                     if args.purpose:
                         bench_config["purpose"] = args.purpose
+                    if args.project_hours is not None:
+                        if not args.search or not 0 < args.project_hours < 1e6:
+                            raise ValueError("--project-hours needs --search and a positive number")
+                        bench_config["project_footage_seconds"] = args.project_hours * 3600
                     if args.prior_run:
                         bench_config["prior_seed"] = prior_suggestion(args.prior_run, bench_config)
                 footage = sum(float(s["seconds"]) for s in scenes)
