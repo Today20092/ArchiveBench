@@ -12,22 +12,92 @@ import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from . import core
 
 OWNER = ".lock-owner"
+RECOVERY = ".lock-recovery"
+HELD: set[Path] = set()
+# The kernel gives the first process ID namespace, the one outside every container, this fixed name.
+HOST_PID_NAMESPACE = "pid:[4026531836]"
 
 
-def process_alive(pid: int, started_before: float) -> bool:
-    """Whether `pid` still runs and already ran at `started_before`; when unsure, say it does."""
+def linux_stat(pid: int) -> list[bytes]:
+    """`/proc/PID/stat` from its third field on; the program name before it may hold anything."""
+    return Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()
+
+
+def linux_facts() -> dict[str, Any] | None:
+    """What later proves that this process is gone; None when `/proc` does not describe it."""
+    try:
+        # A container can show another process ID namespace's /proc, with other programs' facts.
+        if os.readlink("/proc/self") != str(os.getpid()):
+            return None
+        facts = {
+            "boot": Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip(),
+            "pid_namespace": os.readlink("/proc/self/ns/pid"),
+            # Clock ticks since boot, so setting the clock changes nothing.
+            "started": int(linux_stat(os.getpid())[19]),
+        }
+    except OSError, ValueError, IndexError:
+        return None
+    try:
+        machine = Path("/etc/machine-id").read_text(encoding="utf-8").strip()
+    except OSError, ValueError:
+        machine = ""
+    # The folder may be shared, and the machine ID itself is meant to stay private.
+    return {**facts, "machine": machine and core.fingerprint(["archivebench-lock", machine])}
+
+
+def owner_record() -> dict[str, Any]:
+    record: dict[str, Any] = {"pid": os.getpid(), "host": platform.node()}
+    if sys.platform == "linux":
+        record["linux"] = linux_facts()
+    return record
+
+
+def linux_owner_alive(pid: int, owner: Any) -> bool | None:
+    """Whether the recorded process runs; None unless this system can prove it."""
+    here = owner_record()
+    try:
+        then, now = owner["linux"], here["linux"]
+        if (owner["pid"], owner["host"]) != (pid, here["host"]):
+            return None
+        # Another container has its own process IDs; this one cannot look them up.
+        if then["pid_namespace"] != now["pid_namespace"]:
+            return None
+        if then["boot"] == now["boot"]:
+            return process_alive(pid, 0, then["started"])
+        # A restart ends every process, but only if this is the same machine: another one can
+        # share the name and folder. Containers can share a machine ID too, so they prove nothing.
+        same_machine = now["machine"] and then["machine"] == now["machine"]
+        return False if same_machine and now["pid_namespace"] == HOST_PID_NAMESPACE else None
+    except KeyError, TypeError:
+        return None
+
+
+def process_alive(pid: int, started_before: float, linux_started: int | None = None) -> bool:
+    """Whether `pid` still runs and is the same process; when unsure, say it does.
+
+    Windows compares its start with `started_before`, Linux with the exact `linux_started`.
+    """
     if os.name != "nt":
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
         except OSError:
+            pass  # Another user's process; its start time is still readable.
+        if linux_started is None:
             return True
-        return True
+        try:
+            stat = linux_stat(pid)
+            # Killed, and only waiting for its parent to collect it: no thread is left.
+            finished = stat[0] == b"Z" and stat[17] == b"1"
+            return int(stat[19]) == linux_started and not finished
+        except OSError, ValueError, IndexError:
+            return True
     # os.kill(pid, 0) sends Ctrl+C on Windows, so ask the kernel instead.
     kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
     kernel.OpenProcess.restype = ctypes.c_void_p
@@ -52,7 +122,7 @@ def process_alive(pid: int, started_before: float) -> bool:
 
 
 def lock_owner(root: Path) -> tuple[int | None, bool | None]:
-    """The lock's process ID and whether it runs; None when another computer may hold it."""
+    """The lock's process ID and whether it runs; None when nothing here can prove either."""
     lock = root / ".lock"
     try:
         pid = int(lock.read_text(encoding="utf-8"))
@@ -61,16 +131,25 @@ def lock_owner(root: Path) -> tuple[int | None, bool | None]:
         return None, None
     try:
         owner = json.loads((root / OWNER).read_text(encoding="utf-8"))
-        here = owner == {"pid": pid, "host": platform.node()}
     except OSError, ValueError:
-        here = False
+        return pid, None
+    if sys.platform == "linux":
+        return pid, linux_owner_alive(pid, owner)
+    here = owner == {"pid": pid, "host": platform.node()}
     return pid, process_alive(pid, written) if here else None
 
 
 def benchmark_blocker(root: Path, status: str | None = None) -> str | None:
     """Explain why a checkpoint is read-only. Only a writer may recover a dead lock."""
-    if (root / ".lock").exists() and lock_owner(root)[1] is not False:
-        return "Wait for the benchmark to finish, then reload the results."
+    lock = root / ".lock"
+    if lock.exists() and (running := lock_owner(root)[1]) is not False:
+        wait = "Wait for the benchmark to finish, then reload the results."
+        if running is None and sys.platform == "linux":
+            wait += (
+                " This system cannot tell whether it still runs. If no computer or container "
+                f"uses this folder, delete {lock}."
+            )
+        return wait
     if status == "running":
         return (
             "The benchmark stopped before it finished. Resume it with the same settings "
@@ -79,42 +158,97 @@ def benchmark_blocker(root: Path, status: str | None = None) -> str | None:
     return None
 
 
+def clear_dead_lock(root: Path) -> None:
+    pid, running = lock_owner(root)
+    if running is False:
+        (root / ".lock").unlink()
+        print(f"Recovered {root}: process {pid} stopped without unlocking.", file=sys.stderr)
+
+
 def release_stale_lock(root: Path) -> None:
     """Remove a lock only when this computer wrote it and that process is gone."""
     if lock_owner(root)[1] is not False:
         return
     # One recoverer at a time, or a second could delete the lock the first one just took.
     # On Windows the guard disappears with its process.
-    guard = root / ".lock-recovery"
+    guard = root / RECOVERY
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_TEMPORARY", 0)
     try:
         handle = os.open(guard, flags)
     except FileExistsError, PermissionError:
         return
     try:
-        pid, running = lock_owner(root)
-        if running is False:
-            (root / ".lock").unlink()
-            print(f"Recovered {root}: process {pid} stopped without unlocking.", file=sys.stderr)
+        clear_dead_lock(root)
     finally:
         os.close(handle)
         guard.unlink(missing_ok=True)
 
 
+def hold_folder(root: Path) -> int | None:
+    """Keep other runs on this Linux machine out of the folder until the handle closes.
+
+    The kernel drops the hold with its process. It need not reach other computers on a network
+    drive: only the machine that wrote `.lock` can prove its owner gone. None when the drive
+    cannot do this.
+    """
+    assert sys.platform == "linux"
+    import fcntl
+
+    try:
+        handle = os.open(root, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        os.close(handle)
+        if isinstance(error, BlockingIOError):
+            raise FileExistsError(17, "A run is using this folder", str(root / ".lock")) from None
+        return None
+    return handle
+
+
 @contextmanager
 def recoverable(root: Path) -> Generator[None]:
     """Clear a crashed run's lock and record this owner, around code that takes `core.locked`."""
-    release_stale_lock(root)
+    if sys.platform != "linux":
+        release_stale_lock(root)
+        with recorded(root):
+            yield
+        return
+    root.mkdir(parents=True, exist_ok=True)
+    folder = root.resolve()
+    if folder in HELD:  # This process's outer call already did the work.
+        yield
+        return
+    handle = hold_folder(root)
+    if handle is None:
+        yield
+        return
+    HELD.add(folder)
+    try:
+        clear_dead_lock(root)
+        (root / RECOVERY).unlink(missing_ok=True)  # Left by an older version.
+        with recorded(root):
+            yield
+    finally:
+        HELD.discard(folder)
+        os.close(handle)
+
+
+@contextmanager
+def recorded(root: Path) -> Generator[None]:
+    """Keep this process's owner record beside a lock it is about to take."""
     owner = root / OWNER
-    mine = json.dumps({"pid": os.getpid(), "host": platform.node()})
+    mine = owner_record()
     writes = not (root / ".lock").exists()
     if writes:
-        core.save(owner, json.loads(mine))
+        core.save(owner, mine)
     try:
         yield
     finally:
         try:
-            if writes and json.loads(owner.read_text(encoding="utf-8")) == json.loads(mine):
+            if writes and json.loads(owner.read_text(encoding="utf-8")) == mine:
                 owner.unlink()
         except OSError, ValueError:
             pass

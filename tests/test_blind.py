@@ -2,7 +2,6 @@
 
 import json
 from pathlib import Path
-import platform
 import shutil
 
 import pytest
@@ -295,7 +294,7 @@ def test_dead_local_locks_allow_read_only_preview_and_recover_vote_history(run, 
     history.mkdir(parents=True)
     for directory in (run, history):
         (directory / ".lock").write_text("123")
-        core.save(directory / locks.OWNER, {"pid": 123, "host": platform.node()})
+        core.save(directory / locks.OWNER, {**locks.owner_record(), "pid": 123})
     monkeypatch.setattr(locks, "process_alive", lambda *_: False)
     vote(BlindComparison(), run)
     assert (run / ".lock").read_text() == "123"

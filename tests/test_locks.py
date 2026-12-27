@@ -1,12 +1,14 @@
 import json
+import os
 import platform
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from archivebench import core
+from archivebench import cli, core, locks
 from archivebench.locks import OWNER, locked, process_alive
 
 HOLD_AND_CRASH = """
@@ -16,6 +18,32 @@ from archivebench.locks import locked
 with locked(Path(sys.argv[1])):
     os._exit(1)
 """
+
+
+DIE_WHILE_RECOVERING = """
+import os, sys
+from pathlib import Path
+from archivebench.locks import recoverable
+Path.unlink = lambda *_, **__: os._exit(9)
+with recoverable(Path(sys.argv[1])):
+    pass
+"""
+
+COMPETE = """
+import sys
+from pathlib import Path
+from archivebench.locks import locked
+print("ready", flush=True)
+sys.stdin.readline()
+try:
+    with locked(Path(sys.argv[1])):
+        print("won", flush=True)
+        sys.stdin.readline()
+except FileExistsError if sys.platform == "linux" else OSError:
+    print("lost", flush=True)
+"""
+
+linux = pytest.mark.skipif(sys.platform != "linux", reason="Uses the facts Linux records")
 
 
 def crash(folder):
@@ -80,14 +108,175 @@ def test_a_lock_this_computer_cannot_judge_is_kept(tmp_path, owner):
     assert (tmp_path / ".lock").exists()
 
 
-def test_a_reused_process_id_is_not_the_owner():
-    child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
-    try:
-        import time
+@pytest.fixture
+def child():
+    process = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    yield process
+    if process.poll() is None:
+        process.communicate(b"\n")
 
-        assert process_alive(child.pid, time.time())
-        if sys.platform == "win32":
-            assert not process_alive(child.pid, time.time() - 86400)
-    finally:
-        child.communicate(b"\n")
+
+def rewrite(folder, pid=None, **facts):
+    """Change the crashed run's process ID, or the facts only Linux records."""
+    record = folder / OWNER
+    owner = json.loads(record.read_text())
+    if pid:
+        (folder / ".lock").write_text(str(pid))
+        owner["pid"] = pid
+    if facts:
+        owner["linux"].update(facts)
+    record.write_text(json.dumps(owner))
+
+
+def test_a_stopped_process_is_not_alive(child):
+    assert process_alive(child.pid, time.time())
+    child.communicate(b"\n")
     assert not process_alive(child.pid, time.time())
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Needs a process start time")
+def test_a_reused_process_id_does_not_block_recovery(tmp_path, request):
+    crash(tmp_path)
+    # The other program can only start after the crash; a fixture argument would start it before.
+    rewrite(tmp_path, pid=request.getfixturevalue("child").pid)
+    # Windows compares the start time with the lock's age, Linux with the recorded start.
+    yesterday = time.time() - 86400
+    os.utime(tmp_path / ".lock", (yesterday, yesterday))
+    with locked(tmp_path):
+        assert (tmp_path / ".lock").read_text() == str(os.getpid())
+
+
+def test_a_recovery_that_was_killed_does_not_block_the_next(tmp_path):
+    crash(tmp_path)
+    killed = subprocess.run([sys.executable, "-c", DIE_WHILE_RECOVERING, str(tmp_path)])
+    assert killed.returncode == 9 and (tmp_path / ".lock").exists()
+    with locked(tmp_path):
+        pass
+    assert list(tmp_path.iterdir()) == []
+
+
+@linux
+def test_a_recovery_file_left_by_an_older_version_is_cleared(tmp_path):
+    crash(tmp_path)
+    (tmp_path / ".lock-recovery").touch()
+    with locked(tmp_path):
+        pass
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_runs_recovering_together_end_with_one_owner(tmp_path):
+    for attempt in range(3):
+        folder = tmp_path / str(attempt)
+        folder.mkdir()
+        crash(folder)
+        command = [sys.executable, "-c", COMPETE, str(folder)]
+        runs = [
+            subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            for _ in range(4)
+        ]
+        pipes = [(run.stdin, run.stdout) for run in runs]
+        assert all(out and out.readline() == "ready\n" for _, out in pipes)
+        for stdin, _ in pipes:
+            assert stdin
+            stdin.write("go\n")
+            stdin.flush()
+        said = [out.readline().strip() for _, out in pipes if out]
+        assert set(said) <= {"won", "lost"} and said.count("won") <= 1
+        if sys.platform == "linux":
+            winner = runs[said.index("won")].pid
+            assert locks.lock_owner(folder) == (winner, True)
+        for run in runs:
+            run.communicate("done\n")
+
+
+@linux
+def test_only_one_process_recovers_at_a_time(tmp_path):
+    assert sys.platform == "linux"  # For the type checker.
+    import fcntl
+
+    crash(tmp_path)
+    other = os.open(tmp_path, os.O_RDONLY)
+    fcntl.flock(other, fcntl.LOCK_EX)
+    with pytest.raises(FileExistsError) as refused:
+        with locks.recoverable(tmp_path):
+            pass
+    assert refused.value.filename == str(tmp_path / ".lock") and (tmp_path / ".lock").exists()
+    os.close(other)
+    with locks.recoverable(tmp_path):
+        assert not (tmp_path / ".lock").exists()
+
+
+def test_a_new_output_folder_gets_an_owner_record(tmp_path):
+    # `archivebench benchmark` may name a folder that does not exist yet.
+    with locks.recoverable(tmp_path / "new" / "run"), core.locked(tmp_path / "new" / "run"):
+        assert locks.lock_owner(tmp_path / "new" / "run") == (os.getpid(), True)
+
+
+@linux
+def test_a_nested_call_keeps_the_owner_record(tmp_path):
+    # `archivebench benchmark` wraps a progressive run, which locks the same folder again.
+    with locks.recoverable(tmp_path):
+        with locked(tmp_path):
+            assert locks.lock_owner(tmp_path) == (os.getpid(), True)
+        assert not (tmp_path / ".lock").exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+@linux
+def test_a_clock_change_does_not_release_a_running_owner(tmp_path):
+    with locked(tmp_path):
+        for moved in (-1e8, 1e8):
+            written = time.time() + moved
+            os.utime(tmp_path / ".lock", (written, written))
+            assert locks.lock_owner(tmp_path) == (os.getpid(), True)
+
+
+@linux
+def test_a_killed_run_its_parent_never_collected_is_recovered(tmp_path):
+    assert sys.platform == "linux"  # For the type checker.
+    # Common in containers, whose first process often collects nothing.
+    run = subprocess.Popen([sys.executable, "-c", HOLD_AND_CRASH, str(tmp_path)])
+    os.waitid(os.P_PID, run.pid, os.WEXITED | os.WNOWAIT)
+    try:
+        assert locks.lock_owner(tmp_path) == (run.pid, False)
+    finally:
+        run.wait()
+
+
+@linux
+@pytest.mark.parametrize(
+    "changed, container, running",
+    [
+        ({"boot": "earlier"}, False, False),
+        ({"boot": "earlier"}, True, None),
+        ({"boot": "earlier", "machine": "another"}, False, None),
+        ({"pid_namespace": "pid:[1]"}, False, None),
+    ],
+    ids=["reboot", "container-after-reboot", "same-name-machine", "another-container"],
+)
+def test_a_missing_process_proves_nothing_elsewhere(
+    tmp_path, monkeypatch, changed, container, running
+):
+    crash(tmp_path)
+    here = os.readlink("/proc/self/ns/pid")
+    monkeypatch.setattr(locks, "HOST_PID_NAMESPACE", "pid:[2]" if container else here)
+    rewrite(tmp_path, **changed)
+    assert locks.lock_owner(tmp_path)[1] is running
+
+
+@linux
+def test_a_lock_without_linux_facts_is_kept(tmp_path, monkeypatch, capsys):
+    """An older version, or Windows sharing its name with WSL, wrote only these two."""
+    crash(tmp_path)
+    record = tmp_path / OWNER
+    owner = json.loads(record.read_text())
+    record.write_text(json.dumps({"pid": owner["pid"], "host": owner["host"]}))
+    with pytest.raises(FileExistsError):
+        with locked(tmp_path):
+            pass
+    assert "delete" in (locks.benchmark_blocker(tmp_path) or "")
+    monkeypatch.setattr(cli, "benchmark", lambda _, output: core.locked(output).__enter__())
+    monkeypatch.setattr(sys, "argv", ["archivebench", "benchmark", "c", "--output", str(tmp_path)])
+    with pytest.raises(SystemExit):
+        cli.main()
+    assert "delete it only after checking" in capsys.readouterr().err
