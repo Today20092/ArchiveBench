@@ -788,9 +788,7 @@ def ranked_run(cached_run, synthetic_thorough, monkeypatch):
 
 
 @pytest.mark.parametrize("depth", ["standard", "thorough"])
-def test_resume_with_fewer_encoders_finishes_selected_scenes(
-    ranked_run, synthetic_thorough, depth
-):
+def test_resume_with_fewer_encoders_finishes_selected_scenes(ranked_run, synthetic_thorough, depth):
     run, _, scheduled = ranked_run
     samples = synthetic_thorough["samples"]
     samples.append({**samples[0], "start": 10})
@@ -834,7 +832,8 @@ def test_partial_upgrade_retains_matched_scores_at_any_depth(ranked_run, monkeyp
     run("quick")
     inputs["anchors"] = [30, 20]
     elapsed = 0
-    monkeypatch.setattr(progressive, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    start = progressive.time.monotonic()
+    monkeypatch.setattr(progressive, "time", SimpleNamespace(monotonic=lambda: start + elapsed))
 
     def observe(event):
         nonlocal elapsed
@@ -842,7 +841,9 @@ def test_partial_upgrade_retains_matched_scores_at_any_depth(ranked_run, monkeyp
             # Past the tuning allowance but still inside the fresh-check reserve.
             elapsed = 2000
 
-    partial = run("thorough", on_event=observe, stop_requested=lambda: restart != "budget" and elapsed > 0)
+    partial = run(
+        "thorough", on_event=observe, stop_requested=lambda: restart != "budget" and elapsed > 0
+    )
     if restart == "budget":
         assert partial["status"] == "budget_exhausted"
         assert not partial["validation_shortlist"]
@@ -877,7 +878,7 @@ def test_auto_uses_one_scorer_across_encoders(cached_run, synthetic_thorough, mo
     if source == "cpu cache":
         synthetic_thorough["scoring"] = "vmaf"
         run("quick")
-        synthetic_through["scoring"] = "auto"
+        synthetic_thorough["scoring"] = "auto"
     mixed = run("quick", folder="b", both=True)
     assert len(mixed["trials"]) == 4
     assert len(inputs["encodes"]) == 4
