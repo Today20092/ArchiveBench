@@ -2,12 +2,14 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from subprocess import CompletedProcess
 
 import pytest
 
-from archivebench import progressive, sampling
+from archivebench import budget, progressive, sampling
 from archivebench.cli import main
 from archivebench.progressive import suggest_scenes
 from archivebench.validation import validation_sections
@@ -287,6 +289,23 @@ def test_the_scan_stops_at_its_limit_and_names_what_it_left_out(tmp_path, monkey
     assert {w["signal"] for w in scan["not_looked_at"]} == {"images"}
     assert all(s["selection_method"] == "spacing" for s in scenes)
     assert scan["seconds"] >= 0
+
+
+def test_looks_run_together_in_order_and_keep_the_benchmark_deadline():
+    together, limits = threading.Barrier(sampling.LOOKS_AT_ONCE, timeout=10), []
+
+    def read(number):
+        together.wait()
+        limits.append(budget.deadline.get())
+        return number
+
+    token = budget.deadline.set(123.0)
+    try:
+        jobs = [(number,) for number in range(sampling.LOOKS_AT_ONCE)]
+        assert sampling.look(time.monotonic(), read, jobs) == [0, 1, 2, 3]
+    finally:
+        budget.deadline.reset(token)
+    assert limits == [123.0] * 4
 
 
 def test_the_scan_names_what_no_section_covers(tmp_path, monkeypatch):

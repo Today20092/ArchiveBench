@@ -650,18 +650,14 @@ def suggest_scenes(
         windows = min(6, int(duration / seconds))
         starts = [round((duration - seconds) * i / max(1, windows - 1), 6) for i in range(windows)]
         demanding_first = index % 2 == 1
-        observations = {}
-        for start in starts:
-            if time.monotonic() - started > sampling.SCAN_LIMIT_SECONDS:
-                not_looked_at += [
-                    {"path": clip["path"], "start": s, "signal": "images"}
-                    for s in starts[len(observations) :]
-                ]
-                break
-            metrics = observe(ffmpeg, path, start)
-            if metrics is None:
-                break
-            observations[start] = metrics
+        jobs = [(ffmpeg, path, start) for start in starts]
+        looked = dict(zip(starts, sampling.look(started, observe, jobs)))
+        not_looked_at += [
+            {"path": clip["path"], "start": start, "signal": "images"}
+            for start, metrics in looked.items()
+            if metrics is sampling.LATE
+        ]
+        observations = {s: m for s, m in looked.items() if m and m is not sampling.LATE}
         ranked = (
             rank_windows(observations, demanding_first)
             if len(observations) == windows
@@ -682,6 +678,9 @@ def suggest_scenes(
         "uncovered": sampling.uncovered(picks),
         "files_without_a_section": {"count": len(missed), "first": missed[:20]},
     }
+    thumbnails = sampling.together(
+        _thumbnail_data_url, [(ffmpeg, Path(p["path"]), p["start"]) for p in picks]
+    )
     scenes = [
         {
             **scene,
@@ -692,9 +691,9 @@ def suggest_scenes(
             "darkest": darkest,
             "grainiest": grainiest,
             "scan": scan,
-            "thumbnail": _thumbnail_data_url(ffmpeg, Path(scene["path"]), scene["start"]),
+            "thumbnail": thumbnail,
         }
-        for number, scene in enumerate(picks, 1)
+        for number, (scene, thumbnail) in enumerate(zip(picks, thumbnails), 1)
     ]
     scan["seconds"] = round(time.monotonic() - started, 2)
     return scenes

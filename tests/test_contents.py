@@ -189,6 +189,12 @@ def test_weak_or_mixed_signs_go_to_the_review_list(project, name, info):
     assert report["project_bytes"] == 5
 
 
+def test_a_lumix_clip_is_known_by_its_cameras_own_note(project):
+    note = {"tags": {"com.panasonic.Semi-Pro.metadata.xml": "<ClipMain/>"}}
+    project.add("P1000001.MOV", 5, video(note))
+    assert preview_contents(project.root)["groups"]["camera_clips"]["files"] == 1
+
+
 def test_earlier_archive_output_is_counted_but_not_offered(project):
     project.add("Archive/archive-manifest.json")
     project.add("Archive/C0001.mov", 5, video(CAMERA))
