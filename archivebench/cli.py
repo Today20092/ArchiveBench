@@ -360,6 +360,12 @@ def add_choice_arguments(parser: argparse.ArgumentParser, prefix: str = "") -> N
         help=prefix + "exception for one file, by its path inside the folder; repeatable",
     )
     parser.add_argument(
+        "--picks",
+        type=Path,
+        metavar="SELECTIONS.json",
+        help=prefix + "file exceptions from a saved `archivebench --json selections` result",
+    )
+    parser.add_argument(
         "--fewer-pixels",
         metavar="PRESET|SIZE",
         help=prefix
@@ -429,11 +435,16 @@ def choice_inputs(args: argparse.Namespace) -> dict[str, Any]:
     smaller = json.loads(args.preset.read_text(encoding="utf-8")) if args.preset else None
     if policies and smaller is None and not isinstance(fewer, dict):
         raise ValueError("The container, timecode, data and audio options need a preset")
+    picks = args.pick
+    if args.picks:
+        from .selections import load_picks
+
+        picks = [*(picks or []), *load_picks(args.picks, args.source)]
     return {
         "presets": option_presets(smaller, fewer, policies),
         "prefer": args.prefer,
         "group_choices": args.group,
-        "file_choices": args.pick,
+        "file_choices": picks,
         "use": args.use,
         "device": args.device,
         "playback_checks": args.playback_check,
@@ -459,7 +470,17 @@ def job_command(args: argparse.Namespace, selection_id: str) -> str:
     command = ["archivebench", "job", "create", "JOB.json", "--output", "ARCHIVE"]
     # One word per option, because a file name may start with a dash.
     command += [f"--source={args.source}"]
-    names = ("preset", "prefer", "group", "pick", "fewer_pixels", "container", "timecode", "data")
+    names = (
+        "preset",
+        "prefer",
+        "group",
+        "pick",
+        "picks",
+        "fewer_pixels",
+        "container",
+        "timecode",
+        "data",
+    )
     names += ("audio", "drop_audio_track", "use", "device", "playback_check", "playback_evidence")
     for name in names:
         value = getattr(args, name)
@@ -766,9 +787,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explain a saved job or a folder preview as one versioned JSON document for any "
         "agent; redacted by default and sends nothing",
     )
-    explain.add_argument("operation", help="job or contents")
+    explain.add_argument("operation", help="job, contents or record")
     explain.add_argument(
-        "target", type=Path, nargs="?", help="Job file for job; project folder for contents"
+        "target",
+        type=Path,
+        nargs="?",
+        help="Job file for job; project folder for contents; run or archive folder for record",
     )
     explain.add_argument(
         "--full-paths", action="store_true", help="Include paths, file names and error texts"
@@ -1631,15 +1655,20 @@ def run_explain(args: argparse.Namespace) -> dict[str, Any]:
 
     explain.require_operation(args.operation)
     if args.target is None:
-        raise ValueError("Name the job file or project folder to explain")
+        raise ValueError("Name the job file, project folder or finished folder to explain")
     require_sources([args.target])
-    if args.operation == "job":
+    if args.operation != "contents":
         preview = argparse.ArgumentParser(add_help=False)
         add_contents_arguments(preview)
         if any(getattr(args, action.dest) is not None for action in preview._actions):
             raise ValueError(
                 "Preview options apply to explain contents only; the saved job's settings apply"
             )
+    if args.operation == "record":
+        if args.full_paths:
+            raise ValueError("explain record never holds paths or file names; leave it out")
+        return explain.explain_record(args.target)
+    if args.operation == "job":
         return explain.explain_job(args.target, full_paths=args.full_paths)
     return explain.explain_contents(
         args.target,
@@ -1794,7 +1823,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
         elif args.command == "job":
             create_flags = ("source", "output", "preset", "exceptions", "container")
             create_flags += ("timecode", "data", "audio", "drop_audio_track", "client_rules")
-            choice_flags = ("prefer", "group", "pick")
+            choice_flags = ("prefer", "group", "pick", "picks")
             choice_flags += ("fewer_pixels", "use", "device", "playback_check", "playback_evidence")
             choice_flags += ("preview_id",)
             create_flags += choice_flags
@@ -1821,7 +1850,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             if args.operation == "create":
                 if args.config.exists():
                     raise FileExistsError(errno.EEXIST, "Job file exists", str(args.config))
-                choosing = bool(args.prefer or args.group or args.pick)
+                choosing = bool(args.prefer or args.group or args.pick or args.picks)
                 if not choosing and any(getattr(args, name) for name in choice_flags):
                     raise ValueError("Choose files with --prefer, --group or --pick first")
                 if choosing and args.exceptions:
@@ -2134,13 +2163,19 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             selected = preview_selections(args.source, marks=args.marks, edit=args.edit)
             if words := contents_words(selected):
                 selected["next"] = [shell_join(words)]
-                needs = [name for name in ("PRESET.json", "FEWER-PIXELS.json") if name in words]
+                needs = [
+                    name
+                    for name in ("PRESET.json", "FEWER-PIXELS.json", "SELECTIONS.json")
+                    if name in words
+                ]
                 if needs:
                     selected["next_needs_values"] = needs
             if args.json:
                 emit(selected)
             else:
                 print(selections_text(selected))
+                if "SELECTIONS.json" in words:
+                    print("\nThe list is long: first save the --json result as SELECTIONS.json.")
                 if words:
                     print(f"\nNext: preview these choices.\n  {selected['next'][0]}")
         elif args.command == "benchmark":

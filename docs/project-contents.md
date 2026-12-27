@@ -69,6 +69,7 @@ archivebench contents PROJECT --preset PRESET.json --fewer-pixels 1080p `
 
 - `--prefer` covers camera clips and finished exports. Without it, they stay unchanged.
 - `--group` changes one group, and `--pick` changes one file. A file choice wins over a group choice.
+- `--picks` reads many file choices from a saved [`selections` result](edit-selections.md#when-a-mark-changes-a-plan).
 - Unknown files stay unchanged until you pick the file, or the `unknown` group.
 - Each kind of smaller file needs its preset: `--preset` for `smaller`, `--fewer-pixels` for `fewer-pixels`.
 - If a file name starts with a dash, write the option with `=`: `"--pick=-take.mov=smaller"`.

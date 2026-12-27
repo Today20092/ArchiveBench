@@ -333,6 +333,58 @@ def test_command_is_read_only_and_prints_the_next_command(
     assert before == {p: p.read_bytes() for p in project.root.parent.rglob("*") if p.is_file()}
 
 
+def test_handover_lists_used_parts_sidecars_and_looks(project, edit):
+    a = project("Day 1/C0001.MP4")
+    project("Day 1/C0001M01.XML"), project("Day 1/C0001.srt"), project("Day 2/C0001.srt")
+    project("looks/Warm.cube")
+    media = span(90000, 300, 25)
+    look = {"OTIO_SCHEMA": "Effect.1", "metadata": {"path": "Z:\\\\luts\\\\warm.cube"}}
+    timeline = edit(
+        clip(a, media, source_range=span(90050, 100, 25), effects=[look]),
+        clip(a, media, source_range=span(90200, 40, 25), metadata={"lut": "Gone.3dl"}),
+    )
+    report = preview_selections(project.root, edit=timeline)
+    row = report["files"][0]
+    assert row["used_frames"] == [(50, 150), (200, 240)]
+    assert (row["handles"]["before"], row["handles"]["after"]) == (50, 60)
+    assert row["sidecars"] == ["Day 1/C0001.srt", "Day 1/C0001M01.XML"]
+    looks = {look["name"][-8:]: look["in_project"] for look in report["edit"]["look_files"]}
+    assert looks == {"arm.cube": "looks/Warm.cube", "Gone.3dl": None}
+    assert "50 before, 60 after" in selections_text(report)
+
+
+@pytest.mark.parametrize(
+    ("used_part", "outside"),
+    [(span(90250, 100, 25), 1), (span(0, 100, 25), 1), (span(90000, 100, 24), 0), ("bad", 0)],
+)
+def test_handles_are_unknown_when_the_used_part_is_unsure(project, edit, used_part, outside):
+    a = project("a.mov")
+    timeline = edit(clip(a, span(90000, 300, 25), source_range=used_part))
+    [row] = preview_selections(project.root, edit=timeline)["files"]
+    assert row["edit"] == "used in this edit" and row["handles"] is None
+    assert row["clips_outside_media"] == outside and row["clips_without_part"] == 1 - outside
+
+
+def test_a_long_list_goes_through_the_saved_result(project, marks, capsys, monkeypatch, tmp_path):
+    names = [f"Day 1/a long clip name {n:04}.mov" for n in range(300)]
+    for name in names:
+        project(name)
+    saved = marks({"reusable": "keep"}, **dict.fromkeys(names, "reusable"))
+    report = preview_selections(project.root, marks=saved)
+    words = selections.contents_words(report)
+    assert words[-2:] == ["--picks", "SELECTIONS.json"] and len(" ".join(words)) < 1000
+    result = tmp_path / "SELECTIONS.json"
+    result.write_text(json.dumps(report))
+    argv = ["archivebench", "--json", "contents", str(project.root), "--picks", str(result)]
+    monkeypatch.setattr(sys, "argv", argv)
+    cli.main()
+    assert json.loads(capsys.readouterr().out)["choices"]["files"] == dict.fromkeys(names, "keep")
+    with pytest.raises(ValueError, match="another folder"):
+        selections.load_picks(result, tmp_path)
+    with pytest.raises(ValueError, match="needs a saved"):
+        selections.load_picks(saved, project.root)
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
 def test_real_drop_frame_clip_with_several_sound_tracks(tmp_path, edit):
     path = tmp_path / "project" / "C0001.mov"

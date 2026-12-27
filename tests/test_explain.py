@@ -117,12 +117,43 @@ def test_contents_explanation_matches_contents(project, monkeypatch, capsys):
         assert totals[name]["peak"]["value"] == storage[name]["peak_bytes"]
 
 
+def test_finished_archive_explanation_matches_its_records(project, tmp_path, monkeypatch, capsys):
+    source, preset = project
+    job, output = tmp_path / "job.json", tmp_path / "archive"
+    archivebench(
+        monkeypatch, capsys, "job", "create", job, "--source", source, "--output", output,
+        "--preset", preset,
+    )  # fmt: skip
+    archivebench(monkeypatch, capsys, "job", "run", job, "--execute", "--accept-uncertain")
+    manifest = json.loads((output / "archive-manifest.json").read_text())
+    told = archivebench(monkeypatch, capsys, "explain", "record", output)
+    text = json.dumps(told)
+    assert "IGNORE" not in text and "Secret Client" not in text and "a.mp4" not in text
+    [verified] = [r for r in manifest["records"] if r["status"] == "verified"]
+    assert verified["source_hash"].rpartition(":")[2] not in text
+    assert verified["output_hash"].rpartition(":")[2] not in text
+    [record] = told["records"]
+    numbers_have_units(record)
+    assert record["files_by_status"]["verified"]["value"] == 1
+    assert record["files_with_saved_acceptance"]["value"] == 0
+    archivebench(
+        monkeypatch, capsys, "acceptance", "record", "--output", output, "--kind",
+        "quality-tradeoff", "--decision", "accept", "--reviewer", "Pat", "--note", "Private note",
+    )  # fmt: skip
+    told = archivebench(monkeypatch, capsys, "explain", "record", output)
+    assert told["records"][0]["files_with_saved_acceptance"]["value"] == 1
+    assert "Pat" not in json.dumps(told) and "Private note" not in json.dumps(told)
+    assert told["authority"]["approves"] == []
+
+
 @pytest.mark.parametrize(
     "words, message",
     [
         (["approve", "."], "Unsupported operation 'approve'"),
         (["job"], "Name the job file"),
         (["job", ".", "--prefer", "keep"], "explain contents only"),
+        (["record", ".", "--full-paths"], "never holds paths"),
+        (["record", __file__], "finished run or archive folder"),
     ],
 )
 def test_unsupported_requests_say_why(words, message, monkeypatch, capsys):

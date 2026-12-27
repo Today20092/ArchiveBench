@@ -38,7 +38,7 @@ For finished archives and client work:
 - `replay --scope CLIENT --goal smallest`: whether that order would have worked on saved projects. Report `cannot decide` as it is and claim no speed-up.
 - `offload FILE.json`: local against another computer, from the user's numbers. It sends nothing and permits no transfer.
 
-To hand a plan to another agent, use `explain job JOB.json` or `explain contents FOLDER`. Add `--full-paths` only when the user wants names in it. It approves and starts nothing.
+To hand a plan to another agent, use `explain job JOB.json` or `explain contents FOLDER`. For a finished run or archive, use `explain record FOLDER`; it opens no media, so it never proves that files are intact now. Add `--full-paths` to the first two only when the user wants names in it. It approves and starts nothing.
 
 After archiving, record what the user saw with `problem add`. It grants no acceptance or deletion. `job inspect` reports `summary.timing`; report `unknown` as unknown. Add `--sha256-list` to `recovery export` when another tool must check the copy. `evidence forget` removes one client from the private history and `evidence correct` records a correction; use them only when the user asks.
 
