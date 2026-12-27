@@ -849,11 +849,11 @@ def build_parser() -> argparse.ArgumentParser:
         action.add_argument(
             "--json", action="store_true", default=argparse.SUPPRESS, help="Machine output"
         )
-        if name in ("import", "rebuild"):
+        if name == "import":
             action.add_argument(
                 "sources",
                 type=Path,
-                nargs="+" if name == "import" else "*",
+                nargs="+",
                 help="Run folder, archive folder, or saved job JSON",
             )
         if name == "inspect":
@@ -867,7 +867,7 @@ def build_parser() -> argparse.ArgumentParser:
                 "--all-scopes", action="store_true", help="Every scope, each kept separate"
             )
             action.add_argument("--output", type=Path, help="New JSON file to write")
-        else:
+        elif name != "rebuild":
             action.add_argument(
                 "--scope",
                 required=name in ("import", "inspect", "forget"),
@@ -931,11 +931,15 @@ def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
     elif args.operation == "inspect":
         emit(evidence.inspect_document(args.scope, args.document))
     elif args.operation == "export":
-        if args.output and args.output.exists():
-            raise ValueError("Choose a new --output path")
         value = evidence.export(None if args.all_scopes else args.scope)
         if args.output:
-            save(args.output, value)
+            text = json.dumps(value, indent=2)
+            try:
+                stream = args.output.open("x", encoding="utf-8")
+            except FileExistsError:
+                raise ValueError("Choose a new --output path") from None
+            with stream:
+                stream.write(text)
             counts = {item["scope"]: len(item["documents"]) for item in value["scopes"]}
             emit({"export": str(args.output), "documents": counts})
         else:
@@ -950,9 +954,8 @@ def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             if not value["documents"]:
                 warnings.append("Nothing is indexed under that name; it is only refused later.")
         else:
-            value = evidence.rebuild(args.scope, args.sources, args.preview_id)
-            again = ["rebuild", *(["--scope", args.scope] if args.scope else [])]
-            again += [str(path) for path in args.sources]
+            value = evidence.rebuild(args.preview_id)
+            again = ["rebuild"]
             if value["forget_list"] == "unreadable":
                 warnings.append(
                     "The forget list cannot be read, so forgotten scopes would be accepted again. "
@@ -978,7 +981,6 @@ def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     "needs": ["SOURCE"],
                 }
                 for item in value["scopes_removed"] or []
-                if item["scope"] != args.scope
             ]
         emit(value)
 

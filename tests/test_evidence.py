@@ -5,6 +5,8 @@ import json
 import shutil
 import sqlite3
 import sys
+from contextlib import suppress
+from functools import partial
 
 import pytest
 
@@ -245,7 +247,7 @@ def test_kinds_values_and_unknowns_are_kept_as_recorded(run_a):
     assert measured["source"] == f"archivebench-fast-v1:{sha('card one')}"
     assert (skipped["status"], skipped["facts"]["reason"]) == ("skipped", "unreadable")
     assert (review["kind"], review["status"]) == ("human-judgment", "reject")
-    assert review["facts"]["matches_trial"] is True
+    assert review["facts"]["trial"] == measured["reference"]
     section = only_document(CLIENT_A)["facts"]["sections"]["sample-1"]
     assert (section["start_seconds"], section["time_base"]) == (3.0, "1/12800")
 
@@ -263,7 +265,7 @@ def test_archive_jobs_keep_every_outcome_and_separate_approval(tmp_path):
     ]
     assert rows["records/3"]["facts"]["reasons"] == ["timecode_policy"]
     assert "saving" in rows["records/2"]["facts"]["unknown"]
-    assert rows["selected/4"]["status"] == "unfinished"
+    assert rows["selected/4"]["status"] == "pending"
     assert rows["preset/estimates"]["kind"] == "predicted"
     assert rows["acceptance/quality-tradeoff"]["kind"] == "approval"
     assert rows["acceptance/visual"]["kind"] == "human-judgment"
@@ -320,7 +322,8 @@ def test_repeat_new_footage_new_setting_and_new_build_stay_distinguishable(tmp_p
 
 def test_missing_identities_are_unknown_not_guessed(tmp_path):
     record = run_record([trial("a", 10.125)])
-    del record["source_fingerprints"], record["environment"], record["trials"][0]["effort"]
+    del record["source_fingerprints"], record["environment"], record["identity"]
+    del record["trials"][0]["effort"]
     record["trials"].append({"id": "bare"})
     evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "old", record)])
     document = only_document(CLIENT_A)
@@ -331,24 +334,20 @@ def test_missing_identities_are_unknown_not_guessed(tmp_path):
     assert evidence.list_documents(CLIENT_A)["comparison"]["cannot_be_compared"] == 1
 
 
-def test_newer_result_shapes_import_with_predictions_apart(tmp_path):
+def test_newer_result_shapes_import(tmp_path):
     record = run_record([trial("a", 10.125, evidence_status="new")], source_aliases={"x": "y"})
     record["config"]["purpose"] = "client"
-    attempt = {"encoder": "libx265", "effort": "balanced", "quality": 26, "status": "below floor"}
-    attempt["prediction"] = {"vmaf": {"mean": 94.0, "sd": 1.0}, "other": {"mean": 1}}
-    record["discovery"] = {"attempts": [attempt], "winner": None}
+    record["discovery"] = {"attempts": [{"prediction": {"vmaf": {"mean": 94.0}}}]}
     evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "new", record)])
     document = only_document(CLIENT_A)
     assert document["facts"]["purpose"] == "client"
-    [guess] = [row for row in document["observations"] if row["kind"] == "predicted"]
-    assert [value["name"] for value in guess["facts"]["values"]] == ["vmaf"]
+    assert [row["status"] for row in document["observations"]] == ["measured", "skipped"]
 
 
 def test_fixed_comparison_keeps_unfinished_and_failed_work_once(tmp_path):
     work = {"sample": "sample-1", "variant": "match-source", "quality": 30}
     failed = {**work, "id": "f", "encoder": "av1_nvenc", "status": "failed", "reason": PRIVATE}
     pending = {**work, "id": "p", "encoder": "libsvtav1", "status": "pending"}
-    pending["estimated_seconds"] = 12.5
     record = run_record([trial("a", 10.125)], strategy="fixed", work=[failed, pending])
     record["skipped"] = [{**failed, "stage": "tuning"}]
     evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "fixed", record)])
@@ -357,9 +356,8 @@ def test_fixed_comparison_keeps_unfinished_and_failed_work_once(tmp_path):
         for row in only_document(CLIENT_A)["observations"][1:]
     ]
     assert rows == [
-        ("work/f", "measured", "failed"),
-        ("work/p", "predicted", "recorded"),
-        ("work/p", "measured", "pending"),
+        ("work/1", "measured", "failed"),
+        ("work/2", "measured", "pending"),
     ]
 
 
@@ -394,8 +392,8 @@ def test_sources_stay_byte_identical(tmp_path, run_a):
     before = contents()
     evidence.import_evidence(CLIENT_A, [run_a, job])
     evidence.export(None)
-    plan = evidence.rebuild(CLIENT_A, [run_a, job])
-    evidence.rebuild(CLIENT_A, [run_a, job], plan["preview_id"])
+    evidence.rebuild(evidence.rebuild()["preview_id"])
+    evidence.import_evidence(CLIENT_A, [run_a, job])
     forget(CLIENT_A)
     assert contents() == before
 
@@ -411,8 +409,8 @@ def test_a_failed_import_changes_nothing(tmp_path, run_a, monkeypatch):
         evidence.import_evidence(CLIENT_A, [run_b, tmp_path / "bad"])
     store, calls = evidence._store, []
 
-    def interrupted(db, scope_id, document):
-        calls.append(store(db, scope_id, document))
+    def interrupted(*args):
+        calls.append(store(*args))
         if len(calls) == 2:
             raise KeyboardInterrupt
         return calls[-1]
@@ -453,9 +451,9 @@ def test_forget_survives_rebuild_reimport_and_another_name(tmp_path, private_fol
             evidence.import_evidence(CLIENT_B, [run_a])
         # The other client's own evidence is untouched and can be imported again.
         evidence.import_evidence(CLIENT_B, [shared])
-        plan = evidence.rebuild(CLIENT_B, [shared])
+        plan = evidence.rebuild()
         assert plan["scopes_removed"] == [{"scope": CLIENT_B, "benchmarks": 1, "archive_jobs": 0}]
-        assert evidence.rebuild(CLIENT_B, [shared], plan["preview_id"])["forget_list"] == "kept"
+        assert evidence.rebuild(plan["preview_id"])["forget_list"] == "kept"
         assert evidence.list_scopes()["forgotten"] == 1
     assert results(evidence.import_evidence(CLIENT_A, [run_a], readd=True)) == ["imported"]
     assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["unchanged"]
@@ -466,7 +464,8 @@ def test_reset_returns_the_same_facts(run_a):
 
     def facts():
         document = only_document(CLIENT_A)
-        document.pop("imported_at")
+        # A new index has a new salt, and the short id comes from it.
+        del document["imported_at"], document["document"]
         return document
 
     before = facts()
@@ -509,11 +508,11 @@ def test_a_damaged_index_is_reported_and_rebuilt(run_a):
         with pytest.raises(evidence.DetailedError) as error:
             command()
         assert error.value.details["cause"] == "index_damaged"
-    plan = evidence.rebuild(CLIENT_A, [run_a])
+    plan = evidence.rebuild()
     assert (plan["state"], plan["forget_list"]) == ("damaged", "unreadable")
     assert path.read_bytes()[100:104] == b"\xff" * 4
-    done = evidence.rebuild(CLIENT_A, [run_a], plan["preview_id"])
-    assert results(done) == ["imported"]
+    evidence.rebuild(plan["preview_id"])
+    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["imported"]
 
 
 @pytest.mark.parametrize("foreign", ["text", "database"])
@@ -593,14 +592,301 @@ def test_commands_print_one_document_and_preview_before_removing(
     assert (error["reason"], error["cause"]) == ("invalid_input", "forgotten_scope")
 
 
-def test_diverged_copies_are_kept_apart_without_counting_shared_encodes_twice(tmp_path):
+def test_diverged_copies_are_reported_as_a_conflict(tmp_path):
     record = run_record([trial("a", 10.125), trial("b", 5.5, quality=26)])
     other = copy.deepcopy(record)
     other["trials"][1] = trial("c", 6.5, quality=28)
     one, two = write_run(tmp_path / "one", record), write_run(tmp_path / "two", other)
-    assert results(evidence.import_evidence(CLIENT_A, [one, two, one])) == [
-        "imported",
-        "imported",
-        "unchanged",
+    done = evidence.import_evidence(CLIENT_A, [one, two, one])
+    assert results(done) == ["imported", "conflict", "unchanged"]
+
+
+def test_an_earlier_copy_does_not_end_a_deeper_run(tmp_path):
+    scout = run_record([trial("a", 10.125)])
+    scout["config"]["depth"] = "scout"
+    deeper = {**scout, "status": "running", "config": {**scout["config"], "depth": "standard"}}
+    ended = {**deeper, "status": "completed"}
+    steps = [(deeper, "imported"), (scout, "conflict"), (ended, "updated")]
+    for number, (record, result) in enumerate(steps):
+        run = write_run(tmp_path / str(number), record)
+        assert results(evidence.import_evidence(CLIENT_A, [run])) == [result]
+
+
+# --- One test per defect found in the independent review of PR #101.
+
+
+def stored_bytes(folder):
+    return b"".join(path.read_bytes() for path in folder.iterdir())
+
+
+def test_a_query_never_shows_rows_written_after_it_started(tmp_path, run_a, monkeypatch):
+    run_b = write_run(tmp_path / "b", run_record([trial("b", 2.5)], footage="card two"))
+    evidence.import_evidence(CLIENT_A, [run_a])
+    expected = evidence.export([CLIENT_A])
+    monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, timeout=0))
+    read = evidence._documents
+
+    def another_program_writes(*args):
+        documents = read(*args)
+        monkeypatch.setattr(evidence, "_documents", read)
+        # Forgetting A frees row id 1, and importing B takes it.
+        with suppress(OSError, ValueError):
+            forget(CLIENT_A)
+        with suppress(OSError, ValueError):
+            evidence.import_evidence(CLIENT_B, [run_b])
+        return documents
+
+    monkeypatch.setattr(evidence, "_documents", another_program_writes)
+    exported = evidence.export([CLIENT_A])
+    assert exported == expected and sha("card two") not in json.dumps(exported)
+
+
+@pytest.mark.parametrize("name", ["", ".rebuild", ".rebuild-journal", "-journal"])
+def test_files_beside_or_in_place_of_the_index_are_never_changed(run_a, name):
+    path = evidence.index_path()
+    path.parent.mkdir()
+    foreign = path.with_name(path.name + name)
+    foreign.write_bytes(b"" if not name else b"someone's notes")
+    before = foreign.read_bytes()
+    with suppress(ValueError, OSError):
+        evidence.import_evidence(CLIENT_A, [run_a])
+    with suppress(ValueError, OSError):
+        evidence.rebuild(preview_id=evidence.rebuild()["preview_id"])
+    assert foreign.read_bytes() == before
+
+
+@pytest.mark.parametrize("command", ["forget", "rebuild"])
+def test_an_approval_covers_only_what_its_preview_showed(tmp_path, run_a, monkeypatch, command):
+    other = write_run(tmp_path / "other", run_record([trial("b", 2.5)]))
+    evidence.import_evidence(CLIENT_A, [run_a])
+    run = partial(evidence.forget, CLIENT_A) if command == "forget" else evidence.rebuild
+    make, written = evidence._preview_id, []
+
+    def another_program_writes(*args):
+        if not written:
+            written.append(True)
+            with suppress(OSError):
+                evidence.import_evidence(CLIENT_A, [other])
+        return make(*args)
+
+    monkeypatch.setattr(evidence, "_preview_id", another_program_writes)
+    preview = run()
+    monkeypatch.setattr(evidence, "_preview_id", make)
+    evidence.import_evidence(CLIENT_A, [other])
+    with pytest.raises(ValueError, match="changed since"):
+        run(preview_id=preview["preview_id"])
+    assert len(evidence.list_documents(CLIENT_A)["documents"]) == 2
+
+
+def test_a_busy_index_stops_a_rebuild_and_keeps_the_forget_list(run_a, monkeypatch):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    forget(CLIENT_A)
+    preview = evidence.rebuild()
+    before = evidence.index_path().read_bytes()
+
+    class Busy(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if "SELECT salt FROM secret" in sql:
+                error = sqlite3.OperationalError("database is locked")
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise error
+            return super().execute(sql, *args)
+
+    monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, factory=Busy))
+    with pytest.raises(OSError):
+        evidence.rebuild(preview_id=preview["preview_id"])
+    assert evidence.index_path().read_bytes() == before
+
+
+def test_forgotten_measurements_do_not_return_through_cached_trials(tmp_path, run_a):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    forget(CLIENT_A)
+    cached = trial("a", 10.125, cache_hit="cache")
+    record = run_record([trial("y", 3.5), cached], footage="card two")
+    with pytest.raises(ValueError, match="forgotten with another scope"):
+        evidence.import_evidence(CLIENT_B, [write_run(tmp_path / "later", record)])
+
+
+@pytest.mark.parametrize("known_footage", [True, False])
+def test_a_forgotten_unfinished_run_does_not_return_once_it_has_an_encode(tmp_path, known_footage):
+    unfinished, continued = run_record([], status="interrupted"), run_record([trial("a", 1.5)])
+    if not known_footage:
+        del unfinished["source_fingerprints"], continued["source_fingerprints"]
+    folder = write_run(tmp_path / "run", unfinished)
+    evidence.import_evidence(CLIENT_A, [folder])
+    forget(CLIENT_A)
+    write_run(folder, continued)
+    with pytest.raises(ValueError, match="forgotten with another scope"):
+        evidence.import_evidence(CLIENT_B, [folder])
+
+
+def leaves(value, path=()):
+    items = value.items() if isinstance(value, dict) else enumerate(value)
+    for key, item in items:
+        if isinstance(item, (dict, list)):
+            yield from leaves(item, (*path, key))
+        elif isinstance(item, str):
+            yield (*path, key)
+
+
+def marked(record, path, value):
+    record = copy.deepcopy(record)
+    parent = record
+    for key in path[:-1]:
+        parent = parent[key]
+    parent[path[-1]] = value
+    return record
+
+
+@pytest.mark.parametrize("marker", ["smith-wedding", "Smith Wedding clip.mov"])
+def test_no_string_a_person_can_type_reaches_the_index(tmp_path, private_folder, marker):
+    work: dict[str, object] = {"id": "w", "sample": "sample-1", "variant": "mine"}
+    work |= {"encoder": "libx265"}
+    work |= {"quality": 30, "status": "failed", "reason": "why"}
+    run = run_record(
+        [trial("a", 0.0, scoring_backend="libvmaf")],
+        work=[work],
+        validation_status="validated",
+        screening=[trial("s", 1.0)],
+        source_aliases={"source-2": "source-1"},
+    )
+    run["config"] |= {"purpose": "client", "depth": "scout"}
+    run["config"]["variants"] = [{"id": "mine", "label": "Mine", "pixel_format": "source"}]
+    run["samples"][0] |= {"stage": "tuning", "role": "representative"}
+    run["samples"][0]["video"] |= {"codec_name": "hevc", "pix_fmt": "yuv420p10le"}
+    review = {"trial": trial("a", 0)["id"], "decision": "accept", "method": "native"}
+    review |= {"time": "2026-12-26T09:00:00+00:00", "candidate": {"sha256": sha("a")}}
+    archive = write_job(tmp_path / "archive", ["verified", "failed", "keep_original"])
+    manifest = json.loads((archive / "archive-manifest.json").read_text(encoding="utf-8"))
+    acceptance = manifest["replacement_acceptance"]
+    sources = []
+
+    def add(run=run, review=review, manifest=manifest):
+        # A number of its own keeps each copy a separate run and a separate job.
+        number = len(sources) + 1
+        folder = write_run(tmp_path / f"copy {number}", copy.deepcopy(run))
+        copied = json.loads((folder / "results.json").read_text(encoding="utf-8"))
+        copied["trials"][0]["timings"] = [float(number)]
+        write_run(folder, copied)
+        save(folder / "visual-reviews.json", [review])
+        numbered = copy.deepcopy(manifest)
+        numbered["job"]["copy"] = number
+        save(folder / "archive-manifest.json", numbered)
+        sources.append(folder)
+
+    for path in leaves(run):
+        add(run=marked(run, path, marker))
+    for path in leaves(review):
+        add(review=marked(review, path, marker))
+    for path in leaves(manifest):
+        add(manifest=marked(manifest, path, marker))
+    add(manifest={**manifest, "replacement_acceptance": {marker: acceptance["visual"]}})
+    add(run={**run, "source_fingerprints": {marker: marker}})
+    done = evidence.import_evidence(CLIENT_A.replace("Smith", "Client"), sources)
+    assert set(results(done)) == {"imported"}
+    exported = json.dumps(evidence.export(None)).casefold()
+    stored = stored_bytes(private_folder).lower()
+    for part in {marker.casefold(), "smith", "clip.mov"}:
+        assert part.encode() not in stored and part not in exported
+
+
+def test_export_creates_its_file_and_leaves_neighbours_alone(tmp_path, run_a, monkeypatch, capsys):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    neighbour, target = tmp_path / "client.json.tmp", tmp_path / "client.json"
+    neighbour.write_text("mine", encoding="utf-8")
+    cli_json(monkeypatch, capsys, "export", "--scope", CLIENT_A, "--output", target)
+    assert neighbour.read_text(encoding="utf-8") == "mine"
+    late, export = tmp_path / "late.json", evidence.export
+
+    def another_program_writes(scopes):
+        late.write_text("theirs", encoding="utf-8")
+        return export(scopes)
+
+    monkeypatch.setattr(evidence, "export", another_program_writes)
+    with pytest.raises(SystemExit):
+        cli_json(monkeypatch, capsys, "export", "--scope", CLIENT_A, "--output", late)
+    assert late.read_text(encoding="utf-8") == "theirs"
+
+
+def test_an_older_copy_never_removes_newer_facts(tmp_path, run_a):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    before = only_document(CLIENT_A)
+    reviews = json.loads((run_a / "visual-reviews.json").read_text(encoding="utf-8"))
+    (run_a / "visual-reviews.json").unlink()
+    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["kept newer"]
+    # More encodes, but without the saved rejection: neither copy is wholly newer.
+    write_run(run_a, run_record([trial("a", 10.125), trial("b", 5.5, quality=30)]))
+    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["conflict"]
+    # The same encode with another score and nothing that says which came first.
+    write_run(run_a, run_record([trial("a", 10.125, vmaf=80.0)]))
+    save(run_a / "visual-reviews.json", reviews)
+    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["conflict"]
+    assert only_document(CLIENT_A) == before
+    # Finer scoring and a later decision are recorded as such, so they do replace.
+    write_run(run_a, run_record([trial("a", 10.125, vmaf=95.0, ssim=0.99)]))
+    reviews[0] |= {"decision": "accept", "time": "2026-12-26T11:00:00+00:00"}
+    save(run_a / "visual-reviews.json", reviews)
+    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["updated"]
+
+
+def test_an_older_archive_copy_never_undoes_a_verified_file(tmp_path):
+    folder = tmp_path / "archive"
+    for statuses, expected in (
+        (["pending"], "imported"),
+        (["verified"], "updated"),
+        (["pending"], "kept newer"),
+        (["original_deleted"], "conflict"),
+    ):
+        done = evidence.import_evidence(CLIENT_A, [write_job(folder, statuses)])
+        assert results(done) == [expected]
+    assert only_document(CLIENT_A)["observations"][0]["status"] == "verified"
+
+
+def test_every_recorded_timing_counts_as_an_encode(tmp_path):
+    record = run_record([trial("a", 11.0, timings=[10.0, 11.0, 12.0])])
+    evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "one", record)])
+    counts = evidence.list_documents(CLIENT_A)["comparison"]
+    assert (counts["measurements"], counts["repeat_timings"]) == (3, 2)
+
+
+def test_unchecked_media_never_proves_a_match(tmp_path, run_a):
+    for name, timing in (("one", 1.5), ("two", 2.5)):
+        record = run_record([trial(name, timing)], strategy="fixed", identity=sha(name))
+        del record["source_fingerprints"]
+        folder = write_run(tmp_path / name, record)
+        save(folder / "sample-1" / "reference.json", {"sha256": sha("stale")})
+        evidence.import_evidence(CLIENT_A, [folder])
+    assert evidence.list_documents(CLIENT_A)["comparison"]["repeat_timings"] == 0
+    evidence.import_evidence(CLIENT_B, [run_a])
+    [review] = [
+        row for row in only_document(CLIENT_B)["observations"] if row["kind"] == "human-judgment"
     ]
-    assert evidence.list_documents(CLIENT_A)["comparison"]["measurements"] == 3
+    assert "matches_trial" not in review["facts"]
+    assert "whether the reviewed media still matches" in review["facts"]["unknown"]
+
+
+def test_fixed_runs_of_one_experiment_are_repeats(tmp_path):
+    for name, timing in (("one", 1.5), ("two", 2.5)):
+        record = run_record([trial("a", timing)], strategy="fixed")
+        del record["source_fingerprints"]
+        evidence.import_evidence(CLIENT_A, [write_run(tmp_path / name, record)])
+    assert evidence.list_documents(CLIENT_A)["comparison"]["repeat_timings"] == 1
+
+
+def test_archived_files_do_not_claim_the_latest_tool_build(tmp_path):
+    folder = write_job(tmp_path / "archive", ["verified"])
+    manifest = json.loads((folder / "archive-manifest.json").read_text(encoding="utf-8"))
+    manifest["hardware"] = {"tools": run_record([])["tools"]}
+    save(folder / "archive-manifest.json", manifest)
+    evidence.import_evidence(CLIENT_A, [folder])
+    record = only_document(CLIENT_A)["observations"][0]
+    assert record["build"] is None and "tool build" in record["facts"]["unknown"]
+
+
+def test_a_saved_job_checks_the_lock_before_opening_its_manifest(tmp_path):
+    folder = write_job(tmp_path / "archive", ["verified"])
+    manifest = json.loads((folder / "archive-manifest.json").read_text(encoding="utf-8"))
+    save(folder / "archive-job.json", {**manifest["job"], "progress": True})
+    (folder / ".lock").write_text("1", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        evidence.import_evidence(CLIENT_A, [folder / "archive-job.json"])

@@ -1,18 +1,20 @@
 """A private, rebuildable index of evidence ArchiveBench already saved.
 
 `results.json`, `visual-reviews.json` and `archive-manifest.json` stay the source of truth: this
-module only reads them, and only when the user imports them. It copies a fixed list of fields, so
-paths, file names, labels, notes and error text never enter the index. The one thing the index
-owns is the list of forgotten projects.
+module only reads them, and only when the user imports them. It copies numbers, hashes and words
+from a closed list, so nothing a person typed can enter the index except the scope name. The one
+thing the index owns is the list of forgotten evidence.
 """
 
 import hashlib
 import hmac
 import json
 import math
+import os
 import re
 import secrets
 import sqlite3
+import tempfile
 import unicodedata
 from collections import Counter
 from collections.abc import Generator, Iterable
@@ -23,10 +25,12 @@ from typing import Any
 
 from . import core
 from .archive import MANIFEST, DetailedError
-from .calibration import _profile_file
-from .formats import retention
+from .calibration import PURPOSES, _profile_file
+from .encoders import EFFORTS, SPECS
+from .formats import PIXEL_FORMATS, RESOLUTIONS, format_variants, retention
 from .jobs import keep_reason
 from .locks import lock_owner, locked
+from .progressive import DEPTHS
 
 Row = dict[str, Any]
 
@@ -34,27 +38,24 @@ SCHEMA_VERSION = 1
 # "ABev" in the SQLite header. It tells our file from any other database, even a damaged one.
 APPLICATION_ID = 0x41426576
 
+# A mark is a keyed hash of something that identifies evidence. Forgetting keeps only the marks.
 SCHEMA = """
-CREATE TABLE scope (
-    id INTEGER PRIMARY KEY,
-    key TEXT NOT NULL UNIQUE,
-    name TEXT NOT NULL
-);
+CREATE TABLE scope (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL);
 CREATE TABLE document (
     id INTEGER PRIMARY KEY,
     scope_id INTEGER NOT NULL REFERENCES scope ON DELETE CASCADE,
     key TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('benchmark', 'archive-job')),
     status TEXT,
-    content TEXT NOT NULL,
     imported_at TEXT NOT NULL,
     facts TEXT NOT NULL,
     UNIQUE (scope_id, key)
 );
-CREATE TABLE identity (
+CREATE TABLE mark (
     document_id INTEGER NOT NULL REFERENCES document ON DELETE CASCADE,
-    value TEXT NOT NULL,
-    PRIMARY KEY (document_id, value)
+    digest TEXT NOT NULL,
+    proves_run INTEGER NOT NULL,
+    PRIMARY KEY (document_id, digest)
 ) WITHOUT ROWID;
 CREATE TABLE observation (
     id INTEGER PRIMARY KEY,
@@ -63,6 +64,7 @@ CREATE TABLE observation (
     kind TEXT NOT NULL CHECK (kind IN ('predicted', 'measured', 'human-judgment', 'approval')),
     status TEXT,
     event TEXT,
+    encodes INTEGER,
     source TEXT,
     section TEXT,
     setting TEXT,
@@ -71,11 +73,7 @@ CREATE TABLE observation (
     facts TEXT NOT NULL
 );
 CREATE INDEX observation_document ON observation (document_id);
-CREATE TABLE forgotten (
-    digest TEXT PRIMARY KEY,
-    what TEXT NOT NULL CHECK (what IN ('scope', 'evidence')),
-    forgotten_at TEXT NOT NULL
-) WITHOUT ROWID;
+CREATE TABLE forgotten (digest TEXT PRIMARY KEY, what TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE secret (salt BLOB NOT NULL);
 """
 
@@ -89,8 +87,6 @@ UNITS = {
     "preparation_seconds": "s",
     "scoring_seconds": "s",
     "work_seconds": "s",
-    "evaluation_seconds": "s",
-    "estimated_seconds": "s",
     "vmaf": "VMAF 0-100",
     "vmaf_p5": "VMAF 0-100",
     "ssim": "SSIM 0-1",
@@ -104,7 +100,22 @@ UNITS = {
 }
 TRIAL_VALUES = ("bytes", "encode_seconds", "timings", "preparation_seconds", "scoring_seconds")
 TRIAL_VALUES += ("work_seconds", "vmaf", "vmaf_p5", "ssim")
-IDS = ("event", "source", "section", "setting", "build", "machine")
+IDS = ("event", "encodes", "source", "section", "setting", "build", "machine")
+
+
+# Every word that may be stored. Records also hold words a person typed, such as variant ids.
+WORDS = {
+    *(*SPECS, *EFFORTS, *PIXEL_FORMATS, *RESOLUTIONS, *DEPTHS, *PURPOSES),
+    *"h264 hevc av1 vp9 prores dnxhd mjpeg mpeg2video mpeg4 ffv1".split(),
+    *"fixed tune progressive tuning validation capability".split(),
+    *"libvmaf libvmaf_cuda xpsnr mov mp4 mkv copy aac none drop preserve reject accept".split(),
+    *"native browser editor running completed budget_exhausted interrupted failed pending".split(),
+    *"verified keep_original not_worth_encoding original_deleted finished stopped".split(),
+    *"accepted-uncertain historical-scope-matches no-compatible-encodes".split(),
+    *"validated incomplete unavailable".split(),
+    *("not selected", "not started", "not requested", "no qualifying tuning candidates"),
+    "no tier-meeting candidates to validate",
+}
 
 
 # --- Reading one field of an untrusted record. Anything unexpected becomes None, never a guess.
@@ -118,11 +129,13 @@ def _rows(value: Any) -> list[Row]:
     return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
 
 
-def _text(value: Any) -> str | None:
-    """A short technical word such as an encoder or GPU name; anything path-like is refused."""
-    # No slash, backslash or colon, so neither a path nor a drive letter can pass.
-    known = isinstance(value, str) and re.fullmatch(r"[\w .,;+()\[\]@#&®™-]{1,160}", value)
-    return value if known else None
+def _word(value: Any) -> str | None:
+    """A known technical word, "other" for any other text, None when nothing was recorded."""
+    if not isinstance(value, str):
+        return None
+    # Some statuses add free text after punctuation: "stopped: <error>", "validated (2 of 3 ...)".
+    word = re.split(r"[:;(]", value)[0].strip()
+    return word if word in WORDS else "other"
 
 
 def _number(value: Any) -> int | float | None:
@@ -130,21 +143,25 @@ def _number(value: Any) -> int | float | None:
     return value if known else None
 
 
+def _match(pattern: str, value: Any) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch(pattern, value, re.ASCII) else None
+
+
 def _sha(value: Any) -> str | None:
-    known = isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
-    return value if known else None
+    return _match(r"[0-9a-f]{64}", value)
 
 
 def _ratio(value: Any) -> str | None:
-    known = isinstance(value, str) and re.fullmatch(r"\d{1,12}(/\d{1,12})?", value)
-    return value if known else None
+    return _match(r"\d{1,12}(/\d{1,12})?", value)
 
 
 def _time(value: Any) -> str | None:
+    """The moment in UTC, so that two of them compare as text; None without a time zone."""
     try:
-        return datetime.fromisoformat(value).isoformat()
+        moment = datetime.fromisoformat(value)
     except TypeError, ValueError:
         return None
+    return moment.astimezone(timezone.utc).isoformat() if moment.tzinfo else None
 
 
 def _reason(message: Any) -> str:
@@ -182,84 +199,63 @@ def _load(path: Path) -> Any:
         raise ValueError(f"Not a readable JSON record: {path}") from error
 
 
-def _idle(folder: Path) -> None:
+def _record(folder: Path, name: str, rows: str) -> Row:
     # On Windows, reading a record while its run replaces it could make that run fail.
     if (folder / ".lock").exists() and lock_owner(folder)[1] is not False:
         raise FileExistsError(17, "A run is using this folder", str(folder / ".lock"))
+    record = _load(folder / name)
+    if not isinstance(record, dict) or not isinstance(record.get(rows), list):
+        raise ValueError(f"Not an ArchiveBench record: {folder / name}")
+    if record.get("version", 1) != 1:
+        raise ValueError(f"Unsupported version in {folder / name}")
+    return record
 
 
-# --- Saved records to observations. Each parser returns one document:
-#     kind, status, facts, identities (what proves it is the same run) and observations.
+# --- Saved records to observations. Each parser returns one document: kind, status, facts,
+#     observations, `run` (what proves it is the same run) and `marks` (what else identifies it).
 
 
 def _observation(reference: str, kind: str, status: str | None, facts: Row, **ids: Any) -> Row:
-    return {
-        "reference": reference,
-        "kind": kind,
-        "status": status,
-        **{name: ids.get(name) for name in IDS},
-        "facts": facts,
-    }
+    ids = {name: ids.get(name) for name in IDS}
+    return {"reference": reference, "kind": kind, "status": status, **ids, "facts": facts}
 
 
 def _tools(tools: Row) -> tuple[Row, str | None]:
-    """Version and binary hash of each tool, and one identity for the build."""
+    """Version number and binary hash of each tool, and one identity for the build."""
     known = {}
     for name in ("ffmpeg", "ffprobe"):
         tool = _dict(tools.get(name))
-        # The full version text lists build paths; keep only the version word.
-        words = str(tool.get("version", "")).split()
-        version = _text(words[2]) if words[1:2] == ["version"] and len(words) > 2 else None
-        known[name] = {"version": version, "sha256": _sha(tool.get("sha256"))}
+        # The rest of the version text names the packager and lists build paths.
+        version = re.match(r"\w+ version n?(\d+(?:\.\d+)+)", str(tool.get("version")), re.ASCII)
+        known[name] = {"version": version and version[1], "sha256": _sha(tool.get("sha256"))}
     return known, _combined(*(tool["sha256"] for tool in known.values()))
 
 
-def _setting(row: Row) -> tuple[Row, str | None]:
-    setting = {
-        "encoder": _text(row.get("encoder")),
-        # Records from before effort profiles used the balanced one (see aggregate_configs).
-        "effort": _text(row.get("effort", "balanced")),
-        "quality": _number(row.get("quality")),
-        "variant": _text(row.get("variant")),
-        "pixel_format": _text(row.get("pixel_format")),
-        "resolution": _text(row.get("resolution")),
-        "width": _number(row.get("width")),
-        "height": _number(row.get("height")),
-    }
-    # A variant name is only a label for the format fields beside it.
-    return setting, _combined(*(value for name, value in setting.items() if name != "variant"))
-
-
-def _sections(result: Row, folder: Path) -> dict[str, Row]:
-    """Measured footage sections by sample id, with the identities ArchiveBench already computed."""
+def _sections(result: Row) -> dict[str, Row]:
+    """Measured footage sections by sample id, with the identities the run already computed."""
     prints = list(_dict(result.get("source_fingerprints")).values())
     planned = _rows(_dict(result.get("config")).get("samples"))
     sections = {}
     for sample in _rows(result.get("samples")):
-        name = _text(sample.get("id"))
+        name = _match(r"(sample|validation)-\d{1,6}", sample.get("id"))
         if name is None:
             continue
-        number = re.fullmatch(r"source-(\d{1,6})", str(sample.get("source_id")))
-        position = int(number[1]) - 1 if number else -1
+        number = _match(r"source-\d{1,6}", sample.get("source_id"))
+        position = int(number.removeprefix("source-")) - 1 if number else -1
         source = _sha(prints[position]) if 0 <= position < len(prints) else None
         start = _number(sample.get("start"))
-        tuning = re.fullmatch(r"sample-(\d{1,6})", name)
-        if start is None and tuning and 0 < int(tuning[1]) <= len(planned):
-            start = _number(planned[int(tuning[1]) - 1].get("start"))
-        reference = None
-        if re.fullmatch(r"[\w-]+", name) and (folder / name / "reference.json").is_file():
-            reference = _sha(_dict(_load(folder / name / "reference.json")).get("sha256"))
-        video = _dict(sample.get("video"))
-        seconds = _number(sample.get("seconds"))
-        identity = _combined("source", source, start, seconds)
+        index = int(name.partition("-")[2]) - 1
+        if start is None and name.startswith("sample") and 0 <= index < len(planned):
+            start = _number(planned[index].get("start"))
+        video, seconds = _dict(sample.get("video")), _number(sample.get("seconds"))
         sections[name] = {
-            "identity": identity or _combined("reference", reference),
-            "identity_basis": "source" if identity else "reference" if reference else None,
+            # Without a source identity, only the same experiment proves the same section: a run
+            # identity binds the footage hashes, settings, tools and machine.
+            "identity": _combined(source, start, seconds)
+            or _combined(_sha(result.get("identity")), name),
             "source": f"archivebench-fast-v1:{source}" if source else None,
-            "source_in_run": f"source-{position + 1}" if number else None,
-            "reference_sha256": reference,
-            "stage": _text(sample.get("stage", "tuning")),
-            "role": _text(sample.get("role")),
+            "source_in_run": number,
+            "stage": _word(sample.get("stage", "tuning")),
             "start_seconds": start,
             "seconds": seconds,
             "source_seconds": _number(sample.get("source_seconds")),
@@ -268,9 +264,8 @@ def _sections(result: Row, folder: Path) -> dict[str, Row]:
             "frames": _number(video.get("frames")),
             "width": _number(video.get("width")),
             "height": _number(video.get("height")),
-            "codec": _text(video.get("codec_name")),
-            "pixel_format": _text(video.get("pix_fmt")),
-            "color_transfer": _text(video.get("color_transfer")),
+            "codec": _word(video.get("codec_name")),
+            "pixel_format": _word(video.get("pix_fmt")),
             "original_bits_per_second": _number(sample.get("original_bps")) or None,
         }
     return sections
@@ -286,155 +281,121 @@ def _origin(trial: Row) -> str:
 
 
 def _benchmark(folder: Path) -> Row:
-    _idle(folder)
-    path = folder / "results.json"
-    result = _load(path)
-    if not isinstance(result, dict) or not isinstance(result.get("trials"), list):
-        raise ValueError(f"Not an ArchiveBench results record: {path}")
-    if result.get("version", 1) != 1:
-        raise ValueError(f"Unsupported results version in {path}")
+    result = _record(folder, "results.json", "trials")
     config, environment = _dict(result.get("config")), _dict(result.get("environment"))
     tools, build = _tools(_dict(result.get("tools")))
-    machine = _sha(environment.get("hardware_identity"))
-    sections = _sections(result, folder)
-    observations = []
+    machine, run_identity = _sha(environment.get("hardware_identity")), _sha(result.get("identity"))
+    sections = _sections(result)
+    try:
+        variants = {variant["id"]: variant for variant in format_variants(config)}
+    except ValueError, TypeError, KeyError:
+        variants = {}
+    observations: list[Row] = []
 
-    def add(reference: str, status: str | None, row: Row, facts: Row, kind: str = "measured"):
-        setting, setting_id = _setting(row)
-        name = _text(row.get("sample"))
+    def add(reference: str, status: str | None, row: Row, facts: Row, **ids: Any) -> None:
+        # A variant id is the user's own word; the format it stands for is not.
+        row = {**_dict(variants.get(str(row.get("variant")))), **row}
+        setting = {
+            "encoder": _word(row.get("encoder")),
+            # Records from before effort profiles used the balanced one (see aggregate_configs).
+            "effort": _word(row.get("effort", "balanced")),
+            "quality": _number(row.get("quality")),
+            "pixel_format": _word(row.get("pixel_format")),
+            "resolution": _word(row.get("resolution")),
+            "width": _number(row.get("width")),
+            "height": _number(row.get("height")),
+        }
+        name = _match(r"(sample|validation)-\d{1,6}", row.get("sample"))
         section = sections.get(name or "", {})
-        event = None
-        if status == "measured" and _sha(row.get("sha256")) and row.get("timings"):
-            # The encoded bytes and the exact clock readings name one encode, wherever it is copied.
-            event = _combined(row["sha256"], _values(row, ["timings"])[0] or None)
-        observations.append(
-            _observation(
-                reference,
-                kind,
-                status,
-                {"settings": setting, "section": name, **facts},
-                event=event,
-                source=section.get("source"),
-                section=section.get("identity"),
-                setting=setting_id,
-                build=build,
-                machine=machine,
-            )
-        )
-        return event
+        ids |= {"source": section.get("source"), "section": section.get("identity")}
+        ids |= {"setting": None if "other" in setting.values() else _combined(*setting.values())}
+        facts = {"settings": setting, "section": name, **facts}
+        ids |= {"build": build, "machine": machine}
+        observations.append(_observation(reference, "measured", status, facts, **ids))
 
-    fresh = []
-    for index, trial in enumerate(_rows(result["trials"])):
+    fresh, numbers = [], {}
+    for number, trial in enumerate(_rows(result["trials"]), 1):
+        numbers.setdefault(str(trial.get("id")), number)
         values, unknown = _values(trial, TRIAL_VALUES)
         values += _values(trial, ("xpsnr_y", "xpsnr_u", "xpsnr_v", "xpsnr_min"))[0]
+        timings = next((v["value"] for v in values if v["name"] == "timings"), None)
+        # The encoded bytes and the exact clock readings name one trial, wherever it is copied.
+        event = _combined(_sha(trial.get("sha256")), timings)
         facts = {
-            "stage": _text(trial.get("stage", "tuning")),
+            "stage": _word(trial.get("stage", "tuning")),
             "origin": _origin(trial),
             "values": values,
             "encoded_sha256": _sha(trial.get("sha256")),
             "score_every_nth_frame": _number(trial.get("subsample")),
-            "scoring_backend": _text(trial.get("scoring_backend")),
+            "scoring_backend": _word(trial.get("scoring_backend")),
             "unknown": unknown,
         }
-        name = _text(trial.get("id")) or f"number-{index + 1}"
-        event = add(f"trials/{name}", "measured", trial, facts)
+        encodes = len(timings) if event and isinstance(timings, list) else None
+        add(f"trials/{number}", "measured", trial, facts, event=event, encodes=encodes)
         if event and facts["origin"] == "fresh":
             fresh.append(event)
-    for index, screen in enumerate(_rows(result.get("screening"))):
+    for number, screen in enumerate(_rows(result.get("screening")), 1):
         values, unknown = _values(screen, ("bytes", "encode_seconds", "vmaf", "vmaf_p5", "ssim"))
         facts = {"stage": "screen", "values": values, "unknown": [*unknown, "screened seconds"]}
-        add(f"screening/{index + 1}", "measured", screen, facts)
+        add(f"screening/{number}", "measured", screen, facts)
     unfinished = set()
-    for index, item in enumerate(_rows(result.get("work"))):
-        name = _text(item.get("id")) or f"number-{index + 1}"
-        if values := _values(item, ["estimated_seconds"])[0]:
-            facts = {"basis": "earlier trials in this run", "values": values, "unknown": []}
-            add(f"work/{name}", "recorded", item, facts, "predicted")
+    for number, item in enumerate(_rows(result.get("work")), 1):
         if item.get("status") != "completed":
             unfinished.add(tuple(str(item.get(k)) for k in ("sample", "variant", "encoder")))
             facts = {"stage": "tuning", "reason": _reason(item.get("reason"))}
-            add(f"work/{name}", _text(item.get("status")), item, facts)
-    for index, item in enumerate(_rows(result.get("skipped"))):
+            add(f"work/{number}", _word(item.get("status")), item, facts)
+    for number, item in enumerate(_rows(result.get("skipped")), 1):
         # A fixed comparison lists the same failure in `work`, with more detail.
-        if tuple(str(item.get(k)) for k in ("sample", "variant", "encoder")) in unfinished:
-            continue
-        facts = {
-            "stage": _text(item.get("stage")),
-            "reason": _reason(item.get("reason")),
-            "final": item.get("terminal") if type(item.get("terminal")) is bool else None,
-        }
-        add(f"skipped/{index + 1}", "skipped", item, facts)
-    for index, attempt in enumerate(_rows(_dict(result.get("discovery")).get("attempts"))):
-        guesses = [
-            {
-                "name": name,
-                "value": _number(_dict(guess).get("mean")),
-                "standard_deviation": _number(_dict(guess).get("sd")),
-                "unit": UNITS[name],
-            }
-            for name, guess in _dict(attempt.get("prediction")).items()
-            if name in UNITS
-        ]
-        if guesses:
-            facts = {"basis": "search model", "values": guesses, "unknown": []}
-            add(f"discovery/{index + 1}", "recorded", attempt, facts, "predicted")
+        if tuple(str(item.get(k)) for k in ("sample", "variant", "encoder")) not in unfinished:
+            facts = {"stage": _word(item.get("stage")), "reason": _reason(item.get("reason"))}
+            facts["final"] = item["terminal"] if type(item.get("terminal")) is bool else None
+            add(f"skipped/{number}", "skipped", item, facts)
 
-    encodes = {
-        row["reference"]: row["facts"]["encoded_sha256"]
-        for row in observations
-        if row["reference"].startswith("trials/")
-    }
-    # Without its own encode a run has no proof of which run it is; only an equal record matches.
-    identities = fresh or [_content({"facts": result.get("identity"), "rows": observations})]
+    # A run without its own encode has no proof of which run it is; only an equal record matches.
+    run = fresh or [core.fingerprint([run_identity, config, observations])]
+    events = [row["event"] for row in observations if row["event"]]
+    marks = [*events, *(section["source"] for section in sections.values()), run_identity]
     reviews = folder / "visual-reviews.json"
-    for index, review in enumerate(_rows(_load(reviews)) if reviews.is_file() else []):
-        trial = _text(review.get("trial"))
+    for number, review in enumerate(_rows(_load(reviews)) if reviews.is_file() else [], 1):
         interval, candidate = _dict(review.get("interval")), _dict(review.get("candidate"))
         objections = review.get("objections")
-        known = encodes.get(f"trials/{trial}")
+        trial = numbers.get(str(review.get("trial")))
         facts = {
-            "trial": trial,
-            "method": _text(review.get("method")),
+            "trial": f"trials/{trial}" if trial else None,
+            "method": _word(review.get("method")),
             "start_seconds": _number(interval.get("start")),
             "seconds": _number(interval.get("seconds")),
             "objection_seconds": [_number(at) for at in objections]
             if isinstance(objections, list)
             else None,
             "candidate_sha256": _sha(candidate.get("sha256")),
-            "matches_trial": known == candidate.get("sha256") if known else None,
             "recorded_at": _time(review.get("time")),
-            "not_copied": ["reviewer", "note"],
+            "unknown": ["whether the reviewed media still matches"],
         }
-        status = _text(review.get("decision"))
-        observations.append(_observation(f"reviews/{index + 1}", "human-judgment", status, facts))
+        reference = f"reviews/{trial or f'unknown-{number}'}"
+        decision = _word(review.get("decision"))
+        observations.append(_observation(reference, "human-judgment", decision, facts))
 
+    purpose = _word(config.get("purpose"))
     return {
         "kind": "benchmark",
-        "status": _text(result.get("status")),
-        "identities": sorted(set(identities)),
+        "status": _word(result.get("status")),
+        "run": run,
+        "marks": marks,
         "observations": observations,
         "facts": {
-            "run_identity": _sha(result.get("identity")),
-            "strategy": _text(result.get("strategy", config.get("strategy", "tune"))),
-            "depth": _text(config.get("depth")),
-            "purpose": _text(config.get("purpose")),
-            "validation_status": _text(result.get("validation_status")),
+            "run_identity": run_identity,
+            "strategy": _word(result.get("strategy", config.get("strategy", "tune"))),
+            "depth": _word(config.get("depth")),
+            "purpose": purpose,
+            "validation_status": _word(result.get("validation_status")),
             "session_seconds": _number(result.get("session_seconds")),
             "tools": tools,
-            "machine": {
-                "hardware_identity": machine,
-                "platform": _text(environment.get("platform")),
-                "cpu": _text(environment.get("cpu")),
-                "logical_cpus": _number(environment.get("logical_cpus")),
-                "gpus": [
-                    _text(name)
-                    for name in environment.get("gpu_names") or []
-                    if isinstance(name, str)
-                ],
-            },
+            "hardware_identity": machine,
+            "logical_cpus": _number(environment.get("logical_cpus")),
             "sections": sections,
             "unknown": [
-                *([] if _text(config.get("purpose")) else ["purpose"]),
+                *([] if purpose else ["purpose"]),
                 *([] if any(s["source"] for s in sections.values()) else ["source identity"]),
                 "whether another source file is an independent shoot",
                 "ArchiveBench version",
@@ -446,6 +407,7 @@ def _benchmark(folder: Path) -> Row:
 
 SETTINGS = ("encoder", "effort", "quality", "pixel_format", "resolution", "container")
 SETTINGS += ("timecode_mode", "data_mode", "minimum_saving")
+DECISIONS = ("visual", "editor", "quality-tradeoff")
 
 
 def _archive_setting(settings: Row) -> tuple[Row | None, str | None]:
@@ -455,139 +417,113 @@ def _archive_setting(settings: Row) -> tuple[Row | None, str | None]:
     known = {
         name: [_number(track) for track in value]
         if isinstance(value, list)
+        else _word(value)
+        if isinstance(value, str)
         else _number(value)
-        if _number(value) is not None
-        else _text(value)
         for name, value in chosen.items()
     }
-    return known, core.fingerprint(known)
+    return known, None if "other" in known.values() else core.fingerprint(known)
 
 
-def _archive_job(folder: Path | None, job: Row | None = None) -> Row:
+def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
     """An archive folder's manifest, or a saved job that has none yet."""
-    if folder is not None:
-        _idle(folder)
-        manifest = _load(folder / MANIFEST)
-        if not isinstance(manifest, dict) or not isinstance(manifest.get("records"), list):
-            raise ValueError(f"Not an ArchiveBench archive manifest: {folder / MANIFEST}")
-        if manifest.get("version") != 1:
-            raise ValueError(f"Unsupported archive manifest version in {folder / MANIFEST}")
-        job = _dict(manifest.get("job"))
-    else:
-        manifest = {"records": [], "job": job}
-        job = _dict(job)
+    manifest = _record(folder, MANIFEST, "records") if folder else {"records": [], "job": saved}
+    if saved is not None and manifest.get("job") != saved:
+        raise ValueError("The job's archive folder belongs to another job; import that folder")
+    job = _dict(manifest.get("job"))
     preset = _dict(job.get("preset"))
     base, base_id = _archive_setting(
         _dict(manifest.get("settings")) or _dict(preset.get("settings")) or preset
     )
-    root = manifest.get("source_root") or job.get("source_root")
-    # Hashes the saved roots and choices, so it survives a moved folder and holds no path.
-    identity = "job:" + core.fingerprint(
-        job or [root, manifest.get("output_root"), manifest.get("settings")]
-    )
-    tools, build = _tools(_dict(_dict(manifest.get("hardware")).get("tools")))
-    observations = []
-    identities = [identity]
-    done = set()
-    for index, record in enumerate(_rows(manifest["records"])):
+    observations, marks, done = [], [], set()
+    for number, record in enumerate(_rows(manifest["records"]), 1):
         done.add(str(record.get("source")))
         source = _sha(record.get("source_hash"))
-        identities.append(f"{identity}:{index + 1}:{source}")
+        source = f"sha256:{source}" if source else None
+        marks.append(source)
+        # Only a manifest without a job applies its own settings to every file.
         settings, setting = _archive_setting(_dict(record.get("settings")))
+        if not job:
+            settings, setting = base, base_id
         gaps = record.get("gaps")
         reasons = [_reason(gap) for gap in gaps] if isinstance(gaps, list) else []
         if record.get("status") == "failed":
             reasons.append(_reason(record.get("error")))
         elif record.get("status") == "keep_original" and not reasons:
             reasons.append("job_exception")
-        values, unknown = _values(record, ("source_bytes", "output_bytes", "saving"))
-        if "output_bytes" in unknown:
-            # The runner writes a saving of 0 before it measures one.
-            values = [value for value in values if value["name"] != "saving"]
-            unknown = [*unknown, "saving"] if "saving" not in unknown else unknown
+        # The runner writes a saving of 0 before it measures one.
+        measured = record if _number(record.get("output_bytes")) else {**record, "saving": None}
+        values, unknown = _values(measured, ("source_bytes", "output_bytes", "saving"))
         facts = {
-            "settings": settings if settings or job else base,
+            "settings": settings,
             "values": values,
             "output_sha256": _sha(record.get("output_hash")),
             "reasons": reasons,
-            "scope": "whole file",
-            "unknown": [*unknown, "encode seconds", "verification seconds"],
+            # The manifest keeps the tools and machine of its latest run only.
+            "unknown": [*unknown, "encode seconds", "tool build", "machine"],
         }
-        status = _text(record.get("status"))
-        ids = {
-            "source": f"sha256:{source}" if source else None,
-            "setting": setting if settings or job else base_id,
-            "build": build,
-        }
-        observations.append(_observation(f"records/{index + 1}", "measured", status, facts, **ids))
+        status = _word(record.get("status"))
+        ids = {"source": source, "setting": setting}
+        observations.append(_observation(f"records/{number}", "measured", status, facts, **ids))
     selected = manifest.get("selected_sources")
-    if not isinstance(selected, list):
-        names = job.get("selected_files")
+    names = job.get("selected_files")
+    if not isinstance(selected, list) and isinstance(names, list):
         # The manifest writes a selected file as an absolute source path.
-        selected = (
-            [str(Path(str(root)) / str(name)) for name in names]
-            if isinstance(names, list)
-            else None
-        )
-    for index, name in enumerate(selected or []):
+        root = Path(str(manifest.get("source_root") or job.get("source_root")))
+        selected = [str(root / str(name)) for name in names]
+    selected = selected if isinstance(selected, list) else None
+    for number, name in enumerate(selected or [], 1):
         if str(name) not in done:
-            facts = {"settings": base, "scope": "whole file", "unknown": ["source identity"]}
-            observations.append(
-                _observation(f"selected/{index + 1}", "measured", "unfinished", facts)
-            )
-    estimates = _dict(_dict(preset.get("evidence")).get("estimates"))
+            facts = {"settings": base, "unknown": ["source identity"]}
+            observations.append(_observation(f"selected/{number}", "measured", "pending", facts))
+    evidence = _dict(preset.get("evidence"))
     rates = [name for name in UNITS if name.endswith("_per_second")]
-    if values := _values(estimates, rates)[0]:
+    if values := _values(_dict(evidence.get("estimates")), rates)[0]:
         facts = {
             "settings": base,
-            "basis": "earlier benchmark saved in the preset",
-            "benchmark_identity": _sha(_dict(preset.get("evidence")).get("benchmark_identity")),
+            "benchmark_identity": _sha(evidence.get("benchmark_identity")),
             "values": values,
             "unknown": ["retained streams", "verification", "untested footage"],
         }
         observations.append(
-            _observation("preset/estimates", "predicted", "recorded", facts, setting=base_id)
+            _observation("preset/estimates", "predicted", None, facts, setting=base_id)
         )
-    for kind, decision in sorted(_dict(manifest.get("replacement_acceptance")).items()):
-        if _text(kind) is None or not isinstance(decision, dict):
-            continue
-        unmet = decision.get("unmet_requirements")
-        facts = {
-            "decision_kind": kind,
-            "binding": _sha(decision.get("binding")),
-            "files": len(_rows(decision.get("mapping"))),
-            "unmet_requirements": len(unmet) if isinstance(unmet, list) else None,
-            "recorded_at": _time(decision.get("recorded_at")),
-            "not_copied": ["reviewer", "note", "editor", "project_copy", "unmet requirement text"],
-        }
-        judged = "human-judgment" if kind in ("visual", "editor") else "approval"
-        status = _text(decision.get("decision"))
-        observations.append(_observation(f"acceptance/{kind}", judged, status, facts))
+    decisions = _dict(manifest.get("replacement_acceptance"))
+    for name in DECISIONS:
+        if decision := _dict(decisions.get(name)):
+            unmet = decision.get("unmet_requirements")
+            facts = {
+                "binding": _sha(decision.get("binding")),
+                "files": len(_rows(decision.get("mapping"))),
+                "unmet_requirements": len(unmet) if isinstance(unmet, list) else None,
+                "recorded_at": _time(decision.get("recorded_at")),
+            }
+            kind = "approval" if name == "quality-tradeoff" else "human-judgment"
+            status = _word(decision.get("decision"))
+            observations.append(_observation(f"acceptance/{name}", kind, status, facts))
     suitability = _dict(manifest.get("suitability_acceptance"))
     if suitability.get("status") == "accepted-uncertain":
-        facts = {
-            "decision_kind": "suitability",
-            "binding": _sha(suitability.get("binding")),
-            "files": len(_rows(suitability.get("scope"))),
-            "recorded_at": None,
-        }
+        facts = {"binding": _sha(suitability.get("binding")), "unknown": ["when"]}
         observations.append(_observation("suitability", "approval", "accept", facts))
-    last_run = str(manifest.get("last_run") or ("not recorded" if folder else "not started"))
     return {
         "kind": "archive-job",
-        # The text after these words can quote an error, so only the first word is kept.
-        "status": _text(last_run.partition(":")[0].partition(";")[0]),
-        "identities": identities,
+        "status": _word(manifest.get("last_run")) if folder else "not started",
+        "run": [core.fingerprint(job or [manifest.get(k) for k in ("source_root", "output_root")])],
+        "marks": marks,
         "observations": observations,
         "facts": {
             "settings": base,
-            "tools_of_last_run": tools,
-            "suitability": _text(suitability.get("status")),
+            "tools_of_last_run": _tools(_dict(_dict(manifest.get("hardware")).get("tools")))[0],
+            "suitability": _word(suitability.get("status")),
             "files_selected": len(selected) if selected is not None else None,
             "unknown": [
                 *([] if selected is not None else ["file selection"]),
+                *(
+                    ["a decision of an unrecognized kind"]
+                    if set(decisions) - set(DECISIONS)
+                    else []
+                ),
                 "purpose",
-                "tools of earlier runs of this job",
                 "whether this job replaced an earlier one with the same folders and settings",
                 "whether another source file is an independent shoot",
             ],
@@ -597,28 +533,21 @@ def _archive_job(folder: Path | None, job: Row | None = None) -> Row:
 
 def _parse(source: Path) -> list[Row]:
     """Every document at one path: a run or archive folder, one of its records, or a saved job."""
+    readers = {"results.json": _benchmark, MANIFEST: _archive_job}
     if source.is_dir():
-        found = [
-            read(source)
-            for name, read in (("results.json", _benchmark), (MANIFEST, _archive_job))
-            if (source / name).is_file()
-        ]
+        found = [read(source) for name, read in readers.items() if (source / name).is_file()]
         if not found:
             raise ValueError(f"No results.json or {MANIFEST} directly in {source}")
         return found
     if not source.exists():
         raise FileNotFoundError(2, "Source path not found", str(source))
-    if source.name in ("results.json", MANIFEST):
-        return [(_benchmark if source.name == "results.json" else _archive_job)(source.parent)]
+    if source.name in readers:
+        return [readers[source.name](source.parent)]
     job = _load(source)
     if not isinstance(job, dict) or job.get("type") != "archive-job":
         raise ValueError(f"Choose a run folder, an archive folder or a saved job: {source}")
     output = Path(str(job.get("output_root")))
-    if (output / MANIFEST).is_file():
-        if _dict(_load(output / MANIFEST)).get("job") != job:
-            raise ValueError("The job's archive folder belongs to another job; import that folder")
-        return [_archive_job(output)]
-    return [_archive_job(None, job)]
+    return [_archive_job(output if (output / MANIFEST).is_file() else None, job)]
 
 
 # --- The index file.
@@ -629,155 +558,117 @@ def index_path() -> Path:
     return _profile_file().parent / "evidence.sqlite3"
 
 
-def _content(value: Any) -> str:
-    return core.fingerprint(value)
-
-
 @contextmanager
-def _connect(path: Path, mode: str = "rw") -> Generator[sqlite3.Connection]:
-    uri = f"{path.absolute().as_uri()}?mode={mode}"
-    with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=10)) as db:
+def _connect(path: Path) -> Generator[sqlite3.Connection]:
+    """An existing file; never creates one."""
+    uri = f"{path.absolute().as_uri()}?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys = ON")
-        # Deleted rows are overwritten, and no copy of them goes to a temporary file.
+        # Overwrite deleted rows, so forgotten facts do not stay in the file.
         db.execute("PRAGMA secure_delete = ON")
-        db.execute("PRAGMA temp_store = MEMORY")
         yield db
 
 
-def _damaged(error: sqlite3.Error) -> bool:
-    code = getattr(error, "sqlite_errorcode", None)
-    # SQLITE_ERROR covers a missing table or column; the others are CORRUPT and NOTADB.
-    return code is not None and code & 0xFF in (1, 11, 26)
+def _refuse(path: Path, state: str) -> None:
+    """Explain an index that cannot be used."""
+    if state == "ready":
+        return
+    messages = {
+        "unrecognized": "The file at the evidence index location was not made by ArchiveBench, or "
+        "its start is damaged. Nothing was changed. Move that file away, then import again.",
+        "damaged": "The evidence index is damaged.",
+        "older": "The evidence index has an older format.",
+        "newer": "A newer ArchiveBench wrote the evidence index. Nothing was changed. Update "
+        "ArchiveBench to use it.",
+    }
+    details: Row = {"cause": f"index_{state}", "index": str(path)}
+    if state in ("damaged", "older"):
+        messages[state] += " Your runs and archive jobs are intact. Rebuild it, then import again."
+        rebuild = {"run": "archivebench --json evidence rebuild", "ready": True, "needs": []}
+        details["next_commands"] = [rebuild]
+    raise DetailedError(messages[state], **details)
 
 
-def _state(path: Path) -> str:
-    """absent, unrecognized, damaged, older, newer or ready."""
-    if not path.exists():
-        return "absent"
+def _recognize(path: Path) -> None:
+    """Refuse a file that does not carry our mark, before SQLite opens it."""
     with path.open("rb") as stream:
         header = stream.read(100)
-    if not header:
-        return "absent"
-    if header[:16] != b"SQLite format 3\0" or (
-        int.from_bytes(header[68:72], "big") != APPLICATION_ID
-    ):
-        return "unrecognized"
-    try:
-        with _connect(path) as db:
-            [version] = db.execute("PRAGMA user_version").fetchone()
-            if version != SCHEMA_VERSION:
-                return "older" if version < SCHEMA_VERSION else "newer"
-            if db.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
-                return "damaged"
-            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
-            wanted = {"scope", "document", "identity", "observation", "forgotten", "secret"}
-            salted = wanted <= tables and db.execute("SELECT 1 FROM secret").fetchone()
-            return "ready" if salted else "damaged"
-    except sqlite3.Error as error:
-        if _damaged(error):
-            return "damaged"
-        raise OSError(f"The evidence index is busy or unreadable: {error}") from error
+    ours = header[68:72] == APPLICATION_ID.to_bytes(4, "big")
+    if header[:16] != b"SQLite format 3\0" or not ours:
+        _refuse(path, "unrecognized")
 
 
-REBUILD = {
-    "run": "archivebench --json evidence rebuild",
-    "ready": True,
-    "needs": [],
-}
+def _state(db: sqlite3.Connection) -> str:
+    [version] = db.execute("PRAGMA user_version").fetchone()
+    if version != SCHEMA_VERSION:
+        return "older" if version < SCHEMA_VERSION else "newer"
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
+    wanted = {"scope", "document", "mark", "observation", "forgotten", "secret"}
+    intact = db.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
+    return "ready" if intact and wanted <= tables else "damaged"
 
 
-def _refuse(path: Path, state: str) -> None:
-    """Explain an index that cannot be used; `ready` and `absent` pass."""
-    if state in ("ready", "absent"):
-        return
-    if state == "unrecognized":
-        raise DetailedError(
-            "The file at the evidence index location was not made by ArchiveBench, or its start is "
-            "damaged. Nothing was changed. Move that file away, then import again.",
-            cause="index_unrecognized",
-            index=str(path),
-        )
-    raise DetailedError(
-        {
-            "damaged": "The evidence index is damaged.",
-            "older": "The evidence index has an older format.",
-            "newer": "A newer ArchiveBench wrote the evidence index. Update ArchiveBench to use it.",
-        }[state]
-        + " Your runs and archive jobs are intact. Rebuild the index, then import them again.",
-        cause=f"index_{state}",
-        index=str(path),
-        next_commands=[REBUILD],
-    )
+def _proves_damage(error: sqlite3.Error) -> bool:
+    """Whether SQLite found bad content, not a busy file, a full disk or a failed read."""
+    code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+    return code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
 
 
 @contextmanager
-def _guarded(path: Path) -> Generator[None]:
+def _transaction(path: Path, write: bool = False) -> Generator[sqlite3.Connection]:
+    """One consistent view of a usable index; a write commits as a whole or not at all."""
+    _recognize(path)
     try:
-        yield
+        with _connect(path) as db, db:
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            _refuse(path, _state(db))
+            yield db
     except sqlite3.Error as error:
-        if _damaged(error):
+        if _proves_damage(error):
             _refuse(path, "damaged")
         raise OSError(f"The evidence index could not be used: {error}") from error
 
 
 @contextmanager
-def _reading() -> Generator[sqlite3.Connection | None]:
-    """The index for queries, or None when nothing was imported yet."""
-    path = index_path()
-    state = _state(path)
-    _refuse(path, state)
-    if state == "absent":
-        yield None
-        return
-    with _guarded(path), _connect(path) as db:
-        yield db
-
-
-@contextmanager
-def _transaction(db: sqlite3.Connection) -> Generator[None]:
-    db.execute("BEGIN IMMEDIATE")
-    try:
-        yield
-    except BaseException:
-        if db.in_transaction:  # SQLite already rolled back after some errors, such as a full disk.
-            db.execute("ROLLBACK")
-        raise
-    db.execute("COMMIT")
-
-
-def _create(db: sqlite3.Connection, salt: bytes) -> None:
-    for statement in SCHEMA.split(";"):
-        db.execute(statement)
-    db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
-    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-    db.execute("INSERT INTO secret VALUES (?)", (salt,))
-
-
-@contextmanager
-def _writing(path: Path) -> Generator[sqlite3.Connection]:
-    """One transaction on the index, created when absent. The caller holds the folder lock."""
-    state = _state(path)
-    _refuse(path, state)
-    with _guarded(path), _connect(path, "rwc") as db, _transaction(db):
-        if state == "absent":
-            _create(db, secrets.token_bytes(32))
-        yield db
-
-
-@contextmanager
-def _alone(path: Path) -> Generator[Path]:
-    """Hold the index as its only writer; gives the scratch path a rebuild uses."""
+def _alone(path: Path) -> Generator[None]:
+    """Keep every other ArchiveBench writer out while the index file itself may change."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    scratch = path.with_name(path.name + ".rebuild")
     with locked(path.parent):
-        # A rebuild that crashed can leave private rows in these.
-        for leftover in (scratch, scratch.with_name(scratch.name + "-journal")):
-            leftover.unlink(missing_ok=True)
-        yield scratch
+        yield
 
 
-# --- Scopes and the forget list.
+def _install(path: Path, salt: bytes, forgotten: list[tuple[str, str]], old: str | None) -> None:
+    """Put a new, empty index in place of the file whose digest is `old`, or of no file."""
+    journal = path.with_name(path.name + "-journal")
+    if journal.exists():
+        # SQLite would apply it to the new index, or delete it.
+        raise DetailedError(
+            f"Nothing was changed. Move this leftover file away first: {journal}",
+            cause="journal_left",
+            path=str(journal),
+        )
+    handle, name = tempfile.mkstemp(prefix="evidence-", suffix=".new", dir=path.parent)
+    os.close(handle)
+    fresh = Path(name)
+    try:
+        with _connect(fresh) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            for statement in SCHEMA.split(";"):
+                db.execute(statement)
+            db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            db.execute("INSERT INTO secret VALUES (?)", (salt,))
+            db.executemany("INSERT INTO forgotten VALUES (?, ?)", forgotten)
+        if (core.digest(path) if path.exists() else None) != old:
+            raise OSError("The evidence index changed meanwhile. Nothing was replaced; try again.")
+        # On Windows, unlike replace(), rename() also refuses a file that appeared just now.
+        fresh.rename(path) if old is None else fresh.replace(path)
+    finally:
+        fresh.unlink(missing_ok=True)
+
+
+# --- Scopes, marks and the forget list.
 
 
 def _scope_name(name: str) -> tuple[str, str]:
@@ -788,198 +679,214 @@ def _scope_name(name: str) -> tuple[str, str]:
     return shown, unicodedata.normalize("NFC", shown.casefold())
 
 
-def _digest(db: sqlite3.Connection, what: str, value: str) -> str:
-    [salt] = db.execute("SELECT salt FROM secret").fetchone()
-    if what == "scope":
-        # A name is easy to guess, so make each guess slow.
-        return hashlib.scrypt(value.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32).hex()
-    return hmac.digest(salt, value.encode(), "sha256").hex()
+def _salt(db: sqlite3.Connection) -> bytes:
+    return db.execute("SELECT salt FROM secret").fetchone()[0]
 
 
-def _is_forgotten(db: sqlite3.Connection, digests: Iterable[str]) -> bool:
-    find = "SELECT 1 FROM forgotten WHERE digest = ?"
-    return any(db.execute(find, (digest,)).fetchone() for digest in digests)
+def _scope_digest(db: sqlite3.Connection, key: str) -> str:
+    # A name is easy to guess, so make each guess slow.
+    return hashlib.scrypt(key.encode(), salt=_salt(db), n=2**14, r=8, p=1, dklen=32).hex()
 
 
 def _scope_id(db: sqlite3.Connection, name: str) -> int:
     row = db.execute("SELECT id FROM scope WHERE key = ?", (_scope_name(name)[1],)).fetchone()
     if row is None:
+        show = {"run": "archivebench --json evidence list", "ready": True, "needs": []}
         raise DetailedError(
-            "Nothing is indexed under that scope name.",
-            cause="unknown_scope",
-            next_commands=[
-                {"run": "archivebench --json evidence list", "ready": True, "needs": []}
-            ],
+            "Nothing is indexed under that scope name.", cause="unknown_scope", next_commands=[show]
         )
     return row["id"]
+
+
+# --- Which of two records of one run is newer. Only recorded facts decide, never file dates.
+
+FINISHED = {"verified", "not_worth_encoding", "original_deleted", "keep_original"}
+AFTER = {"pending": FINISHED | {"failed", "not selected"}, "failed": FINISHED}
+
+
+def _follows(old: Row, new: Row | None) -> bool:
+    """Whether `new` provably comes after `old` for the same fact, without losing any of it."""
+    if new is None:
+        return old["status"] == "pending"  # Unfinished work moves to a trial or a file record.
+    before, after = old["facts"], new["facts"]
+    if old["kind"] in ("human-judgment", "approval"):
+        moments = before.get("recorded_at"), after.get("recorded_at")
+        return None not in moments and moments[0] < moments[1]
+    if old["event"]:
+        # The same encode is only ever scored again to be finer or to add a metric.
+        def detail(facts: Row) -> tuple[bool, bool, float]:
+            nth = facts["score_every_nth_frame"]
+            have = {value["name"] for value in facts["values"]}
+            return "vmaf" in have, "ssim" in have, -math.inf if nth is None else -nth
+
+        pairs = list(zip(detail(before), detail(after)))
+        return all(a <= b for a, b in pairs) and any(a < b for a, b in pairs)
+    if (old["status"], new["status"]) == ("verified", "original_deleted"):
+        return before == after
+    return new["status"] in AFTER.get(old["status"] or "", ())
+
+
+def _covers(new: list[Row], old: list[Row]) -> bool:
+    """Whether every fact in `old` is in `new`, unchanged or provably later."""
+
+    def facts(rows: list[Row]) -> dict[str, Row]:
+        # A trial keeps its event when its position in the list changes.
+        return {
+            row["event"] or row["reference"]: {**row, "reference": None} if row["event"] else row
+            for row in rows
+        }
+
+    known = facts(new)
+    return all(
+        known.get(name) == row or _follows(row, known.get(name)) for name, row in facts(old).items()
+    )
+
+
+def _compare(old: Row, new: Row) -> str:
+    """What importing `new` over the stored `old` record of the same run may do."""
+    if all(old[key] == new[key] for key in ("status", "facts", "observations")):
+        return "unchanged"
+    forward = _covers(new["observations"], old["observations"])
+    backward = _covers(old["observations"], new["observations"])
+    open_statuses = ("running", "not started")
+    ended = old["status"] in open_statuses and new["status"] not in open_statuses
+    # With equal rows, a copy from before a deeper run is not the end of that run.
+    ended = ended and old["facts"].get("depth") == new["facts"].get("depth")
+    if forward and (not backward or ended):
+        return "updated"
+    return "kept newer" if backward and not forward else "conflict"
 
 
 # --- Commands.
 
 
-def _store(db: sqlite3.Connection, scope_id: int, document: Row) -> Row:
-    """Insert or update one document; returns what happened to it."""
-    content = _content({key: document[key] for key in ("kind", "status", "facts", "observations")})
-    new = set(document["identities"])
-    result, target, key = "imported", None, ""
+def _store(db: sqlite3.Connection, scope_id: int, document: Row, marks: dict[str, bool]) -> Row:
+    """Insert one document, or update it when the new record is provably later."""
+    proofs = [digest for digest, proves in marks.items() if proves]
     known = db.execute(
-        "SELECT id, key, content FROM document WHERE scope_id = ? AND kind = ? ORDER BY id",
-        (scope_id, document["kind"]),
-    ).fetchall()
-    for row in known:
-        old = {
-            value
-            for (value,) in db.execute(
-                "SELECT value FROM identity WHERE document_id = ?", (row["id"],)
-            )
-        }
-        # Two copies that both went further than the other are two runs that share some encodes.
-        if not (new <= old or old <= new):
-            continue
-        target, key = row["id"], row["key"]
-        result = "unchanged" if row["content"] == content else "updated"
-        if new < old:
-            result = "kept newer"
-        break
+        "SELECT d.id, d.key FROM document d JOIN mark m ON m.document_id = d.id "
+        "WHERE d.scope_id = ? AND m.proves_run AND m.digest IN (SELECT value FROM json_each(?))",
+        (scope_id, json.dumps(proofs)),
+    ).fetchone()
+    key, result = known["key"] if known else proofs[0][:12], "imported"
+    if known:
+        [stored] = _documents(db, scope_id, key)
+        result = _compare(_with_observations(db, stored), document)
     if result in ("imported", "updated"):
-        if target is not None:
-            db.execute("DELETE FROM document WHERE id = ?", (target,))
-        taken = {row["key"] for row in known} - {key}
-        number = 0
-        while not key or key in taken:
-            key = core.fingerprint([document["identities"][0], number])[:12]
-            number += 1
+        # Whatever once identified this document must still be forgotten with it.
+        old = db.execute(
+            "SELECT digest, proves_run FROM mark JOIN document d ON d.id = document_id "
+            "WHERE scope_id = ? AND key = ?",
+            (scope_id, key),
+        )
+        marks = {row["digest"]: bool(row["proves_run"]) for row in old} | marks
+        db.execute("DELETE FROM document WHERE scope_id = ? AND key = ?", (scope_id, key))
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        facts = json.dumps(document["facts"])
         target = db.execute(
-            "INSERT INTO document (scope_id, key, kind, status, content, imported_at, facts) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                scope_id,
-                key,
-                document["kind"],
-                document["status"],
-                content,
-                datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                json.dumps(document["facts"], sort_keys=True),
-            ),
+            "INSERT INTO document (scope_id, key, kind, status, imported_at, facts) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (scope_id, key, document["kind"], document["status"], now, facts),
         ).lastrowid
-        db.executemany("INSERT INTO identity VALUES (?, ?)", [(target, value) for value in new])
         db.executemany(
-            "INSERT INTO observation (document_id, reference, kind, status, event, source, "
-            "section, setting, build, machine, facts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO mark VALUES (?, ?, ?)", [(target, *mark) for mark in marks.items()]
+        )
+        columns = ("reference", "kind", "status", *IDS)
+        db.executemany(
+            f"INSERT INTO observation (document_id, {', '.join(columns)}, facts) "
+            f"VALUES ({', '.join('?' * (len(columns) + 2))})",
             [
-                (
-                    target,
-                    row["reference"],
-                    row["kind"],
-                    row["status"],
-                    *(row[name] for name in IDS),
-                    json.dumps(row["facts"], sort_keys=True),
-                )
+                (target, *(row[name] for name in columns), json.dumps(row["facts"]))
                 for row in document["observations"]
             ],
         )
-    return {
-        "document": key,
-        "kind": document["kind"],
-        "status": document["status"],
-        "result": result,
-        "observations": len(document["observations"]),
-    }
-
-
-def _import(db: sqlite3.Connection, scope: str, documents: list[Row], readd: bool) -> list[Row]:
-    name, key = _scope_name(scope)
-    scope_digest = _digest(db, "scope", key)
-    evidence = [
-        [_digest(db, "evidence", value) for value in document["identities"]]
-        for document in documents
-    ]
-    if readd:
-        db.executemany(
-            "DELETE FROM forgotten WHERE digest = ?",
-            [(digest,) for digest in (scope_digest, *(d for group in evidence for d in group))],
-        )
-    elif _is_forgotten(db, [scope_digest]):
-        raise DetailedError(
-            "You asked ArchiveBench to forget that scope. Nothing was imported. Add --readd only "
-            "if its owner wants it back.",
-            cause="forgotten_scope",
-        )
-    else:
-        numbers = [n for n, group in enumerate(evidence, 1) if _is_forgotten(db, group)]
-        if numbers:
-            raise DetailedError(
-                "Some of this evidence was forgotten with another scope. Nothing was imported. Add "
-                "--readd only if its owner wants it back.",
-                cause="forgotten_evidence",
-                sources=numbers,
-            )
-    db.execute("INSERT OR IGNORE INTO scope (key, name) VALUES (?, ?)", (key, name))
-    scope_id = _scope_id(db, scope)
-    return [_store(db, scope_id, document) for document in documents]
+    count = len(document["observations"])
+    kept = {"document": key, "kind": document["kind"], "status": document["status"]}
+    return {**kept, "result": result, "observations": count}
 
 
 def import_evidence(scope: str, sources: list[Path], readd: bool = False) -> dict[str, Any]:
     """Copy facts from saved runs and archive jobs into one scope; all of them or none."""
-    _scope_name(scope)
-    if not sources:
-        raise ValueError("Name at least one run folder, archive folder or saved job")
+    name, key = _scope_name(scope)
     documents = [document for source in sources for document in _parse(source)]
+    if not documents:
+        raise ValueError("Name at least one run folder, archive folder or saved job")
     path = index_path()
-    with _alone(path), _writing(path) as db:
-        stored = _import(db, scope, documents, readd)
-    return {
-        "scope": _scope_name(scope)[0],
-        "index": str(path),
-        "results": dict(Counter(row["result"] for row in stored)),
-        "documents": stored,
-    }
+    with _alone(path):
+        if not path.exists():
+            _install(path, secrets.token_bytes(32), [], None)
+        with _transaction(path, write=True) as db:
+            salt, scope_digest = _salt(db), _scope_digest(db, key)
+            marked = []
+            for document in documents:
+                values = {value: False for value in document["marks"] if value}
+                values |= dict.fromkeys(document["run"], True)
+                marked.append(
+                    {
+                        hmac.digest(salt, value.encode(), "sha256").hex(): proves
+                        for value, proves in values.items()
+                    }
+                )
+            wanted = [scope_digest, *(digest for marks in marked for digest in marks)]
+            if readd:
+                db.executemany("DELETE FROM forgotten WHERE digest = ?", [(d,) for d in wanted])
+            refused = {
+                row["what"]
+                for row in db.execute(
+                    "SELECT what FROM forgotten WHERE digest IN (SELECT value FROM json_each(?))",
+                    (json.dumps(wanted),),
+                )
+            }
+            if refused:
+                scoped = "scope" in refused
+                raise DetailedError(
+                    (
+                        "You asked ArchiveBench to forget that scope."
+                        if scoped
+                        else "Some of this evidence was forgotten with another scope."
+                    )
+                    + " Nothing was imported. Add --readd only if its owner wants it back.",
+                    cause="forgotten_scope" if scoped else "forgotten_evidence",
+                )
+            db.execute("INSERT OR IGNORE INTO scope (key, name) VALUES (?, ?)", (key, name))
+            scope_id = _scope_id(db, scope)
+            stored = [_store(db, scope_id, *pair) for pair in zip(documents, marked)]
+    results = dict(Counter(row["result"] for row in stored))
+    return {"scope": name, "index": str(path), "results": results, "documents": stored}
 
 
+# Two trials repeat each other when all four identities are known and equal. Within one trial,
+# every recorded timing after the first is a repeat whatever else is unknown.
 COUNTS = """
-WITH measured AS (
-    SELECT o.* FROM observation o JOIN document d ON d.id = o.document_id
-    WHERE d.scope_id = ? AND o.event IS NOT NULL
-), repeated AS (
-    SELECT COUNT(DISTINCT event) - 1 AS extra FROM measured
-    WHERE section IS NOT NULL AND setting IS NOT NULL
-        AND build IS NOT NULL AND machine IS NOT NULL
-    GROUP BY section, setting, build, machine
+WITH trial AS (
+    SELECT event, MAX(encodes) AS encodes, source, setting, build, machine,
+        section || setting || build || machine AS alike
+    FROM observation JOIN document d ON d.id = document_id
+    WHERE d.scope_id = ? AND event IS NOT NULL GROUP BY event
 )
-SELECT COUNT(DISTINCT event) AS measurements,
-    (SELECT COALESCE(SUM(extra), 0) FROM repeated) AS repeat_timings,
+SELECT COALESCE(SUM(encodes), 0) AS measurements,
+    COALESCE(SUM(encodes), 0) - COUNT(DISTINCT COALESCE(alike, event)) AS repeat_timings,
     COUNT(DISTINCT source) AS source_files,
-    COUNT(DISTINCT section) AS sections,
     COUNT(DISTINCT setting) AS settings,
     COUNT(DISTINCT build) AS tool_builds,
     COUNT(DISTINCT machine) AS machines,
-    COUNT(DISTINCT CASE WHEN section IS NULL OR setting IS NULL OR build IS NULL
-        OR machine IS NULL THEN event END) AS cannot_be_compared
-FROM measured
+    COALESCE(SUM(CASE WHEN alike IS NULL THEN encodes END), 0) AS cannot_be_compared
+FROM trial
 """
 
 
 def _documents(db: sqlite3.Connection, scope_id: int, key: str | None = None) -> list[Row]:
-    query = "SELECT id, key, kind, status, imported_at, facts FROM document WHERE scope_id = ?"
-    given: tuple[Any, ...] = (scope_id,)
-    if key is not None:
-        query, given = query + " AND key = ?", (scope_id, key)
-    return [
-        {
-            "id": row["id"],
-            "document": row["key"],
-            "kind": row["kind"],
-            "status": row["status"],
-            "imported_at": row["imported_at"],
-            "facts": json.loads(row["facts"]),
-        }
-        for row in db.execute(query + " ORDER BY id", given)
-    ]
+    rows = db.execute(
+        "SELECT id, key AS document, kind, status, imported_at, facts FROM document "
+        "WHERE scope_id = ? AND key = COALESCE(?, key) ORDER BY id",
+        (scope_id, key),
+    )
+    return [{**dict(row), "facts": json.loads(row["facts"])} for row in rows]
 
 
 def _with_observations(db: sqlite3.Connection, document: Row) -> Row:
     rows = db.execute(
-        "SELECT reference, kind, status, event, source, section, setting, build, machine, facts "
+        f"SELECT reference, kind, status, {', '.join(IDS)}, facts "
         "FROM observation WHERE document_id = ? ORDER BY id",
         (document.pop("id"),),
     )
@@ -987,203 +894,166 @@ def _with_observations(db: sqlite3.Connection, document: Row) -> Row:
     return {**document, "observations": observations}
 
 
+def _scopes(db: sqlite3.Connection) -> list[Row]:
+    rows = db.execute(
+        "SELECT name AS scope, SUM(d.kind = 'benchmark') AS benchmarks, "
+        "SUM(d.kind = 'archive-job') AS archive_jobs "
+        "FROM scope s JOIN document d ON d.scope_id = s.id GROUP BY s.id ORDER BY s.key"
+    )
+    return [dict(row) for row in rows]
+
+
+def _existing() -> Path:
+    path = index_path()
+    if not path.exists():
+        raise DetailedError("Nothing is indexed yet.", cause="index_absent", index=str(path))
+    return path
+
+
 def list_scopes() -> dict[str, Any]:
     """Scope names with their document counts. Nothing is compared across scopes."""
-    with _reading() as db:
-        if db is None:
-            return {"index": str(index_path()), "state": "absent", "scopes": [], "forgotten": 0}
-        rows = db.execute(
-            "SELECT name AS scope, SUM(d.kind = 'benchmark') AS benchmarks, "
-            "SUM(d.kind = 'archive-job') AS archive_jobs "
-            "FROM scope s JOIN document d ON d.scope_id = s.id GROUP BY s.id ORDER BY s.key"
-        )
-        [forgotten] = db.execute("SELECT COUNT(*) FROM forgotten WHERE what = 'scope'").fetchone()
-        return {
-            "index": str(index_path()),
-            "state": "ready",
-            "scopes": [dict(row) for row in rows],
-            "forgotten": forgotten,
-        }
+    path = index_path()
+    if not path.exists():
+        return {"index": str(path), "state": "absent", "scopes": [], "forgotten": 0}
+    with _transaction(path) as db:
+        find = "SELECT COUNT(*) FROM forgotten WHERE what = 'scope'"
+        [forgotten] = db.execute(find).fetchone()
+        scopes = _scopes(db)
+        return {"index": str(path), "state": "ready", "scopes": scopes, "forgotten": forgotten}
 
 
 def list_documents(scope: str) -> dict[str, Any]:
     """One scope: how its measurements relate, and each document with its status counts."""
-    with _reading() as db:
-        if db is None:
-            return {"scope": _scope_name(scope)[0], "comparison": {}, "documents": []}
+    with _transaction(_existing()) as db:
         scope_id = _scope_id(db, scope)
         comparison = dict(db.execute(COUNTS, (scope_id,)).fetchone())
-        documents = _documents(db, scope_id)
-        for document in documents:
-            counts: dict[str, dict[str, int]] = {}
-            for row in db.execute(
-                "SELECT kind, COALESCE(status, 'unknown') AS status, COUNT(*) AS n "
-                "FROM observation WHERE document_id = ? GROUP BY 1, 2 ORDER BY 1, 2",
-                (document.pop("id"),),
-            ):
-                counts.setdefault(row["kind"], {})[row["status"]] = row["n"]
-            document["observations"] = counts
-            document["unknown"] = document.pop("facts")["unknown"]
-        return {
-            "scope": _scope_name(scope)[0],
-            "comparison": comparison,
-            "documents": documents,
-        }
+        documents = [_with_observations(db, row) for row in _documents(db, scope_id)]
+    for document in documents:
+        counts: dict[str, Counter[str]] = {}
+        for row in document["observations"]:
+            counts.setdefault(row["kind"], Counter())[row["status"] or "unknown"] += 1
+        document["observations"] = counts
+        document["unknown"] = document.pop("facts")["unknown"]
+    return {"scope": _scope_name(scope)[0], "comparison": comparison, "documents": documents}
 
 
 def inspect_document(scope: str, key: str) -> dict[str, Any]:
     """Every stored fact of one document in one scope."""
-    with _reading() as db:
-        found = _documents(db, _scope_id(db, scope), key) if db is not None else []
-        if db is None or not found:
+    with _transaction(_existing()) as db:
+        found = _documents(db, _scope_id(db, scope), key)
+        if not found:
             raise ValueError("No document with that id in this scope; see `evidence list --scope`")
         return {"scope": _scope_name(scope)[0], **_with_observations(db, found[0])}
 
 
 def export(scopes: list[str] | None) -> dict[str, Any]:
     """Everything stored about the named scopes, kept apart; None asks for every scope."""
-    with _reading() as db:
-        if db is None:
-            raise ValueError("Nothing is indexed yet")
-        names = (
-            [row["name"] for row in db.execute("SELECT name FROM scope ORDER BY key")]
-            if scopes is None
-            else scopes
-        )
-        return {
-            "type": "archivebench-evidence",
-            "version": SCHEMA_VERSION,
-            "scopes": [
-                {
-                    "scope": _scope_name(name)[0],
-                    "documents": [
-                        _with_observations(db, document)
-                        for document in _documents(db, _scope_id(db, name))
-                    ],
-                }
-                for name in names
-            ],
-        }
+    with _transaction(_existing()) as db:
+        names = [row["scope"] for row in _scopes(db)] if scopes is None else scopes
+        exported = [
+            {
+                "scope": _scope_name(name)[0],
+                "documents": [
+                    _with_observations(db, row) for row in _documents(db, _scope_id(db, name))
+                ],
+            }
+            for name in names
+        ]
+    return {"type": "archivebench-evidence", "version": SCHEMA_VERSION, "scopes": exported}
 
 
-def _preview_id(path: Path, *plan: Any) -> str:
-    """Binds an approval to this exact plan and these exact index bytes."""
-    return core.fingerprint([*plan, core.digest(path) if path.exists() else None])[:16]
+def _preview_id(*plan: Any) -> str:
+    return core.fingerprint(plan)[:16]
 
 
-def _approved(preview_id: str, current: str) -> None:
-    if preview_id != current:
+def _approved(preview_id: str | None, current: str) -> bool:
+    """Whether to go ahead; refuses an approval that was given for anything else."""
+    if preview_id not in (None, current):
         raise DetailedError(
             "The index changed since that preview. Nothing was changed; preview again.",
             cause="preview_changed",
             preview_id=preview_id,
             current_preview_id=current,
         )
+    return preview_id is not None
 
 
 def forget(scope: str, preview_id: str | None = None) -> dict[str, Any]:
     """Preview removing one scope; with that preview's id, remove it and refuse it from now on."""
     name, key = _scope_name(scope)
-    path = index_path()
-    with _reading() as db:
-        documents = 0
-        if db is not None:
-            [documents] = db.execute(
-                "SELECT COUNT(*) FROM document d JOIN scope s ON s.id = d.scope_id WHERE s.key = ?",
-                (key,),
-            ).fetchone()
-    plan = {
-        "scope": name,
-        "documents": documents,
-        "preview_id": _preview_id(path, "forget", key),
-        "executed": False,
-        "not_covered": [
-            "exports you already made",
-            "the run folders, archive folders and jobs themselves",
-            "backups or synced copies of the index file",
-        ],
-    }
-    if preview_id is None:
-        return plan
-    with _alone(path):
-        _approved(preview_id, _preview_id(path, "forget", key))
-        with _writing(path) as db:
-            elsewhere = {
-                value
-                for (value,) in db.execute(
-                    "SELECT value FROM identity i JOIN document d ON d.id = i.document_id "
-                    "JOIN scope s ON s.id = d.scope_id WHERE s.key != ?",
-                    (key,),
-                )
-            }
-            mine = {
-                value
-                for (value,) in db.execute(
-                    "SELECT value FROM identity i JOIN document d ON d.id = i.document_id "
-                    "JOIN scope s ON s.id = d.scope_id WHERE s.key = ?",
-                    (key,),
-                )
-            }
+    path = _existing()
+    # The preview and the removal use the same transaction, so they see the same rows.
+    with _alone(path), _transaction(path, write=True) as db:
+        row = db.execute("SELECT id FROM scope WHERE key = ?", (key,)).fetchone()
+        documents = _documents(db, row["id"]) if row else []
+        documents = [_with_observations(db, document) for document in documents]
+        plan = {
+            "scope": name,
+            "documents": len(documents),
+            "preview_id": _preview_id("forget", key, documents),
+            "executed": _approved(preview_id, _preview_id("forget", key, documents)),
+            "not_covered": [
+                "exports you already made",
+                "the run folders, archive folders and jobs themselves",
+                "backups or synced copies of the index file",
+            ],
+        }
+        if plan["executed"]:
             # Evidence another scope also holds belongs to that scope too, so it stays importable.
-            now = datetime.now(timezone.utc).date().isoformat()
-            digests = [(_digest(db, "scope", key), "scope", now)]
-            digests += [(_digest(db, "evidence", v), "evidence", now) for v in mine - elsewhere]
-            db.executemany("INSERT OR IGNORE INTO forgotten VALUES (?, ?, ?)", digests)
+            db.execute(
+                "INSERT OR IGNORE INTO forgotten SELECT digest, 'evidence' FROM mark m "
+                "JOIN document d ON d.id = m.document_id JOIN scope s ON s.id = d.scope_id "
+                "GROUP BY digest HAVING SUM(s.key != ?) = 0",
+                (key,),
+            )
+            digest = _scope_digest(db, key)
+            db.execute("INSERT OR IGNORE INTO forgotten VALUES (?, 'scope')", (digest,))
             db.execute("DELETE FROM scope WHERE key = ?", (key,))
-        with _guarded(path), _connect(path) as db:
-            db.execute("VACUUM")
-    return {**plan, "executed": True}
+    return plan
 
 
-def _forget_list(path: Path) -> tuple[bytes, list[tuple[str, str, str]]] | None:
-    """The salt and forget list, read even from an index that is otherwise unusable."""
-    try:
-        with _connect(path) as db:
-            [salt] = db.execute("SELECT salt FROM secret").fetchone()
-            rows = db.execute("SELECT digest, what, forgotten_at FROM forgotten").fetchall()
-            return bytes(salt), [(row[0], row[1], row[2]) for row in rows]
-    except sqlite3.Error, TypeError:
-        return None
-
-
-def rebuild(
-    scope: str | None = None, sources: list[Path] | None = None, preview_id: str | None = None
-) -> dict[str, Any]:
+def rebuild(preview_id: str | None = None) -> dict[str, Any]:
     """Preview replacing the index with an empty one; with that preview's id, replace it.
 
-    The forget list moves to the new index. `sources` are imported into `scope` in the same step.
+    The forget list moves to the new index. Import each scope again afterwards.
     """
-    if bool(scope) != bool(sources):
-        raise ValueError("Give --scope and at least one source together, or neither")
-    documents = [document for source in sources or [] for document in _parse(source)]
     path = index_path()
-    state = _state(path)
-    if state == "unrecognized":
-        _refuse(path, state)
-    kept = _forget_list(path) if state != "absent" else (secrets.token_bytes(32), [])
-    listed = list_scopes()["scopes"] if state == "ready" else None
-    request = ("rebuild", scope and _scope_name(scope)[1], [_content(d) for d in documents])
-    plan = {
-        "state": state,
-        "index": str(path),
-        "scopes_removed": listed,
-        "forget_list": "kept" if kept is not None else "unreadable",
-        "documents_to_import": len(documents),
-        "preview_id": _preview_id(path, *request),
-        "executed": False,
-    }
-    if preview_id is None:
-        return plan
-    salt, forgotten = kept or (secrets.token_bytes(32), [])
-    with _alone(path) as scratch:
-        # The same bytes as above, so the forget list read there is still the current one.
-        _approved(preview_id, plan["preview_id"])
-        _approved(preview_id, _preview_id(path, *request))
-        with _guarded(scratch), _connect(scratch, "rwc") as db, _transaction(db):
-            _create(db, salt)
-            db.executemany("INSERT INTO forgotten VALUES (?, ?, ?)", forgotten)
-            stored = _import(db, scope, documents, False) if scope else []
-        # A journal left by a damaged index must not be replayed into the new one.
-        path.with_name(path.name + "-journal").unlink(missing_ok=True)
-        scratch.replace(path)
-    return {**plan, "executed": True, "documents": stored}
+    with _alone(path):
+        state, scopes, salt, forgotten = "absent", [], secrets.token_bytes(32), []
+        old = core.digest(path) if path.exists() else None
+        readable = True
+        if old is not None:
+            _recognize(path)
+            state, scopes, readable = "damaged", None, False
+            try:
+                with _connect(path) as db:
+                    db.execute("BEGIN")
+                    state = _state(db)
+                    scopes = _scopes(db) if state == "ready" else None
+                    salt = _salt(db)
+                    forgotten = [
+                        tuple(row) for row in db.execute("SELECT digest, what FROM forgotten")
+                    ]
+                    readable = True
+            except (sqlite3.Error, TypeError) as error:
+                # Another format may lack these tables. Anything else that is not proven damage,
+                # such as a busy file, must not cost the user the forget list.
+                missing = getattr(error, "sqlite_errorcode", 1) == sqlite3.SQLITE_ERROR
+                if not (missing and state != "ready") and not (
+                    isinstance(error, sqlite3.Error) and _proves_damage(error)
+                ):
+                    raise OSError(f"The evidence index could not be read: {error}") from error
+                salt, forgotten = secrets.token_bytes(32), []
+        forget_list = "kept" if readable else "unreadable"
+        current = _preview_id("rebuild", state, scopes, forget_list, old)
+        plan = {
+            "state": state,
+            "index": str(path),
+            "scopes_removed": scopes,
+            "forget_list": forget_list,
+            "preview_id": current,
+            "executed": _approved(preview_id, current),
+        }
+        if plan["executed"]:
+            _install(path, salt, forgotten, old)
+    return plan
