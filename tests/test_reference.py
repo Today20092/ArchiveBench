@@ -3,9 +3,12 @@ import pytest
 from archivebench.core import inspect_source, reference_sha, run, sample_reference
 
 
-@pytest.mark.parametrize("pix_fmt", ["yuv420p", "yuv420p10le"])
+@pytest.mark.parametrize(
+    "pix_fmt,declared_range",
+    [("yuv420p", None), ("yuv420p10le", "tv"), ("yuv422p10le", "pc")],
+)
 def test_container_color_declaration_survives_without_changing_reference_pixels(
-    tmp_path, monkeypatch, pix_fmt
+    tmp_path, monkeypatch, pix_fmt, declared_range
 ):
     from archivebench.core import encode_args, primary, probe, validate_output
 
@@ -18,6 +21,8 @@ def test_container_color_declaration_survives_without_changing_reference_pixels(
     video = inspect_source(source, 0, 1, "ffprobe")
     # Model a container that declares Rec.709 when the decoded frames carry no tags.
     tags = dict(color_primaries="bt709", color_space="bt709", color_transfer="bt709")
+    if declared_range:
+        tags["color_range"] = declared_range
     video.update(tags)
 
     def pixels(path):

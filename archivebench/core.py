@@ -210,7 +210,7 @@ def inspect_source(path: Path, start: float, seconds: float, ffprobe: str) -> di
 
 # Older references could contain an implicit matrix conversion, even if their
 # codec was lossless and their hashes still match.
-REC709_POLICY = "native-samples-v1"
+REC709_POLICY = "native-samples-v2"
 
 
 def declares_rec709(video: dict[str, Any]) -> bool:
@@ -228,27 +228,28 @@ def color_args(video: dict[str, Any], codec: str | None = None) -> list[str]:
             params += f":range={video['color_range']}"
         return ["-vf", params]
     signal_rec709 = codec in ("h264", "hevc") and declares_rec709(video)
+    declared_range = video.get("color_range")
     for key, flag in [
         ("color_range", "-color_range"),
         ("color_space", "-colorspace"),
         ("color_transfer", "-color_trc"),
         ("color_primaries", "-color_primaries"),
     ]:
-        # Requesting an output matrix can make FFmpeg convert untagged decoded
-        # frames, even with a lossless encoder. Signal it after encoding instead.
-        if signal_rec709 and key == "color_space":
+        # Requesting an output matrix or range can make FFmpeg convert decoded
+        # frames, even with a lossless encoder. Signal these after encoding.
+        if signal_rec709 and key in ("color_space", "color_range"):
             continue
         if video.get(key) not in (None, "unknown", "unspecified"):
             args.extend([flag, video[key]])
     # If only the container signals Rec.709, decoded frames can lack primaries
     # and transfer. Carry the explicit declaration into the coded video too.
     if signal_rec709:
-        args.extend(
-            [
-                "-bsf:v:0",
-                f"{codec}_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
-            ]
+        signal = (
+            f"{codec}_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"
         )
+        if declared_range in ("tv", "pc"):
+            signal += f":video_full_range_flag={int(declared_range == 'pc')}"
+        args.extend(["-bsf:v:0", signal])
     return args
 
 

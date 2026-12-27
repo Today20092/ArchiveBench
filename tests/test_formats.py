@@ -509,6 +509,15 @@ def test_no_invented_color_tags():
     )
     assert "-bsf:v:0" not in color_args(video, "av1")
     assert "-bsf:v:0" not in color_args(video)
+    for codec in ("hevc", "h264"):
+        for declared, flag in (("pc", 1), ("tv", 0), ("unknown", None)):
+            args = color_args({**video, "color_range": declared}, codec)
+            assert "-color_range" not in args
+            bsf = args[args.index("-bsf:v:0") + 1]
+            if flag is None:
+                assert "video_full_range_flag" not in bsf
+            else:
+                assert bsf.endswith(f":video_full_range_flag={flag}")
     assert color_args(video, "ffv1") == [
         "-vf",
         "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=pc",

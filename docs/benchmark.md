@@ -45,6 +45,8 @@ During preparation, `bench` hashes each lossless tuning or fresh reference once 
 
 If ArchiveBench says that Rec.709 reference handling changed, choose a new output folder. Older runs remain readable. When the container declares Rec.709 primaries, transfer and matrix but decoded frames lack those tags, older lossless references could contain converted pixels. ArchiveBench now preserves the decoded samples when it labels those references and excludes older measurements for that color declaration from reuse. A matching file hash alone cannot detect a conversion that happened while creating the file.
 
+For that declaration, H.264 and HEVC outputs carry the matrix and declared full or limited range in their video headers. This handling does not cover other codecs or incomplete color tags. If a color check fails, keep the original. A passing metadata check alone cannot establish the appearance of a grade or a log recording. Check a representative section in your editor before committing to a preset.
+
 ### Check scene coverage
 
 `scenes` groups clips by recording mode, including camera model when available. It samples across groups before taking more clips from a group. Check `group`, `reason`, `selection_method`, `observations`, `untested_groups` and `untested_sources`. Counts describe the suggestions. Check the actual selected sections again after changing them.
