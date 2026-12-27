@@ -97,6 +97,8 @@ archivebench job run "D:\Project\archive-job.json" --execute
 
 For a saved test plan with your own list of settings, use `setup`, `plan` and `benchmark` in the [terminal workflow](docs/terminal-workflow.md). The [configuration reference](docs/configuration.md) lists every option.
 
+To keep facts from past runs and jobs together for each client, import them into the optional [private evidence index](docs/evidence-index.md). It stays on your computer and records nothing by itself.
+
 ## How it finds settings quickly
 
 Testing every setting would take hours. ArchiveBench starts small and adds tests only where they help.
