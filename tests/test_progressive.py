@@ -439,6 +439,8 @@ def test_failed_goal_cannot_be_relaxed_or_saved(measured, goal, tmp_path, monkey
         "winner": {**measured["validation_shortlist"][0], "effort": "balanced"}
     }
     measured["status"] = "completed"
+    measured["preset_pack"] = {"quality_floor": 93}
+    assert progressive.saved_floor(measured) == 95
     path = tmp_path / "results.json"
     path.write_text(json.dumps(measured))
     before = path.read_bytes()
@@ -581,6 +583,29 @@ def synthetic_thorough(tmp_path, monkeypatch):
     return config
 
 
+@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError])
+def test_interrupted_run_preserves_last_checkpoint_and_identity(
+    tmp_path, synthetic_thorough, error
+):
+    folder = tmp_path / "interrupted"
+    path = folder / "results.json"
+
+    def stop(event):
+        if event.get("stage") == "preparation":
+            raise error("Stopped during preparation")
+
+    with pytest.raises(error, match="Stopped during preparation"):
+        run_progressive(synthetic_thorough, folder, on_event=stop)
+    status = "interrupted" if error is KeyboardInterrupt else "failed"
+    checkpoint = path.read_bytes()
+    assert json.loads(checkpoint)["status"] == status
+    assert json.loads((folder / "progress.json").read_bytes())["status"] == status
+    Path(synthetic_thorough["samples"][0]["path"]).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Source footage changed"):
+        run_progressive(synthetic_thorough, folder)
+    assert path.read_bytes() == checkpoint
+
+
 def test_upgrade_keeps_prior_formats_without_scheduling_unrequested_lanes(
     tmp_path, synthetic_thorough, monkeypatch
 ):
@@ -632,6 +657,7 @@ def test_upgrade_keeps_prior_formats_without_scheduling_unrequested_lanes(
     calls.clear()
     result = run_progressive({**cfg, "depth": "quick", "variants": [match]}, output)
     assert set(calls) == {match["id"]}
+    assert result["config"]["active_variant_ids"] == [match["id"]]
     assert {v["id"] for v in result["config"]["variants"]} == {v["id"] for v in VARIANT_PRESETS[:3]}
     assert set(result["preset_pack"]["variants"]) == {converted["id"], match["id"]}
     assert any(s.get("variant") == unsupported["id"] for s in result["skipped"])

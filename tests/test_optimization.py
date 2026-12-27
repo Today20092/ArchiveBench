@@ -161,6 +161,26 @@ def test_old_target_runs_keep_their_default_floor():
     assert not analyze(result)["variants"]["legacy"]["validated"]["options"]
 
 
+def test_multiple_targets_use_strictest_saved_level():
+    result = run()
+    validate(result, [93, 93, 93])
+    result["config"].update(target_vmafs=[90, 95], target_vmaf=90)
+    assert analyze(result)["quality_floor"] == 95
+    assert not analyze(result)["variants"]["legacy"]["validated"]["options"]
+
+
+def test_blank_floor_uses_progressive_pack_preference_without_trusting_saved_picks():
+    result = run((94, 96))
+    result["config"]["strategy"] = "progressive"
+    result["preset_pack"] = {"quality_floor": 96, "slots": [{"quality": 99}]}
+    analysis = analyze(result, priority="storage", tolerance=5)
+    assert analysis["preferences"]["quality_floor"] is None
+    assert analysis["quality_floor"] == 96
+    assert analysis["variants"]["legacy"]["exploration"]["choices"]["personal"]["quality"] == 31
+    explicit = explore(result, quality_floor=93, tolerance=5, priority="storage")
+    assert explicit["choices"]["personal"]["quality"] == 32
+
+
 def uncertainty(result):
     return explore(result)["storage"]["frontier"][1]["uncertainty"]
 

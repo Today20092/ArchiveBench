@@ -442,6 +442,14 @@ def test_scout_upgrade_resolves_depth_defaults(live_server, monkeypatch, depth):
     assert cfg["efforts"] == ["balanced"]
     assert cfg["predict_targets"] == [91]
     assert upgrade(cfg)["predict_targets"] == [91]
+    dropped = {"id": "dropped"}
+    subset = dict(
+        scout,
+        variants=[*saved["variants"], dropped],
+        active_variant_ids=[saved["variants"][0]["id"]],
+    )
+    assert upgrade(subset)["variants"] == saved["variants"]
+    assert upgrade(subset, variants=[dropped])["variants"] == [dropped]
 
 
 def test_single_goal_uses_library_settings_and_explicit_limits(live_server, monkeypatch):
