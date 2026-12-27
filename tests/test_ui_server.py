@@ -555,6 +555,89 @@ def test_blind_test_rejects_stale_or_running_projects(live_server):
     assert _req(f"{url}-clip?run={state.active_run_id}&session=bad&view=normal")[0] == 400
 
 
+def test_running_checkpoint_is_read_only_until_resumed(live_server, monkeypatch):
+    import platform
+
+    from archivebench import locks, ui
+
+    base, state, root = live_server
+    monkeypatch.setattr(state, "hardware_summary", lambda: {})
+    monkeypatch.setattr(ui, "snapshot_sensors", lambda: {})
+    monkeypatch.setattr(ui, "detect_scoring_backends", lambda: {})
+    monkeypatch.setattr(ui, "load_eye_profile", lambda: None)
+    monkeypatch.setattr(ui, "save_pack_to_library", lambda *args, **kwargs: [])
+    resumed = []
+
+    def resume(config, output, **kwargs):
+        resumed.append(output)
+        return {"status": "interrupted", "config": config, "trials": []}
+
+    monkeypatch.setattr(ui, "run_progressive", resume)
+    state.active_run_dir = root
+    run_id = state.active_run_id = state.register_run(root)
+    result = {
+        "status": "running",
+        "config": {"strategy": "progressive", "depth": "scout"},
+        "trials": [],
+        "preset_pack": {"quality_floor": 92, "slots": []},
+    }
+    state.last_result = result
+    path = root / "results.json"
+    path.write_text(json.dumps(result))
+    lock = root / ".lock"
+    owner = root / locks.OWNER
+
+    def post(route, **body):
+        return _req(
+            f"{base}/api/{route}",
+            method="POST",
+            token=state.csrf_token,
+            body={"run_id": run_id, **body},
+        )
+
+    def check(message):
+        before = {p: p.read_bytes() for p in root.iterdir() if p.is_file()}
+        status, data = _req(f"{base}/api/state")
+        assert status == 200 and not data["bench_running"]
+        saved = data["last_result"]
+        assert saved["status"] == "running" and saved["preset_pack"]["quality_floor"] == 92
+        assert message in saved["bench_notice"]
+        for route, body in (
+            ("bench/optimize", {"preferences": {}}),
+            ("bench/optimize", {"action": "save-preset", "preferences": {}}),
+            ("bench/blind", {"action": "summary", "purpose": "keep"}),
+            ("presets/save-pack", {}),
+            ("bench/pack-floor", {"quality_floor": 94}),
+            ("bench/calibrate-submit", {}),
+            ("bench/refine", {}),
+        ):
+            assert post(route, **body) == (400, {"error": saved["bench_notice"]})
+        assert {p: p.read_bytes() for p in root.iterdir() if p.is_file()} == before
+
+    check("same output folder")
+    lock.write_text("123")
+    check("Wait for the benchmark")
+    owner.write_text(json.dumps({"host": "other-machine", "pid": 123}))
+    monkeypatch.setattr(locks, "process_alive", lambda *_: False)
+    check("Wait for the benchmark")
+    owner.write_text(json.dumps({"host": platform.node(), "pid": 123}))
+    monkeypatch.setattr(locks, "process_alive", lambda *_: True)
+    check("Wait for the benchmark")
+    assert post("bench/upgrade", depth="quick")[0] == 400
+    monkeypatch.setattr(locks, "process_alive", lambda *_: False)
+    check("same output folder")
+    assert post("bench/upgrade", depth="quick")[0] == 202
+    state.bench_thread.join(5)
+    assert resumed == [root]
+
+    for status in ("interrupted", "completed"):
+        path.write_text(json.dumps({**result, "status": status}))
+        saved = _req(f"{base}/api/state")[1]["last_result"]
+        assert saved["status"] == status and not saved["bench_notice"]
+        assert post("presets/save-pack")[0] == 200
+        assert lock.read_text() == "123"
+
+
 def test_optimization_active_run_profiles_and_exact_preset(live_server, monkeypatch):
     from archivebench.report import public_result
 

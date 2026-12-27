@@ -41,6 +41,7 @@ from .calibration import (
 from .estimates import clip_duration_sync, duration_label, measured_rate
 from .hardware import inventory
 from .jobs import plan_report, run_job
+from .locks import benchmark_blocker
 from .media import safe_asset_path
 from .presets import make_preset, resolve_settings, starter_paths
 from .progressive import (
@@ -317,7 +318,7 @@ def _current_pack(result: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _sanitize_result_for_ui(
-    result: dict[str, Any] | None, run_id: str | None
+    result: dict[str, Any] | None, run_id: str | None, notice: str | None = None
 ) -> dict[str, Any] | None:
     if result is None:
         return None
@@ -326,11 +327,19 @@ def _sanitize_result_for_ui(
         cleaned["preset_pack"] = pack
         cleaned["pareto_analysis"] = pack.get("pareto_analysis")
     cleaned["run_id"] = run_id
+    cleaned["bench_notice"] = notice
     return cleaned
 
 
 def _slug_filename(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-") or "preset"
+
+
+def _checked_result(root: Path) -> dict[str, Any]:
+    result = json.loads((root / "results.json").read_bytes())
+    if reason := benchmark_blocker(root, result.get("status")):
+        raise ValueError(reason)
+    return result
 
 
 def _optimize(state: SessionState, body: dict[str, Any]) -> dict[str, Any]:
@@ -345,9 +354,7 @@ def _optimize(state: SessionState, body: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Unknown optimization action or field")
     with state.lock:
         root = state.completed_run(body["run_id"])
-        result = json.loads((root / "results.json").read_text(encoding="utf-8"))
-        if result.get("status") == "running":
-            raise ValueError("Wait for the benchmark to finish")
+        result = _checked_result(root)
         values = (
             optimization.load_preferences(body["purpose"])
             if action == "load"
@@ -446,9 +453,12 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
 
         def _run_dir(self, body: dict[str, Any]) -> Path:
             with state.lock:
+                if state.bench_running:
+                    raise ValueError("Wait for the benchmark to finish")
                 run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
             if run_dir is None:
                 raise ValueError("No benchmark run loaded")
+            _checked_result(run_dir)
             return run_dir
 
         def _check_csrf(self) -> bool:
@@ -511,6 +521,13 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
 
                 if path == "/api/state":
                     with state.lock:
+                        result = state.last_result
+                        root = state.active_run_dir
+                        notice = None
+                        if root and not state.bench_running and (root / "results.json").is_file():
+                            # A separate benchmark process may have stopped or resumed since launch.
+                            result = json.loads((root / "results.json").read_bytes())
+                            notice = benchmark_blocker(root, result.get("status"))
                         payload = {
                             "hardware": None,
                             "preset_directory": str(state.preset_dir),
@@ -523,7 +540,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                             if state.active_run_dir
                             else None,
                             "last_result": _sanitize_result_for_ui(
-                                state.last_result, state.active_run_id
+                                result, state.active_run_id, notice
                             ),
                             "last_archive_status": state.last_archive_status,
                             "depths": DEPTHS,
@@ -881,7 +898,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     run_dir = state.active_run_dir
                 if not run_dir or not (run_dir / "results.json").is_file():
                     raise ValueError("No benchmark run loaded")
-                result = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
+                result = _checked_result(run_dir)
                 pack = _current_pack(result)
                 if not pack:
                     raise ValueError("No Preset Pack available yet; run a benchmark first")
@@ -1205,6 +1222,8 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
                     if run_dir is None or not (run_dir / "results.json").is_file():
                         raise ValueError("No existing progressive run to upgrade")
+                    if reason := benchmark_blocker(run_dir):
+                        raise ValueError(reason)
                     prior = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
                     cfg.update(prior["config"])
                     if cfg.get("goal"):

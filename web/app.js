@@ -372,13 +372,20 @@ $('goal-size').addEventListener('input', event => {
   size.setCustomValidity(size.value && size.valueAsNumber <= 0 ? 'Enter a positive size limit.' : '');
 });
 
+function readOnlyRun() {
+  return state.benchRunning || state.result?.status === 'running' || Boolean(state.result?.bench_notice);
+}
+
 // Which button is loud, and the quiet one-line summary each finished step settles into.
 function syncBench() {
   const ready = Boolean(state.matrix);
   const first = state.result?.preset_pack?.slots?.[0];
-  const hasPack = Boolean(first && (!state.result.config?.goal || first.evidence_status === 'validated'));
-  $('open-calibrate-btn').disabled = state.benchRunning;
-  $('save-pack-btn').disabled = state.benchRunning || !hasPack;
+  const readOnly = readOnlyRun();
+  const hasPack = !readOnly && Boolean(first && (!state.result.config?.goal || first.evidence_status === 'validated'));
+  for (const id of ['open-calibrate-btn', 'quality-floor-apply-btn', 'quality-floor-reset-btn', 'refine-btn']) {
+    $(id).disabled = readOnly;
+  }
+  $('save-pack-btn').disabled = !hasPack;
   syncUpgrades();
   setPrimary('bench-load-btn', !ready && !hasPack);
   setPrimary('bench-start-btn', ready && !hasPack);
@@ -1088,6 +1095,7 @@ function renderTrials() {
         .join('')
     : `<tr><td colspan="${TRIAL_COLS.length + 1}"><div class="empty">No trial matches this filter.</div></td></tr>`;
   $('bench-trials-body').querySelectorAll('[data-review-trial]').forEach((btn) => {
+    btn.disabled = readOnlyRun();
     btn.addEventListener('click', () => openReviewDialog(btn.dataset.reviewTrial));
   });
 }
@@ -1231,6 +1239,7 @@ function renderPack() {
     });
   });
   grid.querySelectorAll('[data-review-trial]').forEach((btn) => {
+    btn.disabled = readOnlyRun();
     btn.addEventListener('click', () => openReviewDialog(btn.dataset.reviewTrial));
   });
   // Pointing at or tabbing into a card finds its point on both charts.
@@ -1251,7 +1260,7 @@ function syncPackNote() {
   if (state.packSaved) return;
   const slots = state.result?.preset_pack?.slots || [];
   const ticked = slots.filter((slot) => state.selectedPackSlots.has(slot.id)).length;
-  $('save-pack-note').textContent = slots.length ? `${ticked} of ${slots.length} ticked` : '';
+  $('save-pack-note').textContent = state.result?.bench_notice || (slots.length ? `${ticked} of ${slots.length} ticked` : '');
 }
 
 function renderGoal(result, slot) {
@@ -1260,7 +1269,8 @@ function renderGoal(result, slot) {
   const goal = config?.goal;
   const check = goal === 'check';
   panel.hidden = !goal;
-  $('bench-followup').hidden = $('bench-plots').hidden = $('pack-help').hidden = Boolean(goal);
+  $('bench-followup').hidden = $('bench-plots').hidden = Boolean(goal);
+  $('pack-help').hidden = Boolean(goal || result.bench_notice);
   $('pack-grid').hidden = Boolean(goal && !slot);
   $('bench-h-results').textContent = !goal ? 'Your preset pack' : check ? 'Preset check' : goal === 'smallest' ? 'Smallest file' : 'Fastest encode';
   if (!goal) return;
@@ -1287,7 +1297,9 @@ function renderGoal(result, slot) {
     t.encoder === checked.encoder && (t.effort ?? 'balanced') === checked.effort && t.quality === checked.quality) : [];
   const freshScores = Object.fromEntries(fresh.map(t => [t.sample, t.vmaf]));
   let summary = 'Checking settings…';
-  if (slot) {
+  if (result.bench_notice) {
+    summary = 'Saved measurements only';
+  } else if (slot) {
     summary = `${settings(slot)} · ${slot.evidence_status}. Fresh checks ${slot.validation_coverage ?? fresh.length}/${slot.validation_expected ?? result.validation_required ?? 0}.`;
   } else if (result.status !== 'running') {
     const reason = discovery?.status === 'failed' ? 'Fresh checks failed' : discovery?.winner ? 'Fresh checks incomplete' : discovery?.status || 'Incomplete';
@@ -1337,8 +1349,7 @@ function clearOptimization() {
 }
 
 function restoreOptimization(ticket) {
-  if (ticket !== optRequest || state.benchRunning || !optRun || optRun !== state.activeRunId ||
-      !state.result || state.result.status === 'running') return;
+  if (ticket !== optRequest || readOnlyRun() || !optRun || optRun !== state.activeRunId || !state.result) return;
   checkBlindEvidence();
   $('opt-section').hidden = false;
   optimize();
@@ -1450,7 +1461,8 @@ function renderResults() {
     );
     telNote = ` Telemetry: ${parts.join(' · ')}.`;
   }
-  $('bench-results-meta').textContent = `${plural(trials.length, 'trial')} at ${depth} depth · ${String(result.status).replaceAll('_', ' ')}. ${result.config?.budget_minutes ? `${result.config.budget_minutes} min budget. ` : ''}${result.config?.goal ? '' : 'See each preset for fresh footage checks.'}${telNote}`;
+  const status = result.bench_notice ? 'read-only checkpoint' : String(result.status).replaceAll('_', ' ');
+  $('bench-results-meta').textContent = `${plural(trials.length, 'trial')} at ${depth} depth · ${status}. ${result.config?.budget_minutes ? `${result.config.budget_minutes} min budget. ` : ''}${result.config?.goal ? '' : 'See each preset for fresh footage checks.'}${telNote}`;
 
   // Refine selectors keep whatever the person already chose.
   const labels = new Map(trials.map((t) => [t.variant, t.variant_label || t.variant]));
@@ -1467,7 +1479,7 @@ function renderResults() {
   const trace = $('search-trace');
   trace.innerHTML = searchTrace(result);
   trace.hidden = !trace.innerHTML;
-  if (!runId || state.benchRunning || result.status === 'running') clearOptimization();
+  if (!runId || readOnlyRun()) clearOptimization();
   else {
     if (runId !== optRun) {
       resetBlind();
@@ -1634,7 +1646,7 @@ $('quality-floor-range').addEventListener('input', (e) => {
   // Preview only: the line and the cards follow the slider, Apply re-picks the pack.
   state.floorPreview = Number(e.target.value);
   optForm.elements.quality_floor.value = e.target.value;
-  optimize();
+  if (!$('opt-section').hidden) optimize();
   renderPack();
   renderLiveCharts();
 });
@@ -2499,6 +2511,10 @@ async function init() {
     state.activeRunDir = appState.active_run_dir;
     if (appState.last_result) {
       state.result = appState.last_result;
+      if (state.result.bench_notice) {
+        $('global-status').style.overflowWrap = 'anywhere';
+        setStatus(`${state.result.bench_notice} Output folder: ${state.activeRunDir}`, true);
+      }
       renderResults();
     }
     if (boot.initial_view === 'library') activateTab('library');

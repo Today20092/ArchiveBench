@@ -67,6 +67,18 @@ def lock_owner(root: Path) -> tuple[int | None, bool | None]:
     return pid, process_alive(pid, written) if here else None
 
 
+def benchmark_blocker(root: Path, status: str | None = None) -> str | None:
+    """Explain why a checkpoint is read-only. Only a writer may recover a dead lock."""
+    if (root / ".lock").exists() and lock_owner(root)[1] is not False:
+        return "Wait for the benchmark to finish, then reload the results."
+    if status == "running":
+        return (
+            "The benchmark stopped before it finished. Resume it with the same settings "
+            "in the same output folder, then reload the results."
+        )
+    return None
+
+
 def release_stale_lock(root: Path) -> None:
     """Remove a lock only when this computer wrote it and that process is gone."""
     if lock_owner(root)[1] is not False:
