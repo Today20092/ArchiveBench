@@ -168,6 +168,9 @@ These commands only read your files. They change nothing.
 | How much space did I gain, and what needs attention? | [`archivebench overview`](docs/overview.md) |
 | Does this plan fit my client's rules? | [`archivebench client check`](docs/client-rules.md) |
 | Which setting should I test first for this client? | [`archivebench suggest`](docs/suggestions.md) |
+| Would that order have worked on my earlier projects? | [`archivebench replay`](docs/replay.md) |
+| Would another computer finish sooner? | [`archivebench offload`](docs/offload.md) |
+| What can I give my client as a report? | [`archivebench overview --redact`](docs/overview.md#a-report-for-a-client) |
 
 After archiving, record what you saw in a clip with [`archivebench problem`](docs/problem-reports.md). Archive jobs also [learn how long each step takes](docs/timing.md) on your computer.
 
