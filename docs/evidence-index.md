@@ -22,7 +22,7 @@ archivebench evidence export --scope "Client A" --output client-a.json
 
 ## What it stores
 
-Each document is a snapshot of one run or one job as it was when you imported it. It never changes. It holds observations of four separate kinds:
+Each document is one record, a run or a job, as it was when you imported it. It never changes. It holds observations of four separate kinds:
 
 | Kind | Examples |
 | --- | --- |
@@ -35,29 +35,19 @@ An observation keeps the settings, footage section, numbers with units, tool bui
 
 It stores text only from a fixed list of technical words, such as encoder names and statuses. Any other text becomes `other` or is left out. So the index holds no frames, prompts, paths, file names, labels, notes, reviewer names, variant names, processor names or error text. An error becomes a short reason code. References such as `trials/2` or `records/3` are positions in the original record. The scope name is stored as you typed it, so the file itself is private.
 
-## What counts as the same measurement
+## Import again
 
-Importing the same content again, also from a moved or copied folder, changes nothing. Each imported document reports one result:
+Importing the same record again, also from a moved or copied folder, gives `unchanged`. Any other content gives `imported` and becomes another document, even for the same run. Nothing is replaced, and the import time does not say which record is newer.
 
-| Result | Meaning |
-| --- | --- |
-| `imported` | A run or job that is new in this scope |
-| `snapshot added` | Other content for a known run or job, stored beside the earlier snapshots |
-| `unchanged` | Exactly this content is already stored |
+`list --scope` shows each document with its kind, status, import time and number of observations. The index does not compare documents. It does not say which encodes repeat each other or which copies belong to one run.
 
-Nothing is replaced. The import time says when you imported a snapshot, not which one is newer. `list --scope` groups snapshots by run, and `disagreements` shows each status, score or time that differs, with its snapshot and import time. `null` means that the snapshot does not have the value.
+It keeps the facts that such a comparison needs. Each measurement has these identities:
 
-Two snapshots belong to the same run when they share an encode that the run made itself. Two snapshots of an archive belong together when they have the same job. Until a run has one, each different snapshot is listed as a run of its own.
+- `event`: one encode, from its output hash and exact times
+- `source` and `section`: the file and the part of it
+- `setting`, `build` and `machine`
 
-An encode counts once, however many snapshots hold it. `list --scope` counts how measurements relate:
-
-- `measurements`: recorded encodes. A trial with three timings counts as three.
-- `repeat_timings`: the same section, setting, tool build and machine, encoded again. A cached copy of an earlier timing is not a repeat.
-- `screens`: short compatibility encodes. They are never mixed with full trials, and the records do not say how long they are, so they also count under `cannot_be_compared`.
-- `source_files`, `settings`, `tool_builds`, `machines`: how many different ones were measured. Driver and tool changes also count as a different machine, because runs save one combined hardware identity.
-- `cannot_be_compared`: encodes with a missing identity.
-
-A different source file may come from the same shoot. The records cannot show that, so it stays unknown. Fixed and target-tuned runs do not save a source identity either, so only runs of the same experiment count as repeats there. Benchmarks and archive jobs identify files with different hashes, so the index cannot match a benchmark clip to an archived file. An archive record names the tools of its latest run only, so the tool build of each archived file is unknown. The index does not check whether reviewed media still matches.
+An identity that the record does not prove is `null`. For example, fixed and target-tuned runs do not save which file they used, and an archive record does not name the tool build of each file. No record shows whether two files come from the same shoot. Benchmarks and archive jobs identify files with different hashes, so the index cannot match a benchmark clip to an archived file. It also does not check whether reviewed media still matches.
 
 ## Forget a client
 
@@ -68,7 +58,10 @@ archivebench --json evidence forget --scope "Client A" --execute --preview-id ID
 
 The first command is a preview. The second removes the scope and refuses it later, even after a rebuild or under another scope name, until you import it with `--readd`. If another scope also holds some of this evidence, its stored copy stays, but importing it there again needs `--readd` too.
 
-This covers every snapshot in the scope: its measurements, its experiments and all footage the run knew, even if the run stopped before it measured any. A later import that contains one of them is refused. ArchiveBench cannot recognize footage in a run that saved no source identity and shares no measurement or experiment.
+This covers every SHA-256 value anywhere in the imported records, such as those of footage, encodes and experiments. A later import that contains one of them is refused. Hashes of the FFmpeg programs and the computer do not count, because every client shares them.
+
+- A job that uses a preset made from a forgotten client's benchmark is refused too, because the preset names that benchmark. Add `--readd` if you want it.
+- ArchiveBench cannot recognize the footage if the later record shares no hash with a forgotten one. For example, fixed and target-tuned runs save no hash of their source files.
 
 The index keeps only keyed hashes of what you forgot, not the name. Someone who has the file and guesses the exact name can still check the guess.
 

@@ -213,12 +213,11 @@ def results(value):
 
 
 def only_document(scope):
-    [run] = evidence.list_documents(scope)["runs"]
-    [snapshot] = run["snapshots"]
-    return evidence.inspect_document(scope, snapshot["document"])
+    [document] = evidence.list_documents(scope)["documents"]
+    return evidence.inspect_document(scope, document["document"])
 
 
-def snapshots(scope):
+def exported(scope):
     [stored] = evidence.export([scope])["scopes"]
     return stored["documents"]
 
@@ -288,9 +287,8 @@ def test_saved_job_without_a_run_is_recorded_as_not_started(tmp_path):
     assert only_document(CLIENT_A)["status"] == "not started"
     (tmp_path / "later.json").rename(folder / "archive-manifest.json")
     again = evidence.import_evidence(CLIENT_A, [tmp_path / "job.json"])
-    assert results(again) == ["snapshot added"]
-    [run] = evidence.list_documents(CLIENT_A)["runs"]
-    assert [row["status"] for row in run["snapshots"]] == ["not started", "stopped"]
+    assert results(again) == ["imported"]
+    assert [row["status"] for row in exported(CLIENT_A)] == ["not started", "stopped"]
 
 
 def test_import_is_idempotent_for_duplicates_moves_and_upgrades(tmp_path, run_a):
@@ -304,33 +302,34 @@ def test_import_is_idempotent_for_duplicates_moves_and_upgrades(tmp_path, run_a)
     assert evidence.index_path().read_bytes() == before
     upgraded = run_record([trial("a", 10.125), trial("deeper", 7.75, quality=30)])
     write_run(moved, upgraded)
-    assert results(evidence.import_evidence(CLIENT_A, [moved])) == ["snapshot added"]
+    assert results(evidence.import_evidence(CLIENT_A, [moved])) == ["imported"]
     assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["unchanged"]
-    listed = evidence.list_documents(CLIENT_A)
-    # The shared encode counts once, and nothing disagrees.
-    assert listed["comparison"]["measurements"] == 2
-    assert [len(run["snapshots"]) for run in listed["runs"]] == [2]
-    assert listed["runs"][0]["disagreements"] == []
-    assert evidence.list_scopes()["scopes"][0]["benchmarks"] == 1
+    listed = evidence.list_documents(CLIENT_A)["documents"]
+    assert [row["observations"] for row in listed] == [3, 4]
+    assert set(listed[0]) == {"document", "kind", "status", "imported_at", "observations"}
+    [scope] = evidence.list_scopes()["scopes"]
+    assert scope == {"scope": CLIENT_A, "benchmarks": 2, "archive_jobs": 0}
 
 
-def test_repeat_new_footage_new_setting_and_new_build_stay_distinguishable(tmp_path):
-    def comparison(name, record):
-        evidence.import_evidence(CLIENT_A, [write_run(tmp_path / name, record)])
-        counts = evidence.list_documents(CLIENT_A)["comparison"]
-        keys = ("measurements", "repeat_timings", "source_files", "settings", "tool_builds")
-        return tuple(counts[key] for key in keys)
+def test_each_observation_keeps_the_identities_that_tell_encodes_apart(tmp_path):
+    names = ("event", "source", "section", "setting", "build", "machine")
 
-    assert comparison("first", run_record([trial("a", 10.125)])) == (1, 0, 1, 1, 1)
-    # The same bytes at another time are a repeat; a cached copy of a timing is not.
-    assert comparison("repeat", run_record([trial("a", 10.25)])) == (2, 1, 1, 1, 1)
-    copied = trial("a", 10.125, cache_hit="cache")
-    assert comparison("cached", run_record([copied], status="interrupted")) == (2, 1, 1, 1, 1)
-    other = run_record([trial("c", 9.5)], footage="card two")
-    assert comparison("footage", other) == (3, 1, 2, 1, 1)
-    assert comparison("setting", run_record([trial("d", 8.5, quality=30)])) == (4, 1, 2, 2, 1)
-    build = run_record([trial("e", 7.5)], build="ffmpeg two")
-    assert comparison("build", build) == (5, 1, 2, 2, 2)
+    def changed(name, record):
+        scope = f"Client {name}"
+        evidence.import_evidence(scope, [write_run(tmp_path / name, record)])
+        row = only_document(scope)["observations"][0]
+        return {key for key in names if row[key] != first[key]}
+
+    first = dict.fromkeys(names)
+    assert changed("first", run_record([trial("a", 10.125)])) == set(names)
+    first = only_document("Client first")["observations"][0]
+    assert changed("repeat", run_record([trial("a", 10.25)])) == {"event"}
+    cached = run_record([trial("a", 10.125, cache_hit="cache")], status="interrupted")
+    assert changed("cached", cached) == set()
+    footage = run_record([trial("a", 10.125)], footage="card two")
+    assert changed("footage", footage) == {"source", "section"}
+    assert changed("setting", run_record([trial("a", 10.125, quality=30)])) == {"setting"}
+    assert changed("build", run_record([trial("a", 10.125)], build="ffmpeg two")) == {"build"}
 
 
 def test_missing_identities_are_unknown_not_guessed(tmp_path):
@@ -344,7 +343,6 @@ def test_missing_identities_are_unknown_not_guessed(tmp_path):
     assert row["source"] is None and row["section"] is None and row["machine"] is None
     assert bare["event"] is None and "vmaf" in bare["facts"]["unknown"]
     assert "source identity" in document["facts"]["unknown"]
-    assert evidence.list_documents(CLIENT_A)["comparison"]["cannot_be_compared"] == 2
 
 
 def test_newer_result_shapes_import(tmp_path):
@@ -471,7 +469,6 @@ def test_forget_survives_rebuild_reimport_and_another_name(tmp_path, private_fol
         plan = evidence.rebuild()
         assert plan["scopes_removed"] == [{"scope": CLIENT_B, "benchmarks": 1, "archive_jobs": 0}]
         assert evidence.rebuild(plan["preview_id"])["forget_list"] == "kept"
-        assert evidence.list_scopes()["forgotten"] == 1
     assert results(evidence.import_evidence(CLIENT_A, [run_a], readd=True)) == ["imported"]
     assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["unchanged"]
 
@@ -482,7 +479,7 @@ def test_reset_returns_the_same_facts(run_a):
     def facts():
         document = only_document(CLIENT_A)
         # A new index has a new salt, and the short id comes from it.
-        del document["imported_at"], document["document"], document["run"]
+        del document["imported_at"], document["document"]
         return document
 
     before = facts()
@@ -585,8 +582,7 @@ def test_commands_print_one_document_and_preview_before_removing(
 ):
     imported = cli_json(monkeypatch, capsys, "import", run_a, "--scope", CLIENT_A)
     assert imported["results"] == {"imported": 1}
-    [run] = cli_json(monkeypatch, capsys, "list", "--scope", CLIENT_A)["runs"]
-    [document] = run["snapshots"]
+    [document] = cli_json(monkeypatch, capsys, "list", "--scope", CLIENT_A)["documents"]
     shown = cli_json(
         monkeypatch, capsys, "inspect", "--scope", CLIENT_A, document["document"], "--json"
     )
@@ -674,7 +670,7 @@ def test_an_approval_covers_only_what_its_preview_showed(tmp_path, run_a, monkey
     evidence.import_evidence(CLIENT_A, [other])
     with pytest.raises(ValueError, match="changed since"):
         run(preview_id=preview["preview_id"])
-    assert len(evidence.list_documents(CLIENT_A)["runs"]) == 2
+    assert len(evidence.list_documents(CLIENT_A)["documents"]) == 2
 
 
 def test_a_busy_index_stops_a_rebuild_and_keeps_the_forget_list(run_a, monkeypatch):
@@ -808,35 +804,27 @@ def test_export_creates_its_file_and_leaves_neighbours_alone(tmp_path, run_a, mo
     assert late.read_text(encoding="utf-8") == "theirs"
 
 
-def test_every_recorded_timing_counts_as_an_encode(tmp_path):
+def test_every_recorded_timing_is_kept(tmp_path):
     record = run_record([trial("a", 11.0, timings=[10.0, 11.0, 12.0])])
     evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "one", record)])
-    counts = evidence.list_documents(CLIENT_A)["comparison"]
-    assert (counts["measurements"], counts["repeat_timings"]) == (3, 2)
+    values = only_document(CLIENT_A)["observations"][0]["facts"]["values"]
+    assert {"name": "timings", "value": [10.0, 11.0, 12.0], "unit": "s"} in values
 
 
 def test_unchecked_media_never_proves_a_match(tmp_path, run_a):
-    for name, timing in (("one", 1.5), ("two", 2.5)):
-        record = run_record([trial(name, timing)], strategy="fixed", identity=sha(name))
-        del record["source_fingerprints"]
-        folder = write_run(tmp_path / name, record)
-        save(folder / "sample-1" / "reference.json", {"sha256": sha("stale")})
-        evidence.import_evidence(CLIENT_A, [folder])
-    assert evidence.list_documents(CLIENT_A)["comparison"]["repeat_timings"] == 0
+    record = run_record([trial("one", 1.5)], strategy="fixed")
+    del record["source_fingerprints"]
+    folder = write_run(tmp_path / "one", record)
+    save(folder / "sample-1" / "reference.json", {"sha256": sha("stale")})
+    evidence.import_evidence(CLIENT_A, [folder])
+    [row] = [r for r in only_document(CLIENT_A)["observations"] if r["reference"] == "trials/1"]
+    assert row["source"] is None and row["section"] is None
     evidence.import_evidence(CLIENT_B, [run_a])
     [review] = [
         row for row in only_document(CLIENT_B)["observations"] if row["kind"] == "human-judgment"
     ]
     assert "matches_trial" not in review["facts"]
     assert "whether the reviewed media still matches" in review["facts"]["unknown"]
-
-
-def test_fixed_runs_of_one_experiment_are_repeats(tmp_path):
-    for name, timing in (("one", 1.5), ("two", 2.5)):
-        record = run_record([trial("a", timing)], strategy="fixed")
-        del record["source_fingerprints"]
-        evidence.import_evidence(CLIENT_A, [write_run(tmp_path / name, record)])
-    assert evidence.list_documents(CLIENT_A)["comparison"]["repeat_timings"] == 1
 
 
 def test_archived_files_do_not_claim_the_latest_tool_build(tmp_path):
@@ -892,61 +880,42 @@ def test_footage_of_an_interrupted_preparation_stays_forgotten(tmp_path):
         evidence.import_evidence(CLIENT_B, [write_run(tmp_path / "two", later)])
 
 
-def disagreement(field):
-    [run] = evidence.list_documents(CLIENT_A)["runs"]
-    times = {row["document"]: row["imported_at"] for row in run["snapshots"]}
-    [found] = [row for row in run["disagreements"] if row["field"] == field]
-    assert all(times[row["document"]] == row["imported_at"] for row in found["values"])
-    return [row["value"] for row in found["values"]]
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ({"session_seconds": 81}, {"status": "running"}),
+        ({"status": "budget_exhausted"}, {"status": "completed"}),
+        (
+            {"trials": [trial("a", 10.125, subsample=4, xpsnr_y=38.0)]},
+            {"trials": [trial("a", 10.125, subsample=2)]},
+        ),
+    ],
+)
+def test_another_copy_of_a_run_replaces_nothing(tmp_path, first, second):
+    copies = [{**run_record([trial("a", 10.125)]), **changes} for changes in (first, second)]
+    one, two = (write_run(tmp_path / str(n), record) for n, record in enumerate(copies))
+    evidence.import_evidence(CLIENT_A, [one])
+    before = exported(CLIENT_A)
+    assert results(evidence.import_evidence(CLIENT_A, [two, one])) == ["imported", "unchanged"]
+    after = exported(CLIENT_A)
+    assert after[:1] == before and len(after) == 2
 
 
-def test_an_earlier_running_copy_removes_nothing(tmp_path, run_a):
-    ended = run_record([trial("a", 10.125)], session_seconds=81)
-    evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "ended", ended)])
-    [before] = snapshots(CLIENT_A)
-    # This copy has a review that the first one lacks.
-    write_run(run_a, run_record([trial("a", 10.125)], status="running"))
-    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["snapshot added"]
-    stored = snapshots(CLIENT_A)
-    assert stored[0] == before and len(stored) == 2
-    assert disagreement("status") == ["completed", "running"]
-    assert disagreement("session_seconds") == [81, None]
-
-
-def test_rescoring_removes_no_metric(tmp_path):
-    for name, changes in (
-        ("coarse", {"subsample": 4, "xpsnr_y": 38.0}),
-        ("fine", {"subsample": 2, "vmaf": 95.0}),
-    ):
-        record = run_record([trial("a", 10.125, **changes)])
-        evidence.import_evidence(CLIENT_A, [write_run(tmp_path / name, record)])
-    assert disagreement("xpsnr_y") == [38.0, None]
-    assert disagreement("vmaf") == [95.5, 95.0]
-    assert evidence.list_documents(CLIENT_A)["comparison"]["measurements"] == 1
-
-
-def test_a_continued_benchmark_adds_a_snapshot(tmp_path):
-    for status, result in (("budget_exhausted", "imported"), ("completed", "snapshot added")):
-        run = write_run(tmp_path / "run", run_record([trial("a", 10.125)], status=status))
-        assert results(evidence.import_evidence(CLIENT_A, [run])) == [result]
-    assert disagreement("status") == ["budget_exhausted", "completed"]
-
-
-def test_a_continued_archive_job_adds_a_snapshot(tmp_path):
+def test_a_continued_archive_job_is_another_document(tmp_path):
     folder = write_job(tmp_path / "archive", ["verified"])
     evidence.import_evidence(CLIENT_A, [folder])
     manifest = json.loads((folder / "archive-manifest.json").read_text(encoding="utf-8"))
     save(folder / "archive-manifest.json", {**manifest, "last_run": "finished"})
-    assert results(evidence.import_evidence(CLIENT_A, [folder])) == ["snapshot added"]
-    assert disagreement("status") == ["stopped", "finished"]
+    assert results(evidence.import_evidence(CLIENT_A, [folder])) == ["imported"]
+    assert [row["status"] for row in exported(CLIENT_A)] == ["stopped", "finished"]
 
 
 def test_a_selected_file_gains_its_facts_in_a_new_snapshot(tmp_path):
     folder = tmp_path / "archive"
-    for statuses, result in (([], "imported"), (["pending"], "snapshot added")):
+    for statuses, result in (([], "imported"), (["pending"], "imported")):
         done = evidence.import_evidence(CLIENT_A, [write_job(folder, statuses)])
         assert results(done) == [result]
-    selected, recorded = (snapshot["observations"][0] for snapshot in snapshots(CLIENT_A))
+    selected, recorded = (snapshot["observations"][0] for snapshot in exported(CLIENT_A))
     assert (selected["status"], selected["source"]) == ("pending", None)
     assert (recorded["status"], recorded["source"]) == ("pending", f"sha256:{sha(['source', 0])}")
     # The recorded source is now part of what a forget covers.
@@ -959,7 +928,7 @@ def test_a_selected_file_gains_its_facts_in_a_new_snapshot(tmp_path):
         evidence.import_evidence(CLIENT_B, [folder])
 
 
-def test_a_screening_only_run_is_counted_apart_from_full_trials(tmp_path):
+def test_a_screen_has_an_identity_apart_from_full_trials(tmp_path):
     screen: dict[str, object] = {
         "sample": "sample-1",
         "encoder": "libx265",
@@ -969,15 +938,13 @@ def test_a_screening_only_run_is_counted_apart_from_full_trials(tmp_path):
     screen |= {"stage": "tuning", "encode_seconds": 2.0, "bytes": 10, "sha256": sha("s")}
     record = run_record([], strategy="tune", screening=[screen])
     evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "run", record)])
-    counts = evidence.list_documents(CLIENT_A)["comparison"]
-    assert (counts["measurements"], counts["screens"], counts["cannot_be_compared"]) == (0, 1, 1)
+    [row] = [r for r in only_document(CLIENT_A)["observations"] if "screen" in r["reference"]]
+    assert row["facts"]["stage"] == "screen" and row["section"] is None
     # The same bytes and time as a full trial are still another kind of encode.
-    record["trials"] = [trial("s", 2.0)]
-    evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "run", record)])
-    listed = evidence.list_documents(CLIENT_A)
-    counts = listed["comparison"]
-    assert (counts["measurements"], counts["repeat_timings"], counts["screens"]) == (1, 0, 1)
-    assert [len(run["snapshots"]) for run in listed["runs"]] == [2]
+    record = run_record([trial("s", 2.0)])
+    evidence.import_evidence(CLIENT_B, [write_run(tmp_path / "full", record)])
+    full = only_document(CLIENT_B)["observations"][0]
+    assert None not in (row["event"], full["event"]) and row["event"] != full["event"]
 
 
 def test_another_fingerprint_version_never_passes_as_a_kept_forget_list(tmp_path, run_a):
@@ -996,10 +963,93 @@ def test_another_fingerprint_version_never_passes_as_a_kept_forget_list(tmp_path
         evidence.import_evidence(CLIENT_A, [run_a])
 
 
-def test_runs_without_any_identity_are_not_joined(tmp_path):
-    folder = tmp_path / "old"
-    folder.mkdir()
-    for status in ("verified", "failed"):
-        save(folder / "archive-manifest.json", {"version": 1, "records": [{"status": status}]})
-        evidence.import_evidence(CLIENT_A, [folder])
-    assert len(evidence.list_documents(CLIENT_A)["runs"]) == 2
+# --- Forgetting covers every hash in a record, whatever field it is in (third review of PR #101).
+
+
+def blocked(folder, record):
+    save(folder / "results.json", {"version": 1, "trials": [], **record})
+    try:
+        evidence.import_evidence(CLIENT_B, [folder])
+    except evidence.DetailedError as error:
+        assert error.details["cause"] == "forgotten_evidence"
+        return True
+    return False
+
+
+def test_a_copy_with_one_more_fingerprint_is_stored_and_forgotten(tmp_path):
+    record = run_record([], status="interrupted", samples=[], skipped=[])
+    more = copy.deepcopy(record)
+    more["source_fingerprints"]["second.mov"] = sha("card two")
+    one, two = write_run(tmp_path / "one", record), write_run(tmp_path / "two", more)
+    done = evidence.import_evidence(CLIENT_A, [one, two])
+    assert results(done) == ["imported", "imported"]
+    forget(CLIENT_A)
+    later = run_record([trial("b", 2.5)], footage="card two", build="ffmpeg two")
+    assert blocked(tmp_path / "later", later)
+
+
+@pytest.mark.parametrize("carrier", ["preset", "review"])
+def test_an_experiment_named_by_a_related_record_stays_forgotten(tmp_path, run_a, carrier):
+    if carrier == "preset":
+        folder, name = write_job(tmp_path / "archive", ["verified"]), "archive-manifest.json"
+        record = json.loads((folder / name).read_text(encoding="utf-8"))
+        record["job"]["preset"]["evidence"]["benchmark_identity"] = sha("earlier")
+    else:
+        folder, name = run_a, "visual-reviews.json"
+        record = json.loads((folder / name).read_text(encoding="utf-8"))
+        record[0]["benchmark_identity"] = sha("earlier")
+    save(folder / name, record)
+    evidence.import_evidence(CLIENT_A, [folder])
+    forget(CLIENT_A)
+    other = run_record([trial("b", 2.5)], footage="card two", identity=sha("earlier"))
+    assert blocked(tmp_path / "later", other)
+
+
+def containers(value, path=()):
+    yield path
+    for key, item in value.items() if isinstance(value, dict) else enumerate(value):
+        if isinstance(item, (dict, list)):
+            yield from containers(item, (*path, key))
+
+
+def test_every_hash_outside_the_skip_list_blocks_a_later_record(tmp_path, monkeypatch):
+    # Hundreds of imports; the deliberately slow hash of the scope name is not under test.
+    monkeypatch.setattr(evidence.hashlib, "scrypt", lambda key, **_: key.ljust(32)[:32])
+    folder = write_job(tmp_path / "both", ["verified", "failed"])
+    write_run(folder, run_record([trial("a", 1.5)], screening=[trial("s", 2.5)]))
+    save(folder / "visual-reviews.json", [{"trial": "x", "candidate": {"sha256": sha("a")}}])
+    save(folder / "job.json", {"type": "archive-job", "output_root": "nowhere", "preset": {}})
+    job = folder / "job.json"
+    kept, skipped, sources = {}, {}, [folder, job]
+    for name in ("results.json", "visual-reviews.json", "archive-manifest.json", "job.json"):
+        record = json.loads((folder / name).read_text(encoding="utf-8"))
+        for path in list(containers(record)):
+            inside = record
+            for key in path:
+                inside = inside[key]
+            # Every value, and a new entry, a new key and a deeper value in every container.
+            spots = list(inside) if isinstance(inside, dict) else list(range(len(inside)))
+            found = skipped if evidence.SHARED_KEYS & {*path} else kept
+            for spot in [*spots, "new", "key", "deep"]:
+                item = inside.get(spot) if isinstance(inside, dict) else None
+                # A container has spots of its own, and the importer refuses another version or type.
+                if isinstance(item, (dict, list)) or not path and spot in ("version", "type"):
+                    continue
+                value = sha([name, *path, spot, "position"])
+                target = skipped if spot in evidence.SHARED_KEYS else found
+                target[value] = (name, *path, spot)
+                entry = {"deep": {"er": [value]}}.get(spot, value)
+                if isinstance(inside, list):
+                    inside.append({value: 1} if spot == "key" else entry)
+                elif spot == "key":
+                    inside[value] = 1
+                else:
+                    inside[spot] = entry
+        save(folder / name, record)
+    evidence.import_evidence(CLIENT_A, sources)
+    forget(CLIENT_A)
+    assert len(kept) > 200 and skipped
+    escaped = [path for value, path in kept.items() if not blocked(tmp_path / "x", {"x": value})]
+    assert escaped == []
+    # Tool and machine hashes are the same for every client.
+    assert not any(blocked(tmp_path / "x", {"x": value}) for value in list(skipped)[:5])

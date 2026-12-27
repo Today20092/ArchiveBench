@@ -34,22 +34,20 @@ from .progressive import DEPTHS
 
 Row = dict[str, Any]
 
-# Raise this when a table changes, or anything a mark is made from, such as how an event is built.
+# Raise this when a table changes, or how a mark is made.
 # Stored marks cannot be converted, so after a rebuild only forgotten scope names carry over.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 # "ABev" in the SQLite header. It tells our file from any other database, even a damaged one.
 APPLICATION_ID = 0x41426576
 
-# A document is one snapshot of a run or job and never changes. Snapshots that share proof of being
-# the same run carry the same `run` key. A mark is a keyed hash of something that identifies
-# evidence. Forgetting keeps only the marks.
+# A document is one imported record and never changes. A mark is a keyed hash of something that
+# identifies evidence; forgetting keeps only the marks.
 SCHEMA = """
 CREATE TABLE scope (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL);
 CREATE TABLE document (
     id INTEGER PRIMARY KEY,
     scope_id INTEGER NOT NULL REFERENCES scope ON DELETE CASCADE,
     key TEXT NOT NULL,
-    run TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('benchmark', 'archive-job')),
     status TEXT,
     imported_at TEXT NOT NULL,
@@ -59,7 +57,6 @@ CREATE TABLE document (
 CREATE TABLE mark (
     document_id INTEGER NOT NULL REFERENCES document ON DELETE CASCADE,
     digest TEXT NOT NULL,
-    proves_run INTEGER NOT NULL,
     PRIMARY KEY (document_id, digest)
 ) WITHOUT ROWID;
 CREATE TABLE observation (
@@ -69,7 +66,6 @@ CREATE TABLE observation (
     kind TEXT NOT NULL CHECK (kind IN ('predicted', 'measured', 'human-judgment', 'approval')),
     status TEXT,
     event TEXT,
-    encodes INTEGER,
     source TEXT,
     section TEXT,
     setting TEXT,
@@ -107,8 +103,15 @@ UNITS = {
 }
 TRIAL_VALUES = ("bytes", "encode_seconds", "timings", "preparation_seconds", "scoring_seconds")
 TRIAL_VALUES += ("work_seconds", "vmaf", "vmaf_p5", "ssim")
-IDS = ("event", "encodes", "source", "section", "setting", "build", "machine")
+IDS = ("event", "source", "section", "setting", "build", "machine")
 
+
+# Under these keys, records keep hashes of the FFmpeg programs, ArchiveBench's own files and the
+# computer. Every client shares them, so they identify no evidence.
+#   tools        results.json, and inside `hardware`
+#   environment  results.json, and a preset's scope
+#   hardware     archive-manifest.json
+SHARED_KEYS = {"tools", "environment", "hardware"}
 
 # Every word that may be stored. Records also hold words a person typed, such as variant ids.
 WORDS = {
@@ -219,7 +222,21 @@ def _record(folder: Path, name: str, rows: str) -> Row:
 
 
 # --- Saved records to observations. Each parser returns one document: kind, status, facts,
-#     observations, `run` (what proves which run it is) and `marks` (what else identifies it).
+#     observations and `raw`, the JSON it came from.
+
+
+def _hashes(value: Any) -> Generator[str]:
+    """Every SHA-256 value in a raw record, as a key or a value at any depth."""
+    if isinstance(value, str):
+        if re.fullmatch(r"[0-9a-fA-F]{64}", value):
+            yield value.lower()
+    elif isinstance(value, dict):
+        for key in value.keys() - SHARED_KEYS:
+            yield from _hashes(key)
+            yield from _hashes(value[key])
+    elif isinstance(value, list):
+        for item in value:
+            yield from _hashes(item)
 
 
 def _observation(reference: str, kind: str, status: str | None, facts: Row, **ids: Any) -> Row:
@@ -256,10 +273,7 @@ def _sections(result: Row) -> dict[str, Row]:
             start = _number(planned[index].get("start"))
         video, seconds = _dict(sample.get("video")), _number(sample.get("seconds"))
         sections[name] = {
-            # Without a source identity, only the same experiment proves the same section: a run
-            # identity binds the footage hashes, settings, tools and machine.
-            "identity": _combined(source, start, seconds)
-            or _combined(_sha(result.get("identity")), name),
+            "identity": _combined(source, start, seconds),
             "source": f"archivebench-fast-v1:{source}" if source else None,
             "source_in_run": number,
             "stage": _word(sample.get("stage", "tuning")),
@@ -320,7 +334,7 @@ def _benchmark(folder: Path) -> Row:
         ids |= {"build": build, "machine": machine}
         observations.append(_observation(reference, "measured", status, facts, **ids))
 
-    fresh, numbers = [], {}
+    numbers: dict[str, int] = {}
     for number, trial in enumerate(_rows(result["trials"]), 1):
         numbers.setdefault(str(trial.get("id")), number)
         values, unknown = _values(trial, TRIAL_VALUES)
@@ -337,20 +351,14 @@ def _benchmark(folder: Path) -> Row:
             "scoring_backend": _word(trial.get("scoring_backend")),
             "unknown": unknown,
         }
-        encodes = len(timings) if isinstance(timings, list) else 1
-        add(f"trials/{number}", "measured", trial, facts, event=event, encodes=encodes)
-        if event and facts["origin"] == "fresh":
-            fresh.append(event)
+        add(f"trials/{number}", "measured", trial, facts, event=event)
     for number, screen in enumerate(_rows(result.get("screening")), 1):
         values, unknown = _values(screen, ("bytes", "encode_seconds", "vmaf", "vmaf_p5", "ssim"))
         facts = {"stage": "screen", "values": values, "unknown": [*unknown, "screened seconds"]}
         facts["encoded_sha256"] = _sha(screen.get("sha256"))
         event = _combined("screen", facts["encoded_sha256"], _number(screen.get("encode_seconds")))
-        # A screen encodes an unrecorded part of its section, so it repeats nothing provably.
-        ids = {"event": event, "encodes": 1, "section": None}
-        add(f"screening/{number}", "measured", screen, facts, **ids)
-        if event:
-            fresh.append(event)
+        # A screen encodes a part of its section that is not recorded.
+        add(f"screening/{number}", "measured", screen, facts, event=event, section=None)
     unfinished = set()
     for number, item in enumerate(_rows(result.get("work")), 1):
         if item.get("status") != "completed":
@@ -364,12 +372,9 @@ def _benchmark(folder: Path) -> Row:
             facts["final"] = item["terminal"] if type(item.get("terminal")) is bool else None
             add(f"skipped/{number}", "skipped", item, facts)
 
-    # Preparation can stop before any section exists, so take the footage from the run itself.
-    prints = map(_sha, _dict(result.get("source_fingerprints")).values())
-    marks = [run_identity, *(row["event"] for row in observations)]
-    marks += [f"archivebench-fast-v1:{source}" for source in prints if source]
-    reviews = folder / "visual-reviews.json"
-    for number, review in enumerate(_rows(_load(reviews)) if reviews.is_file() else [], 1):
+    path = folder / "visual-reviews.json"
+    reviews = _load(path) if path.is_file() else []
+    for number, review in enumerate(_rows(reviews), 1):
         interval, candidate = _dict(review.get("interval")), _dict(review.get("candidate"))
         objections = review.get("objections")
         trial = numbers.get(str(review.get("trial")))
@@ -393,9 +398,7 @@ def _benchmark(folder: Path) -> Row:
     return {
         "kind": "benchmark",
         "status": _word(result.get("status")),
-        # Repeats share a run identity, so only an encode of its own proves which run this is.
-        "run": fresh,
-        "marks": marks,
+        "raw": [result, reviews],
         "observations": observations,
         "facts": {
             "run_identity": run_identity,
@@ -449,13 +452,11 @@ def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
     base, base_id = _archive_setting(
         _dict(manifest.get("settings")) or _dict(preset.get("settings")) or preset
     )
-    roots = [manifest.get(key) for key in ("source_root", "output_root")]
-    observations, marks, done = [], [], set()
+    observations, done = [], set()
     for number, record in enumerate(_rows(manifest["records"]), 1):
         done.add(str(record.get("source")))
         source = _sha(record.get("source_hash"))
         source = f"sha256:{source}" if source else None
-        marks.append(source)
         # Only a manifest without a job applies its own settings to every file.
         settings, setting = _archive_setting(_dict(record.get("settings")))
         if not job:
@@ -523,8 +524,7 @@ def _archive_job(folder: Path | None, saved: Row | None = None) -> Row:
     return {
         "kind": "archive-job",
         "status": _word(manifest.get("last_run")) if folder else "not started",
-        "run": [core.fingerprint(job or roots)] if job or any(roots) else [],
-        "marks": marks,
+        "raw": [manifest],
         "observations": observations,
         "facts": {
             "settings": base,
@@ -720,36 +720,20 @@ def _digest(salt: bytes, value: str) -> str:
     return hmac.digest(salt, value.encode(), "sha256").hex()
 
 
-def _store(db: sqlite3.Connection, scope_id: int, document: Row, content: str, marks: Row) -> Row:
-    """Add one snapshot, unless the scope already holds exactly this content."""
+def _store(db: sqlite3.Connection, scope_id: int, document: Row, content: str, marks: set) -> Row:
+    """Add one document, unless the scope already holds exactly this record."""
     key = content[:16]
     kept = {"document": key, "kind": document["kind"], "status": document["status"]}
     kept["observations"] = len(document["observations"])
-    find = "SELECT run FROM document WHERE scope_id = ? AND key = ?"
-    if known := db.execute(find, (scope_id, key)).fetchone():
-        return {**kept, "run": known["run"], "result": "unchanged"}
-    proofs = json.dumps([digest for digest, proves in marks.items() if proves])
-    runs = [
-        row["run"]
-        for row in db.execute(
-            "SELECT run FROM document d JOIN mark m ON m.document_id = d.id WHERE d.scope_id = ? "
-            "AND m.proves_run AND m.digest IN (SELECT value FROM json_each(?)) ORDER BY d.id",
-            (scope_id, proofs),
-        )
-    ]
-    run = runs[0] if runs else key
-    # One snapshot can prove that two others, so far apart, belong to the same run.
-    db.executemany(
-        "UPDATE document SET run = ? WHERE scope_id = ? AND run = ?",
-        [(run, scope_id, other) for other in {*runs} - {run}],
-    )
+    if _documents(db, scope_id, key):
+        return {**kept, "result": "unchanged"}
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     target = db.execute(
-        "INSERT INTO document (scope_id, key, run, kind, status, imported_at, facts) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (scope_id, key, run, kept["kind"], kept["status"], now, json.dumps(document["facts"])),
+        "INSERT INTO document (scope_id, key, kind, status, imported_at, facts) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (scope_id, key, kept["kind"], kept["status"], now, json.dumps(document["facts"])),
     ).lastrowid
-    db.executemany("INSERT INTO mark VALUES (?, ?, ?)", [(target, *mark) for mark in marks.items()])
+    db.executemany("INSERT INTO mark VALUES (?, ?)", [(target, digest) for digest in marks])
     columns = ("reference", "kind", "status", *IDS)
     db.executemany(
         f"INSERT INTO observation (document_id, {', '.join(columns)}, facts) "
@@ -759,7 +743,7 @@ def _store(db: sqlite3.Connection, scope_id: int, document: Row, content: str, m
             for row in document["observations"]
         ],
     )
-    return {**kept, "run": run, "result": "snapshot added" if runs else "imported"}
+    return {**kept, "result": "imported"}
 
 
 def import_evidence(scope: str, sources: list[Path], readd: bool = False) -> dict[str, Any]:
@@ -775,16 +759,10 @@ def import_evidence(scope: str, sources: list[Path], readd: bool = False) -> dic
         salt, scope_digest = _salt(db), _scope_digest(db, key)
         marked = []
         for document in documents:
-            # The content itself is a mark too: a record may hold nothing else that identifies it.
-            content = _digest(
-                salt,
-                core.fingerprint(
-                    [document[k] for k in ("run", "kind", "status", "facts", "observations")]
-                ),
-            )
-            marks = {_digest(salt, value): False for value in document["marks"] if value}
-            marks |= {_digest(salt, value): True for value in document["run"]}
-            marked.append((document, content, {content: False, **marks}))
+            # The content itself is a mark too: a record may hold no hash at all.
+            content = _digest(salt, core.fingerprint(document["raw"]))
+            marks = {content, *(_digest(salt, value) for value in {*_hashes(document["raw"])})}
+            marked.append((document, content, marks))
         wanted = [scope_digest, *(digest for _, _, marks in marked for digest in marks)]
         if readd:
             db.executemany("DELETE FROM forgotten WHERE digest = ?", [(d,) for d in wanted])
@@ -813,32 +791,9 @@ def import_evidence(scope: str, sources: list[Path], readd: bool = False) -> dic
     return {"scope": name, "index": str(path), "results": results, "documents": stored}
 
 
-# One encode counts once, however many snapshots hold it. Two trials repeat each other when all four
-# identities are known and equal. Within one trial, every timing after the first is a repeat.
-COUNTS = """
-WITH encode AS (
-    SELECT COALESCE(event, run || reference) AS name, reference LIKE 'screening/%' AS screen,
-        MAX(encodes) AS encodes, source, setting, build, machine,
-        section || setting || build || machine AS alike
-    FROM observation JOIN document d ON d.id = document_id
-    WHERE d.scope_id = ? AND encodes IS NOT NULL GROUP BY name
-)
-SELECT COALESCE(SUM(encodes) FILTER (WHERE NOT screen), 0) AS measurements,
-    COALESCE(SUM(encodes) FILTER (WHERE NOT screen), 0)
-        - COUNT(DISTINCT COALESCE(alike, name)) FILTER (WHERE NOT screen) AS repeat_timings,
-    COUNT(*) FILTER (WHERE screen) AS screens,
-    COALESCE(SUM(encodes) FILTER (WHERE alike IS NULL), 0) AS cannot_be_compared,
-    COUNT(DISTINCT source) AS source_files,
-    COUNT(DISTINCT setting) AS settings,
-    COUNT(DISTINCT build) AS tool_builds,
-    COUNT(DISTINCT machine) AS machines
-FROM encode
-"""
-
-
 def _documents(db: sqlite3.Connection, scope_id: int, key: str | None = None) -> list[Row]:
     rows = db.execute(
-        "SELECT id, key AS document, run, kind, status, imported_at, facts FROM document "
+        "SELECT id, key AS document, kind, status, imported_at, facts FROM document "
         "WHERE scope_id = ? AND key = COALESCE(?, key) ORDER BY id",
         (scope_id, key),
     )
@@ -858,8 +813,8 @@ def _with_observations(db: sqlite3.Connection, document: Row) -> Row:
 def _scopes(db: sqlite3.Connection) -> list[Row]:
     rows = db.execute(
         "SELECT name AS scope, "
-        "COUNT(DISTINCT run) FILTER (WHERE d.kind = 'benchmark') AS benchmarks, "
-        "COUNT(DISTINCT run) FILTER (WHERE d.kind = 'archive-job') AS archive_jobs "
+        "SUM(d.kind = 'benchmark') AS benchmarks, "
+        "SUM(d.kind = 'archive-job') AS archive_jobs "
         "FROM scope s JOIN document d ON d.scope_id = s.id GROUP BY s.id ORDER BY s.key"
     )
     return [dict(row) for row in rows]
@@ -873,68 +828,28 @@ def _existing() -> Path:
 
 
 def list_scopes() -> dict[str, Any]:
-    """Scope names with their run and job counts. Nothing is compared across scopes."""
+    """Scope names with their document counts. Nothing is compared across scopes."""
     path = index_path()
     if not path.exists():
-        return {"index": str(path), "state": "absent", "scopes": [], "forgotten": 0}
+        return {"index": str(path), "state": "absent", "scopes": []}
     with _transaction(path) as db:
-        find = "SELECT COUNT(*) FROM forgotten WHERE what = 'scope'"
-        [forgotten] = db.execute(find).fetchone()
-        scopes = _scopes(db)
-        return {"index": str(path), "state": "ready", "scopes": scopes, "forgotten": forgotten}
-
-
-def _disagreements(snapshots: list[Row]) -> list[Row]:
-    """Every status or number that snapshots of one run give differently, with all its values."""
-    told: dict[tuple[str, str], list[Row]] = {}
-
-    def tell(snapshot: Row, name: str, reference: str, facts: Row) -> None:
-        for field, value in facts.items():
-            row = {"document": snapshot["document"], "imported_at": snapshot["imported_at"]}
-            row |= {"reference": reference, "value": value}
-            told.setdefault((name, field), []).append(row)
-
-    for snapshot in snapshots:
-        facts = {
-            name: snapshot["facts"].get(name) for name in ("validation_status", "session_seconds")
-        }
-        tell(snapshot, "run", "run", {"status": snapshot["status"], **facts})
-        for row in snapshot["observations"]:
-            # Every metric, so that one missing from a snapshot shows as null.
-            values = {value["name"]: value["value"] for value in row["facts"].get("values", [])}
-            values = {"status": row["status"], **dict.fromkeys(UNITS), **values}
-            tell(snapshot, row["event"] or row["reference"], row["reference"], values)
-    return [
-        {"field": field, "values": rows}
-        for (_, field), rows in told.items()
-        if any(row["value"] != rows[0]["value"] for row in rows)
-    ]
+        return {"index": str(path), "state": "ready", "scopes": _scopes(db)}
 
 
 def list_documents(scope: str) -> dict[str, Any]:
-    """One scope: how its measurements relate, and each run with its snapshots."""
+    """The documents of one scope, in the order of their import."""
     with _transaction(_existing()) as db:
-        scope_id = _scope_id(db, scope)
-        comparison = dict(db.execute(COUNTS, (scope_id,)).fetchone())
-        documents = [_with_observations(db, row) for row in _documents(db, scope_id)]
-    runs: dict[str, Row] = {}
-    for document in documents:
-        run = {"run": document["run"], "kind": document["kind"], "snapshots": []}
-        runs.setdefault(document["run"], run)["snapshots"].append(document)
-    for run in runs.values():
-        run["disagreements"] = _disagreements(run["snapshots"])
-        for snapshot in run["snapshots"]:
-            del snapshot["run"], snapshot["kind"]
-            counts: dict[str, Counter[str]] = {}
-            for row in snapshot["observations"]:
-                counts.setdefault(row["kind"], Counter())[row["status"] or "unknown"] += 1
-            snapshot["observations"] = counts
-            snapshot["unknown"] = snapshot.pop("facts")["unknown"]
-    return {"scope": _scope_name(scope)[0], "comparison": comparison, "runs": [*runs.values()]}
+        rows = db.execute(
+            "SELECT d.key AS document, d.kind, d.status, imported_at, COUNT(o.id) AS observations "
+            "FROM document d LEFT JOIN observation o ON o.document_id = d.id "
+            "WHERE scope_id = ? GROUP BY d.id ORDER BY d.id",
+            (_scope_id(db, scope),),
+        )
+        return {"scope": _scope_name(scope)[0], "documents": [dict(row) for row in rows]}
 
 
 def inspect_document(scope: str, key: str) -> dict[str, Any]:
-    """Every stored fact of one snapshot in one scope."""
+    """Every stored fact of one document in one scope."""
     with _transaction(_existing()) as db:
         found = _documents(db, _scope_id(db, scope), key)
         if not found:
