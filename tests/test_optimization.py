@@ -5,7 +5,7 @@ import sys
 import pytest
 
 from archivebench.cli import main
-from archivebench.optimization import analyze, load_preferences
+from archivebench.optimization import analyze, describe, load_preferences
 from archivebench.progressive import build_preset_pack
 
 GIB = 2**30
@@ -246,11 +246,89 @@ def test_failed_and_incomplete_settings_stay_observations_only():
         "incomplete",
         "validated",
     ]
-    for key in ("personal", "fastest", "smallest"):
-        assert domain["choices"][key]["vmaf"] == 96
+    assert domain["choices"]["personal"]["vmaf"] == 96
+    assert domain["choices"]["fastest"] is None
+    assert domain["choices"]["smallest"] is None
     assert domain["choices"]["alternative"] is None
     # A failed tuning leader still cannot promote the next setting.
     assert explore(result, priority="time")["choices"]["personal"] is None
+
+
+def test_shortlist_cannot_reset_best_or_tolerance():
+    result = run((93.5, 96.2, 98))
+    validate(result, [95, 95, 95])
+    result["validation_shortlist"] = result["validation_shortlist"][:1]
+    result["trials"] = result["trials"][:4]
+    analysis = analyze(result, priority="time", tolerance=0.5)
+    domains = analysis["variants"]["legacy"]
+    assert domains["exploration"]["choices"]["personal"]["vmaf"] == 98
+    checked = domains["validated"]["choices"]
+    assert checked["best_vmaf"] == 98
+    for key in ("personal", "fastest", "smallest", "alternative"):
+        assert checked[key] is None
+    assert checked["reason"] in describe(analysis)
+    wider = analyze(result, priority="time", tolerance=4.5)["variants"]["legacy"]
+    assert wider["validated"]["choices"]["personal"]["vmaf"] == 93.5
+    assert wider["validated"]["choices"]["alternative"] is None
+
+
+def test_shortlist_cannot_reset_opportunity_cost():
+    result = run((94, 94.5))
+    fast, slow = result["trials"]
+    fast.update(encode_seconds=60, bytes=2 * GIB)
+    slow.update(encode_seconds=3660, bytes=GIB)
+    validate(result, [95, 95])
+    result["validation_shortlist"].pop(0)
+    result["trials"].pop(2)
+    for cap in (1, 60):
+        domains = analyze(result, priority="storage", max_minutes_per_gib=cap)["variants"]["legacy"]
+        checked = domains["validated"]["choices"]
+        assert checked["baseline"] == domains["exploration"]["choices"]["baseline"]
+        assert checked["baseline"]["encode_seconds"] == 60
+        if cap == 1:
+            assert checked["personal"] is None and checked["reason"]
+            assert not domains["validated"]["options"]
+        else:
+            assert checked["personal"]["extra_minutes_per_gib"] == 60
+            assert checked["fastest"] is None
+
+
+def test_fresh_failure_only_withholds_the_affected_choices():
+    result = run((94, 94.2, 94.4))
+    result["trials"][0]["bytes"] = 4 * GIB
+    validate(result, [92, 95, 95])
+    analysis = analyze(result, priority="time", quality_floor=93)
+    for domain in analysis["variants"]["legacy"].values():
+        choices = domain["choices"]
+        assert choices["personal"] is choices["fastest"] is choices["alternative"] is None
+        assert choices["smallest"]["vmaf"] == 94.2
+        assert "failed" in choices["reason"]
+    assert "smallest" in describe(analysis)
+    lowered = analyze(result, priority="time", quality_floor=92)["variants"]["legacy"]
+    assert lowered["validated"]["choices"]["personal"]["vmaf"] == 94
+    assert lowered["validated"]["choices"]["alternative"]["vmaf"] == 94.2
+
+
+def test_no_new_bend_or_runner_up_after_a_failed_holdout():
+    result = run((90, 95, 97, 98))
+    assert build_preset_pack(result)["pareto_analysis"]["knee"]["vmaf"] == 95
+    validate(result, [95, 89, 95, 95])
+    analysis = analyze(result, priority="time", tolerance=8)
+    domains = analysis["variants"]["legacy"]
+    for domain in domains.values():
+        assert domain["choices"]["personal"]["vmaf"] == 90
+        assert domain["choices"]["alternative"] is None
+        assert "alternative" in domain["choices"]["summary"]
+    assert domains["exploration"]["time"]["knee"]["vmaf"] == 95
+    for axis in ("time", "storage"):
+        assert domains["validated"][axis]["knee"] is None
+        assert domains["validated"][axis]["reason"]
+    assert build_preset_pack(result)["pareto_analysis"]["knee"] is None
+    result["trials"][5]["vmaf"] = 95
+    checked = analyze(result)["variants"]["legacy"]["validated"]
+    assert checked["time"]["knee"]["vmaf"] == 95
+    assert "tuning" in checked["time"]["summary"].lower()
+    assert build_preset_pack(result)["pareto_analysis"]["knee"]["vmaf"] == 95
 
 
 def test_time_cap_quality_and_personal_priorities():

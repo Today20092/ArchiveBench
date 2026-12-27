@@ -279,6 +279,14 @@ def _curve(rows: list[Row], cost: str, domain: str) -> Row:
     }
 
 
+def _checked_curve(curve: Row) -> Row:
+    """A partial holdout cannot establish a different bend or adjacent tradeoff."""
+    if all(p["evidence_status"] == "validated" for p in curve["frontier"]):
+        return curve
+    reason = "Some points on the tuning curve lack passing fresh evidence."
+    return {"frontier": [], "knee": None, "reason": reason, "summary": reason}
+
+
 def storage_summary(
     rows: list[Row], config: Row | None = None, quality_floor: float | None = None
 ) -> Row:
@@ -293,14 +301,13 @@ def storage_summary(
             "summary": "Compare each format separately to find a storage bend.",
         }
     eligible = _eligible([{"variant": "legacy", "effort": "balanced", **r} for r in rows], floor)
-    validated = [r for r in eligible if r["evidence_status"] == "validated"]
-    measured = [
-        r for r in eligible if r["evidence_status"] in ("measured", "measured starting point")
-    ]
-    domain = "Validated" if validated else "Measured tuning"
+    domain = "Measured tuning"
     if floor:
         domain += f" (floor {floor:g} VMAF)"
-    return _curve(validated or measured, "bytes", domain)
+    curve = _curve(eligible, "bytes", domain)
+    if all(r["evidence_status"] in ("measured", "measured starting point") for r in eligible):
+        return curve
+    return _checked_curve(curve)
 
 
 def nondominated(rows: list[Row]) -> list[Row]:
@@ -350,57 +357,51 @@ def _rank(options: list[Row], priority: str) -> list[Row]:
     return sorted(options, key=regret)
 
 
-def _choices(options: list[Row], preferences: Row, reason: str) -> Row:
-    best = max((r["vmaf"] for r in options), default=0)
-    near = [r for r in options if r["vmaf"] >= best - preferences["tolerance"]]
-    ranked = _rank(near, preferences["priority"]) if near else []
-    blocked = ("failed", "incomplete")
-    # Keep the tuning ranking fixed. A failed check cannot promote the runner-up.
-    if ranked and ranked[0]["evidence_status"] in blocked:
-        reason = (
-            f"The tuning leader {_name(ranked[0])} has {ranked[0]['evidence_status']} validation."
+def _choices(picks: Row, priority: str, reason: str, *, validated: bool) -> Row:
+    """Gate the frozen tuning picks without ever promoting a different setting."""
+    choices = {}
+    withheld: dict[str, list[str]] = {}
+    for key, row in picks.items():
+        if row:
+            status = row["evidence_status"]
+            if status in ("failed", "incomplete") or (validated and status != "validated"):
+                withheld.setdefault(status, []).append(key)
+                row = None
+        choices[key] = _point(row) if row else None
+    if picks["personal"]:
+        reason = " ".join(
+            f"Withheld {', '.join(names)} ({status})." for status, names in withheld.items()
         )
-        ranked = []
-    if not ranked:
+    if not choices["personal"]:
+        if choices["alternative"]:
+            reason += " The alternative needs a personal choice for comparison."
         return {
-            "fastest": None,
-            "smallest": None,
-            "personal": None,
+            **choices,
             "alternative": None,
-            "best_vmaf": None,
             "reason": reason,
-            "summary": f"No winner. {reason}",
+            "summary": f"No winner for {priority} priority. {reason}",
         }
-    ranked = [r for r in ranked if r["evidence_status"] not in blocked]
-    pick = ranked[0]
-    alternative = None
+    pick = picks["personal"]
     summary = (
-        f"{preferences['priority'].capitalize()} priority gives {_name(pick)} "
+        f"{priority.capitalize()} priority gives {_name(pick)} "
         f"({pick['evidence_status']}, weakest VMAF {pick['vmaf']:.3f}, "
         f"{pick['encode_seconds']:.3g} s and {pick['bytes'] / _GIB:.3g} GiB on tuning samples)."
     )
-    if len(ranked) > 1:
-        second = ranked[1]
-        alternative = {**_point(second), **_delta(pick, second)}
+    if choices["alternative"]:
+        second = picks["alternative"]
+        alternative = choices["alternative"]
+        alternative.update(_delta(pick, second))
         summary += (
             f" Next is {_name(second)} ({second['evidence_status']}) at {alternative['delta_vmaf']:+.3g} VMAF, "
             f"{alternative['delta_encode_seconds']:+.3g} s and "
             f"{alternative['delta_bytes'] / _GIB:+.3g} GiB."
         )
-    else:
+    elif not picks["alternative"]:
         summary += " No other eligible setting is within tolerance of the best VMAF."
-    return {
-        "fastest": _point(min(ranked, key=_fastest)),
-        "smallest": _point(min(ranked, key=_smallest)),
-        "personal": _point(pick),
-        "alternative": alternative,
-        "best_vmaf": best,
-        "reason": None,
-        "summary": summary,
-    }
+    return {**choices, "reason": reason or None, "summary": f"{summary} {reason}".rstrip()}
 
 
-def _domain(rows: list[Row], label: str, preferences: Row, reason: str) -> Row:
+def _domains(rows: list[Row], preferences: Row, reason: str) -> Row:
     hours, saving, cap = (
         preferences[k] for k in ("max_hours_per_hour", "min_saving_pct", "max_minutes_per_gib")
     )
@@ -423,13 +424,32 @@ def _domain(rows: list[Row], label: str, preferences: Row, reason: str) -> Row:
             if cap is None or not extra or (rate is not None and rate <= cap):
                 affordable.append({**row, "extra_minutes_per_gib": rate})
     options = nondominated(affordable)
+    best = max((r["vmaf"] for r in options), default=None)
+    near = [r for r in options if best is not None and r["vmaf"] >= best - preferences["tolerance"]]
+    priority = preferences["priority"]
+    ranked = _rank(near, priority) if near else []
+    picks = {
+        "personal": ranked[0] if ranked else None,
+        "fastest": min(near, key=_fastest, default=None),
+        "smallest": min(near, key=_smallest, default=None),
+        "alternative": ranked[1] if len(ranked) > 1 else None,
+    }
+    references = {"best_vmaf": best, "baseline": _point(baseline) if baseline else None}
+    points = [_point(r) for r in options]
+    time = _curve(options, "encode_seconds", "Tuning only")
+    storage = _curve(options, "bytes", "Tuning only")
     return {
-        "options": [_point(r) for r in options],
-        "time": _curve(options, "encode_seconds", label),
-        "storage": _curve(options, "bytes", label),
-        "choices": {
-            **_choices(options, preferences, reason),
-            "baseline": _point(baseline) if baseline else None,
+        "exploration": {
+            "options": points,
+            "time": time,
+            "storage": storage,
+            "choices": {**references, **_choices(picks, priority, reason, validated=False)},
+        },
+        "validated": {
+            "options": [p for p in points if p["evidence_status"] == "validated"],
+            "time": _checked_curve(time),
+            "storage": _checked_curve(storage),
+            "choices": {**references, **_choices(picks, priority, reason, validated=True)},
         },
     }
 
@@ -501,25 +521,18 @@ def analyze(
         if size_limit is not None and eligible:
             eligible = [r for r in eligible if r["gib_per_source_hour"] <= size_limit]
             reason = "No setting meets the run's GiB per source hour limit."
-        validated = [r for r in eligible if r["evidence_status"] == "validated"]
-        variants[variant] = {
-            "exploration": _domain(eligible, "Tuning only", preferences, reason),
-            "validated": _domain(
-                validated,
-                "Validated",
-                preferences,
-                "No eligible setting passed every fresh section." if eligible else reason,
-            ),
-        }
+        variants[variant] = _domains(eligible, preferences, reason)
     return {
         "quality_floor": floor,
         "max_gib_hour": size_limit,
         "preferences": preferences,
         "basis": (
             "Measured tuning samples only. Savings use duration-weighted original video rates. "
-            "The baseline is the fastest setting meeting the other limits. Slower settings must "
-            "save space against it when extra minutes per GiB are capped. All choices stay "
-            "within tolerance of the best VMAF after these limits. Balanced priority "
+            "The fastest setting meeting the other limits is the tuning baseline. Slower settings "
+            "must save space against it when extra minutes per GiB are capped. All choices stay "
+            "within tolerance of the best tuning VMAF after these limits. "
+            "The baseline and best VMAF remain references even without fresh evidence. "
+            "Fresh checks can withhold a choice but never replace it. Balanced priority "
             "weights the observed quality, time and size ranges equally."
         ),
         "frozen": frozen,
@@ -544,14 +557,19 @@ def describe(analysis: Row) -> str:
             domain = domains[key]
             choices = domain["choices"]
             lines.extend([f"{variant} / {title}", choices["summary"]])
-            if not choices["personal"]:
-                continue
-            lines.extend(domain[axis]["summary"] for axis in ("time", "storage"))
-            lines.append(
-                f"Within {analysis['preferences']['tolerance']:g} VMAF of {choices['best_vmaf']:g}, "
-                f"fastest is {_name(choices['fastest'])} ({choices['fastest']['evidence_status']}) "
-                f"and smallest is {_name(choices['smallest'])} ({choices['smallest']['evidence_status']})."
-            )
+            if domain["options"]:
+                lines.extend(domain[axis]["summary"] for axis in ("time", "storage"))
+            available = [
+                f"{role} is {_name(point)} ({point['evidence_status']})"
+                for role in ("fastest", "smallest")
+                if (point := choices[role])
+            ]
+            if available:
+                lines.append(
+                    f"Within {analysis['preferences']['tolerance']:g} VMAF of {choices['best_vmaf']:g}, "
+                    + " and ".join(available)
+                    + "."
+                )
             if other := choices["alternative"]:
                 paired = other["uncertainty"]
                 if paired["reason"]:
