@@ -4,7 +4,7 @@
 
 ## Requirements
 
-- Windows is the tested platform. macOS/Linux and their hardware encoders remain experimental.
+- Windows is the tested platform. macOS/Linux and their hardware encoders remain experimental; see [what was tested on Linux](#ffmpeg-on-linux).
 - Install [uv](https://docs.astral.sh/uv/getting-started/installation/). ArchiveBench needs Python 3.15 or newer; uv can install the requested interpreter.
 - Install FFmpeg and ffprobe on PATH; the [Linux installer](#ffmpeg-on-linux) can add its own copy. Choose a full build with `libvmaf` and the software encoders you want to test. The [FFmpeg download page](https://ffmpeg.org/download.html) links to platform builds. Windows full builds are available from [Gyan](https://www.gyan.dev/ffmpeg/builds/).
 - Allow scratch space for lossless sample references, candidate clips and optional review assets. The source files remain in place.
@@ -55,7 +55,7 @@ Only ArchiveBench uses that folder. Your own `ffmpeg` command does not change. A
 
 If the download fails, does not match its hash or does not run, or your processor is not supported, the installer says so and stops before it installs ArchiveBench. Put an FFmpeg with all three on PATH and run it again. BtbN keeps this build until about August 2028; the installer needs a newer build before then.
 
-**What was tested:** GitHub CI runs the installer as a user without root in new Ubuntu 24.04 (x86_64 and ARM64), Debian stable (x86_64) and Fedora (x86_64) containers. It then runs `doctor`, a small CPU benchmark of generated footage and an archive job, and checks the archive. Other distributions, a Linux desktop, the Web UI on Linux and GPU encoders are not covered by that check.
+**What was tested:** GitHub CI runs the installer as a user without root in new Ubuntu 24.04 (x86_64 and ARM64), Debian stable (x86_64) and Fedora (x86_64) containers. It then runs `doctor`, a small CPU benchmark of generated footage and an archive job, and checks the archive. Separate checks on Ubuntu x86_64, also with generated footage, run the Python tests, open the reports and use the Web UI in a headless browser, and start the installed package. Other distributions, a Linux desktop, GPU encoders and real footage are untested.
 
 ## Install the command
 

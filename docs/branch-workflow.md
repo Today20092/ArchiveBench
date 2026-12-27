@@ -17,14 +17,14 @@ Fetch before choosing a base. Use `git pull --ff-only` to advance a local `main`
 
 | Event | Effect |
 | --- | --- |
-| Pull request, push to `main` | [Check](../.github/workflows/check.yml) runs formatting, lint, types, tests, report build and package build |
+| Pull request, push to `main` | [Check](../.github/workflows/check.yml) runs formatting, lint, types and the bundle diff on Windows, and tests, report, Web UI and package checks on Windows and Linux |
 | Monthly | [Dependabot](../.github/dependabot.yml) opens one grouped minor-and-patch PR per ecosystem; majors one PR each. [Auto-merge](../.github/workflows/dependabot-auto-merge.yml) queues minor and patch PRs; majors wait for a person |
 
 Releases are separate; see [release notes](release-notes.md).
 
 ## Repository controls
 
-`main` requires a pull request, the `ci-ok` check (it passes when `source` and the six `tests` jobs, three on Windows and three on Linux, pass, or are skipped because a PR touched only docs) and resolved conversations; rules apply to administrators, and force pushes and deletion are blocked. It does not require branches to be up to date, so rebase before merging when `main` has moved: the one-line installers install `main`. Auto-merge is allowed and merged branches are deleted automatically.
+`main` requires a pull request, the `ci-ok` check (it passes when the two `source` jobs, one on Windows and one on Linux, and the six `tests` jobs, three on Windows and three on Linux, pass, or are skipped because a PR touched only docs) and resolved conversations; rules apply to administrators, and force pushes and deletion are blocked. It does not require branches to be up to date, so rebase before merging when `main` has moved: the one-line installers install `main`. Auto-merge is allowed and merged branches are deleted automatically.
 
 `ci-ok` also waits for the `linux-install` jobs, which run the one-line installer in clean Linux containers.
 

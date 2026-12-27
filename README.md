@@ -36,7 +36,7 @@ Camera footage is large. Compressing it again saves space, but every encoder and
 - **Makes verified copies.** Archive jobs encode a project folder, check every output and resume after an interruption.
 - **Keeps originals.** Nothing is deleted until you accept the copies and approve the exact list of files to delete.
 
-Windows is the tested platform. macOS, Linux and their hardware encoders are experimental. HDR, interlaced and variable-frame-rate footage are not supported.
+Windows is the tested platform. macOS, Linux and their hardware encoders are experimental. Automated checks on x86_64 Linux cover the Python tests, reports, the Web UI in a headless browser and the installed package, all with generated footage. Linux desktops, GPU encoders and real footage are untested there. HDR, interlaced and variable-frame-rate footage are not supported.
 
 ## Install
 
