@@ -430,6 +430,54 @@ def test_pack_rejects_nonfinite_floor(measured):
         build_preset_pack(measured, quality_floor=float("nan"))
 
 
+@pytest.mark.parametrize("goal", ["check", "fastest", "smallest"])
+def test_failed_goal_cannot_be_relaxed_or_saved(measured, goal, tmp_path, monkeypatch, capsys):
+    from archivebench.workspace import record_benchmark
+
+    measured["config"].update(goal=goal, quality_floor=95)
+    measured["discovery"] = {
+        "winner": {**measured["validation_shortlist"][0], "effort": "balanced"}
+    }
+    measured["status"] = "completed"
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps(measured))
+    before = path.read_bytes()
+    monkeypatch.setenv("ARCHIVEBENCH_PROFILE_PATH", str(tmp_path / "profile.json"))
+    args = ["archivebench", "--json", "pack", str(path), "--quality-floor", "93"]
+    monkeypatch.setattr(sys, "argv", args)
+    main()
+    pack = json.loads(capsys.readouterr().out)
+    assert pack["quality_floor"] == 95
+    assert not pack["next"]
+    assert not any(s["met_tier"] for s in pack["slots"])
+    library = tmp_path / "library"
+    monkeypatch.setattr(sys, "argv", [*args, "--save", str(library)])
+    with pytest.raises(SystemExit):
+        main()
+    assert not list(library.glob("*.json"))
+    recorded = record_benchmark(tmp_path / "workspace", path)
+    assert not recorded["saved_presets"]
+    assert "fresh checks" in recorded["check"]
+    with pytest.raises(ValueError, match="single.goal"):
+        apply_quality_floor(tmp_path, 93, save_profile=True)
+    assert path.read_bytes() == before and not (tmp_path / "profile.json").exists()
+
+
+def test_goal_can_use_stricter_floor_and_save_only_when_qualified(measured, tmp_path):
+    measured["config"].update(goal="fastest", quality_floor=93)
+    measured["discovery"] = {
+        "winner": {**measured["validation_shortlist"][0], "effort": "balanced"}
+    }
+    qualified = build_preset_pack(measured, quality_floor=93.5)
+    saved = save_pack_to_library(qualified, tmp_path)
+    assert len(saved) == 1
+    assert resolve_settings(json.loads(Path(saved[0]["path"]).read_text()))["validated"]
+    stricter = build_preset_pack(measured, quality_floor=94)
+    with pytest.raises(ValueError, match="fresh checks"):
+        save_pack_to_library(stricter, tmp_path, overwrite=True)
+    assert resolve_settings(json.loads(Path(saved[0]["path"]).read_text()))["validated"]
+
+
 def test_recheck_saved_floor(measured, tmp_path, monkeypatch, capsys):
     pack = build_preset_pack(measured, quality_floor=93)
     balanced = pack["slots"][1]
