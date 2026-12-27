@@ -176,10 +176,12 @@ def exceptions_by_file(job: dict[str, Any], names: Iterable[str]) -> dict[str, d
     An exact name always wins. Another letter case, which jobs made on Windows may hold, counts
     only when it can mean one file. Exceptions without a file are left out.
     """
-    names, found = set(names), {}
+    names, alike, found = set(names), {}, {}
+    for name in names:
+        alike.setdefault(name.casefold(), []).append(name)
     items = [(relative_path(item["path"]), item) for item in job["exceptions"]]
     for path, item in sorted(items, key=lambda pair: pair[0] not in names):
-        same = [path] if path in names else [n for n in names if n.casefold() == path.casefold()]
+        same = [path] if path in names else alike.get(path.casefold(), [])
         if len(same) > 1 or found.keys() & same:
             raise ValueError(
                 f"Exception path {item['path']!r} could mean more than one exception or file; "
@@ -192,6 +194,28 @@ def exceptions_by_file(job: dict[str, Any], names: Iterable[str]) -> dict[str, d
             )
         found.update(dict.fromkeys(same, item))
     return found
+
+
+def refuse_moved_exceptions(
+    job: dict[str, Any], source: Path, output: Path, exceptions: dict[str, dict[str, Any]]
+) -> None:
+    """Refuse when a file that this job already listed gained or lost its exception.
+
+    A file added later can have the exact name that an older job wrote for another one.
+    """
+    manifest = read_manifest(output)
+    if manifest is None or manifest.get("job") != job:
+        return
+    listed = manifest.get("selected_sources", [r["source"] for r in manifest["records"]])
+    names = [Path(value).relative_to(source).as_posix() for value in listed]
+    before = exceptions_by_file(job, names)
+    for name in names:
+        if before.get(name) is not exceptions.get(name):
+            raise ValueError(
+                f"The exceptions of this job no longer fit {name!r}, because a file with nearly "
+                "the same name was added or removed. Undo that, or create a new job with exact "
+                "names and another destination"
+            )
 
 
 def completed_deletions(job: dict[str, Any]) -> dict[str, dict]:
@@ -678,6 +702,7 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
     exceptions = exceptions_by_file(
         job, [*deleted, *(path.relative_to(source).as_posix() for path in everything)]
     )
+    refuse_moved_exceptions(job, source, output, exceptions)
     available = selected_sources(job, source, everything, deleted)
     require_same_sources(job, available)
     for path in available:
@@ -781,7 +806,9 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
             Path(row["output"]).relative_to(output).as_posix()
             for row in (*rows, *deleted.values())
             if row["output"]
-        ],
+        ]
+        if any(row["output"] for row in rows)  # Nothing to encode needs no writable folder.
+        else [],
         output,
     )
     ancestor = output
@@ -835,7 +862,7 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
             candidate["selected_files"] = [row["relative"] for row in rows]
             candidate.pop("source_identities", None)  # Checked above for the job itself.
             candidate["exceptions"] = [
-                item for item in job["exceptions"] if item["path"] not in deleted
+                item for name, item in exceptions.items() if name not in deleted
             ]
             document = json.loads(path.read_text(encoding="utf-8"))
             candidate["preset"] = document

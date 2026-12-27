@@ -99,9 +99,10 @@ New workflow jobs require current replacement acceptance before separate cleanup
 
 Most Linux disks keep `Clip.mov` and `clip.mov` as two files. Each can be chosen, excepted, archived, accepted and cleaned up on its own. Windows, and most USB drives, treat them as one name.
 
-- **Before encoding,** ArchiveBench creates and removes empty files with these names in the destination. If that disk would merge them, nothing is encoded. Rename one original or choose another destination.
+- **Before encoding,** ArchiveBench creates and removes empty files with these names in the destination. If that disk would merge them, nothing is encoded. Rename one original or choose another destination. A preview without `--execute` that cannot write there warns you instead; the encode still makes the check.
 - **If the destination keeps both,** the plan warns you and names the files. You cannot copy that archive to Windows, or to another disk that ignores letter case, without losing one. In JSON the names are in `summary.name_clashes`.
 - **Cleanup** deletes an original only when its name on the disk is exactly the recorded one, together with its hash and your approval. If you rename an original after archiving, even only its letter case, cleanup refuses. Restore the old name first.
+- **Exceptions of a started job** stay with their files. If you add or remove a file with nearly the same name, so that an exception would move, the job stops before encoding.
 
 ## Plan project space
 

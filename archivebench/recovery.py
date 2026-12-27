@@ -81,19 +81,20 @@ def _find(folder: Path, name: str, taken: set[str]) -> str | None:
     def alike(part: str) -> str:
         return unicodedata.normalize("NFC", unicodedata.normalize("NFC", part).casefold())
 
-    found = PurePosixPath()
+    paths = [PurePosixPath()]
     for part in name.split("/"):
-        try:
-            names = os.listdir(folder / found)
-        except FileNotFoundError, NotADirectoryError:
-            return None
-        if part not in names:
-            names = [other for other in names if alike(other) == alike(part)]
-            if len(names) != 1:
-                return None
-            part = names[0]
-        found /= part
-    return None if str(found) != name and str(found) in taken else str(found)
+        parents, paths = paths, []
+        for parent in parents:
+            try:
+                names = os.listdir(folder / parent)
+            except FileNotFoundError, NotADirectoryError:
+                continue
+            paths += [parent / other for other in names if alike(other) == alike(part)]
+    found = {str(path) for path in paths}
+    if name in found:
+        return name
+    found -= taken
+    return found.pop() if len(found) == 1 else None
 
 
 def _snapshot(root: Path) -> tuple[PurePath, dict]:

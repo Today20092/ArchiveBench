@@ -106,6 +106,11 @@ def named(path: Path, root: Path) -> bool:
     )
 
 
+def identity(path: Path) -> tuple[int, int, int, int]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
 def shares_file(path: Path, name: str, seen: dict[str, list[Path]]) -> bool:
     """True when `path` is one file with an earlier one whose name differs only by letter case."""
     same = seen.setdefault(name.casefold(), [])
@@ -525,13 +530,18 @@ def archive(
     )
     for path in files:
         log(path.relative_to(source_root))
-    if job is None and (  # A job's preflight already did this.
-        clashes := name_clashes(
-            [path.relative_to(source_root).as_posix() + suffix(settings) for path in files],
-            output_root,
-        )
-    ):
-        log(f"Warning: {clash_warning(clashes)}")
+    if job is None:  # A job's preflight already did this.
+        outputs = [path.relative_to(source_root).as_posix() + suffix(settings) for path in files]
+        try:
+            if clashes := name_clashes(outputs, output_root):
+                log(f"Warning: {clash_warning(clashes)}")
+        except OSError as error:
+            if execute:
+                raise
+            log(
+                "Warning: some archive names are nearly the same, and the destination could not be "
+                f"tried, so it may treat them as one file: {error}"
+            )
     if not execute:
         log("Add --execute after reviewing this list to encode.")
         return files
@@ -897,10 +907,13 @@ def cleanup(
         try:
             for item in plan["files"]:
                 source, output = Path(item["source"]), Path(item["output"])
+                checked = identity(source)
                 if not (
                     matches(source, item["source_hash"])
                     and matches(output, item["output_hash"])
                     and named(source, Path(manifest["source_root"]))
+                    # Hashing takes time. This leaves only an instant to replace the original.
+                    and identity(source) == checked
                 ):
                     raise ValueError(f"Files changed during cleanup checks: {source}")
                 source.unlink()
