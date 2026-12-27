@@ -5,7 +5,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .archive import manifest_owned, read_manifest, safe, verify_archive
+from .archive import (
+    MINIMUM_SAVING,
+    manifest_owned,
+    meets_minimum_saving,
+    read_manifest,
+    safe,
+    verify_archive,
+)
 from .core import fingerprint, probe, save
 from .presets import resolve_settings
 from .formats import retention
@@ -87,7 +94,11 @@ def inspect_acceptance(
             matches(source, record["source_hash"]) and matches(output, record["output_hash"])
         ):
             raise ValueError("Source/output changed; acceptance invalid")
-        if 1 - output.stat().st_size / source.stat().st_size < settings.get("minimum_saving", 0.1):
+        if not meets_minimum_saving(
+            source.stat().st_size,
+            output.stat().st_size,
+            settings.get("minimum_saving", MINIMUM_SAVING),
+        ):
             raise ValueError("Insufficient actual savings")
         verify_archive(output, source, settings, ffmpeg, ffprobe)
         gaps.extend(preservation_gaps(source, probe(source, ffprobe), settings))

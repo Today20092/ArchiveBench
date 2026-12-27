@@ -30,14 +30,22 @@ jobs:
   source:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      # Formatting, lint, types and bundle freshness need one system; Windows keeps ty reading the Windows-only code.
       - run: uv run ruff format --check .
+        if: runner.os == 'Windows'
       - run: uv run ruff check .
+        if: runner.os == 'Windows'
       - run: uv run ty check
+        if: runner.os == 'Windows'
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
@@ -45,10 +53,12 @@ jobs:
           node-version: 22
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
+        if: runner.os == 'Windows'
       - run: pnpm test
-      - run: pnpm exec playwright install chromium-headless-shell
+      - run: pnpm exec playwright install ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium-headless-shell
       - run: node --test report/playback.test.mjs
       - run: git diff --exit-code -- archivebench/assets/report.js archivebench/assets/app.js
+        if: runner.os == 'Windows'
       - run: uv run tests/create_demo.py
       - run: node report/browser-check.mjs runs/demo/benchmark/report.html
       - run: node report/stills-check.mjs runs/demo/benchmark/report.html

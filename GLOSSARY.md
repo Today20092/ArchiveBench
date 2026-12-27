@@ -8,6 +8,12 @@ Portable encoder settings with their explanation and any historical measurement 
 **Archive job**:
 A project-specific snapshot of a preset, source/output folders and per-file exceptions. Execution records verification and actual savings without changing the portable preset.
 
+**Contents preview**:
+A read-only account of a finished project folder: suggested file groups, uncertain files and storage choices. It selects, approves and deletes nothing.
+
+**Potential savings**:
+Bytes that would be freed if verified copies replaced their originals. Reclaimed bytes are those already freed by an approved cleanup; an extra copy reclaims none.
+
 **Historical scope**:
 The tested footage characteristics, hardware, toolchain and sample coverage supporting a preset. Outside this scope, a short confirmation comparison is optional; explicitly accept uncertain suitability before proceeding. Technical incompatibility still blocks execution.
 
