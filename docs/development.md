@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md) · [Repository instructions](../AGENTS.md)
 
-Windows is the tested platform; macOS/Linux and their hardware encoders remain experimental. The Python package includes bundled report assets, so users do not need Node to run benchmarks or view reports.
+Windows is the tested platform; macOS/Linux and their hardware encoders remain experimental. CI runs on Windows and x86_64 Linux; see [what it covers](#dependencies-and-licensing). The Python package includes bundled report assets, so users do not need Node to run benchmarks or view reports.
 
 ## Run checks
 
@@ -52,7 +52,7 @@ uv run archivebench benchmark runs/demo/config.json --output runs/demo/benchmark
 node report/browser-check.mjs runs/demo/benchmark-new/report.html
 ```
 
-The browser checks use Playwright's bundled Chromium; install it once with `pnpm exec playwright install chromium-headless-shell`. Set `ARCHIVEBENCH_BROWSER` to another Chromium executable when needed. `browser-check.mjs` checks chart rendering, duration/target controls, export, the image divider, responsive layout and zero network requests.
+The browser checks use Playwright's bundled Chromium; install it once with `pnpm exec playwright install chromium-headless-shell`. On Linux, add `--with-deps` to install the system packages it needs; this uses `sudo`. Set `ARCHIVEBENCH_BROWSER` to another Chromium executable when needed. `browser-check.mjs` checks chart rendering, duration/target controls, export, the image divider, responsive layout and zero network requests.
 
 Synthetic examples contain no personal footage. Do not present their performance figures as real camera results. Keep generated media, local configs, logs and private paths out of Git.
 
@@ -87,7 +87,7 @@ Before creating or merging a PR:
 
 ## Dependencies and licensing
 
-GitHub CI runs these checks on Windows with Python 3.15 and a checksum-verified full FFmpeg 8.1.2 build. It also runs the Python tests on Linux (`ubuntu-latest`); the browser, bundle and wheel checks run on Windows only. On each system it splits the Python tests over three jobs, every third file each. It creates a fresh synthetic benchmark, checks the offline report and installs the built wheel in isolation. Local hardware results still need their own probes; CI does not certify a GPU or editor workflow.
+GitHub CI runs these checks on Windows and Linux (`ubuntu-latest`) with Python 3.15 and a checksum-verified full FFmpeg 8.1.2 build. Formatting, lint, types and the bundle diff run on Windows only: one system is enough, and there `ty` also reads the Windows-only code. The report, Web UI and wheel checks run in the `source` job on both systems. On each system it splits the Python tests over three jobs, every third file each. Each `source` job creates a fresh synthetic benchmark, checks the offline report and installs the built wheel in isolation. Local hardware results still need their own probes; CI does not certify a GPU, a Linux desktop, real footage or an editor workflow.
 
 The [setup action](../.github/actions/setup/action.yml) pins both FFmpeg builds. Linux uses a GPL 8.1.2 build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), which deletes daily builds after 14 days but keeps the last build of each month for two years. Pin only a month-end build, take its hash from that release's `checksums.sha256`, and replace the current pin (`autobuild-2026-08-31-13-27`) before August 2028.
 
