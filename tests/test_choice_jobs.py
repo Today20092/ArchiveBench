@@ -12,7 +12,7 @@ import pytest
 
 from archivebench import cli, jobs
 from archivebench.archive import cleanup
-from archivebench.choices import job_parts, kept_facts, make_choices, option_presets
+from archivebench.choices import job_parts, kept_facts, lost_facts, make_choices, option_presets
 from archivebench.contents import contents_text, preview_contents
 from archivebench.core import run, save
 from archivebench.jobs import create_job, inspect_job, run_job
@@ -281,6 +281,12 @@ def test_kept_facts_say_when_file_details_are_not_checked():
 
 
 @ffmpeg
+def test_lost_facts_name_what_a_preset_removes_or_converts():
+    assert lost_facts(preset()["settings"]) == []
+    changed = {"pixel_format": "yuv420p10le", "timecode_mode": "drop", "audio_mode": "aac"}
+    assert lost_facts(preset(**changed)["settings"]) == ["audio", "color", "timecode"]
+
+
 @pytest.mark.parametrize("changed", ["--preset", "--fewer-pixels", "policy"])
 def test_printed_command_refuses_other_settings(tmp_path, monkeypatch, capsys, changed):
     source = tmp_path / "project"

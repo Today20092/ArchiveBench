@@ -768,6 +768,7 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
                     sample_check=scope["sample_check"],
                 )
                 target = output_video(video, settings)
+                row["output_size"] = [target["width"], target["height"]]
                 row["capability"] = check_capability(
                     hardware, settings["encoder"], target["pix_fmt"]
                 )

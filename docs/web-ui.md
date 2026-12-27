@@ -47,10 +47,26 @@ Closing the UI with Ctrl+C stops a running job and waits for it to finish cleanl
    - Hand any preset directly to **Archive & Cleanup** with **Use for Archive →**, import an existing preset JSON, or delete user presets (with confirmation dialog; starters cannot be deleted).
 
 3. **Archive & Cleanup**
-   - **Archive footage**: scan folders/clips, select files, choose a saved preset and per-job policies (`mov`/`mp4`/`mkv`, timecode, camera data, audio), run **Preflight job**, explicitly accept uncertain suitability when required, and execute a verified archive job with live logs and cooperative stop. A finished job shows how much smaller the archived clips are in total; that space is freed only when you delete the originals.
+   - **Archive footage** for a project folder: [choose what becomes smaller](#choose-what-becomes-smaller) in four steps.
+   - **Archive footage** for single clips, or a folder after **Pick clips from a list instead**: select files, choose a saved preset and per-job policies (`mov`/`mp4`/`mkv`, timecode, camera data, audio), run **Preflight job**, explicitly accept uncertain suitability when required, and execute a verified archive job with live logs and cooperative stop. A finished job shows how much smaller the archived clips are in total; that space is freed only when you delete the originals.
    - **Review originals for deletion** (separate sub-panel, also opened directly by `--view cleanup`): inspect identity-bound replacement acceptance (`visual`, `editor`, or `quality-tradeoff`), record decisions, preview eligible originals (nothing starts pre-selected), and confirm permanent deletion in a dedicated `<dialog>` (Cancel focused by default, requires typing `DELETE ORIGINALS`).
 
 Open **Project storage** after preflight for [project totals and unknown costs](archiving.md#plan-project-space). Check **Est. output** for each clip. **Low savings** flags a prediction below the minimum saving. The job still checks the actual file.
+
+## Choose what becomes smaller
+
+In **Archive & Cleanup**, enter one project folder and select **Scan clips**. ArchiveBench reads each video once, which takes a few minutes for 500 videos. Changing a choice later does not read them again.
+
+1. **Where will you use the copies?** Say what they are for and name the device that must play them. You can leave both at **I don’t know yet**.
+2. **Choose for the whole project.** Compare **Keep unchanged**, **Smaller file, same size in pixels** and **Smaller file, fewer pixels**. Each card shows the size, what you lose and what you keep. The size is **Unknown** when nobody measured it. **Fewer pixels means** sets the largest picture, or uses one of your presets with fewer pixels.
+3. **Make exceptions.** **Add a group or a file…** gives a group or one video its own choice. **See why** explains each file that stays unchanged, and which setting would change that.
+4. **Create the job.** Check the size now and later, and the output folder. **Create archive job** saves the job and tests one frame of each file in a temporary folder. It makes no copy and deletes no originals.
+
+Then check the job below and select **Run verified archive**. Until it runs, you can change a choice and create the job again; the new job replaces the unused one. ArchiveBench replaces only a job file that this page wrote and nobody changed. If another window changed the job, **Run verified archive** refuses it, and you create the job again. After it has run, use another output folder for other choices.
+
+Name a device to get **How to check…** on a card. Play a file yourself and record the result. It covers only that device, format and picture size. Files whose format does not play stay unchanged, unless the copies are only for storage.
+
+Your choices are not saved until you create the job. The numbers are those of [`archivebench contents`](project-contents.md), which also explains the groups and the limits of the sizes.
 
 ## Check one goal
 
