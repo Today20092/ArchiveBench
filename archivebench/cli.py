@@ -252,6 +252,7 @@ EXAMPLES = {
     "setup": "archivebench setup --config local-config.json",
     "doctor": "archivebench doctor",
     "scan": "archivebench --json scan D:/Footage",
+    "explain": "archivebench explain job D:/Jobs/project.json",
     "contents": "archivebench contents D:/Projects/Finished --copy-gb 150 --destination E:/Archive",
     "copies": "archivebench copies D:/Projects/Finished --records E:/Archive",
     "selections": "archivebench selections D:/Projects/Finished --edit D:/Edits/film.otio",
@@ -372,6 +373,30 @@ def add_choice_arguments(parser: argparse.ArgumentParser, prefix: str = "") -> N
         "--playback-evidence",
         help=prefix + "how and when you checked; required with --playback-check",
     )
+
+
+def add_contents_arguments(parser: argparse.ArgumentParser) -> None:
+    """What a folder preview takes; `contents` and `explain contents` must accept the same."""
+    parser.add_argument(
+        "--copy-gb",
+        type=float,
+        metavar="GB",
+        help="Total size of the smaller copy (1 GB = 1,000,000,000 bytes); unknown when omitted",
+    )
+    parser.add_argument(
+        "--copy-of",
+        action="append",
+        choices=("camera_clips", "finished_exports"),
+        help="Group whose video the copy covers, repeatable (default: camera_clips)",
+    )
+    parser.add_argument(
+        "--destination", type=Path, help="Existing folder on the drive that would hold the copy"
+    )
+    parser.add_argument(
+        "--preset", type=Path, help="Preset for smaller files with the same size in pixels"
+    )
+    add_choice_arguments(parser)
+    add_policy_arguments(parser)
 
 
 def job_policies(args: argparse.Namespace) -> dict[str, Any]:
@@ -696,26 +721,7 @@ def build_parser() -> argparse.ArgumentParser:
         "changes nothing",
     )
     contents.add_argument("source", type=Path, help="Project folder (read only)")
-    contents.add_argument(
-        "--copy-gb",
-        type=float,
-        metavar="GB",
-        help="Total size of the smaller copy (1 GB = 1,000,000,000 bytes); unknown when omitted",
-    )
-    contents.add_argument(
-        "--copy-of",
-        action="append",
-        choices=("camera_clips", "finished_exports"),
-        help="Group whose video the copy covers, repeatable (default: camera_clips)",
-    )
-    contents.add_argument(
-        "--destination", type=Path, help="Existing folder on the drive that would hold the copy"
-    )
-    contents.add_argument(
-        "--preset", type=Path, help="Preset for smaller files with the same size in pixels"
-    )
-    add_choice_arguments(contents)
-    add_policy_arguments(contents)
+    add_contents_arguments(contents)
     contents.add_argument(
         "--fit-reserve-bytes",
         type=int,
@@ -725,6 +731,19 @@ def build_parser() -> argparse.ArgumentParser:
     contents.add_argument(
         "--files", action="store_true", help="List every file with its group and reason"
     )
+    explain = commands.add_parser(
+        "explain",
+        help="Explain a saved job or a folder preview as one versioned JSON document for any "
+        "agent; redacted by default and sends nothing",
+    )
+    explain.add_argument("operation", help="job or contents")
+    explain.add_argument(
+        "target", type=Path, nargs="?", help="Job file for job; project folder for contents"
+    )
+    explain.add_argument(
+        "--full-paths", action="store_true", help="Include paths, file names and error texts"
+    )
+    add_contents_arguments(explain)
     copies = commands.add_parser(
         "copies",
         help="List identical files and copies that archive records know; changes nothing",
@@ -1431,6 +1450,31 @@ def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
         emit(value)
 
 
+def run_explain(args: argparse.Namespace) -> dict[str, Any]:
+    from . import explain
+
+    explain.require_operation(args.operation)
+    if args.target is None:
+        raise ValueError("Name the job file or project folder to explain")
+    require_sources([args.target])
+    if args.operation == "job":
+        preview = argparse.ArgumentParser(add_help=False)
+        add_contents_arguments(preview)
+        if any(getattr(args, action.dest) is not None for action in preview._actions):
+            raise ValueError(
+                "Preview options apply to explain contents only; the saved job's settings apply"
+            )
+        return explain.explain_job(args.target, full_paths=args.full_paths)
+    return explain.explain_contents(
+        args.target,
+        full_paths=args.full_paths,
+        copy_gb=args.copy_gb,
+        copy_of=args.copy_of,
+        destination=args.destination,
+        **choice_inputs(args),
+    )
+
+
 def main() -> None:
     args = build_parser().parse_args()
     stdout = sys.stdout
@@ -1827,6 +1871,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     )
             if contents["status"] == "interrupted":
                 raise KeyboardInterrupt
+        elif args.command == "explain":
+            emit(run_explain(args))
         elif args.command == "copies":
             require_sources([args.source, *(args.records or [])])
             found = find_copies(args.source, args.records)
