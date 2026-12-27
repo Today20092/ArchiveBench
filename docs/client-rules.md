@@ -75,7 +75,7 @@ The job then holds the strictest value of each rule. It does not hold the client
 No option overrides a rule. To change one, create a new job with another destination.
 
 - Rules cannot be added to an archive that started without them, or changed in one that has others.
-- **An edited job is refused.** The rules are sealed together with the rest of the job, and cleanup also compares `archive-manifest.json` with `archive-job.json`. This catches mistakes, not a person who removes the rules from both files.
+- **An edited job is refused.** The rules are sealed together with the rest of the job, and cleanup obeys `keep_originals` in either `archive-manifest.json` or `archive-job.json`. This catches mistakes, not a person who removes the rules from both files.
 - An ArchiveBench version without this feature ignores the rules. Update every computer that opens these archives.
 - Jobs created without `--client-rules`, and in the Web UI or desktop app, have no rules.
 

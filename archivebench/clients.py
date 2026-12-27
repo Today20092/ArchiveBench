@@ -151,15 +151,9 @@ def deletion_refusal(root: Path, manifest: Row) -> str | None:
         copy = json.loads((root / "archive-job.json").read_text(encoding="utf-8"))
     except OSError, ValueError:
         copy = None
-    ruled = [item for item in (job, copy) if isinstance(item, dict) and "client_rules" in item]
-    if not ruled:
-        return None
-    if copy is not None and copy != job:
-        return (
-            "This archive's job has client rules, and its two saved copies differ. Restore "
-            "archive-manifest.json and archive-job.json. Nothing was deleted."
-        )
-    for item in ruled:
+    for item in (job, copy):
+        if not isinstance(item, dict) or "client_rules" not in item:
+            continue
         validate_bound(item)
         if item["client_rules"]["rules"].get("keep_originals"):
             return (
