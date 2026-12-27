@@ -1,7 +1,7 @@
 // Browser check for choosing what becomes smaller in a finished project. ui-check.mjs runs it.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // `cli(args)` runs `archivebench` and returns its text; `shot(name)` saves a picture when asked to.
@@ -107,7 +107,11 @@ export async function checkProject(page, { scratch, presetPath, cli, shot, expec
   await page.click('#proj-create-btn');
   await page.waitForSelector('#archive-preflight-card:not([hidden])', { timeout: 60000 });
   assert.match(await page.innerText('#archive-preflight-summary'), /2 to encode, 0 kept as original/);
-  assert.match(await page.innerText('#archive-preflight-body'), /fewer pixels/);
+  assert.match(await page.innerText('#archive-preflight-summary'), /tested one frame.*No copy/);
+  const planned = await page.innerText('#archive-preflight-body');
+  assert.match(planned, /C0001\.mov[\s\S]*1920×1080, same size/);
+  assert.match(planned, /C0002\.mov[\s\S]*1920×1080 → 1280×720/);
+  assert.doesNotMatch(await page.innerText('#panel-archive'), /nothing (has been|is) encoded|without encoding|encodes nothing/i);
   await shot('project-job.png');
   const job = () => JSON.parse(readFileSync(`${output}.job.json`, 'utf8'));
   assert.deepEqual(job().choices.files, { 'DCIM/C0002.mov': 'fewer-pixels' });
@@ -118,6 +122,32 @@ export async function checkProject(page, { scratch, presetPath, cli, shot, expec
   await page.waitForSelector('#archive-preflight-card:not([hidden])', { timeout: 60000 });
   assert.deepEqual(job().choices.files, {});
   assert.deepEqual(readdirSync(project, { recursive: true }).sort(), before);
+
+  // Another window replaced the job: this one must not run it.
+  const other = JSON.parse(readFileSync(`${output}.job.json`, 'utf8'));
+  const own = readFileSync(`${output}.job.json`);
+  writeFileSync(`${output}.job.json`, JSON.stringify({ ...other, choices: { ...other.choices, use: 'edit' } }));
+  if (await page.isVisible('#archive-accept-suitability')) await page.check('#archive-accept-suitability');
+  await expectRefusal('/api/archive/run', async () => {
+    await page.click('#archive-run-btn');
+    await page.waitForFunction(() => document.getElementById('global-status').textContent.includes('not the job shown here'));
+  });
+  assert.equal(existsSync(join(output, 'archive-manifest.json')), false);
+  writeFileSync(`${output}.job.json`, own);
+
+  // A file with an exception is renamed: the page names it, and its exception can be removed.
+  await page.click('#proj-add-btn');
+  await page.selectOption('#proj-pick-list [data-name="holiday.mkv"]', 'smaller');
+  renameSync(join(project, 'holiday.mkv'), join(project, 'trip.mkv'));
+  await expectRefusal('/api/archive/contents', async () => {
+    await page.locator('#proj-pick-dialog button').click();
+    await page.waitForSelector('#proj-error:not([hidden])');
+  });
+  assert.match(await page.innerText('#proj-error-text'), /holiday\.mkv.*step 3/);
+  await update(() => page.click('[data-remove="files"][data-name="holiday.mkv"]'));
+  await page.click('#proj-add-btn');
+  assert.equal(await page.locator('#proj-pick-list [data-name="trip.mkv"]').count(), 1);
+  await page.locator('#proj-pick-dialog button').click();
 
   // Every size and theme: nothing is wider than the window.
   for (const width of [1440, 1024, 720, 390]) {

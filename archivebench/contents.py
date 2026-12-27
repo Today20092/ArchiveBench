@@ -204,22 +204,46 @@ def _video_group(path: Path, info: dict[str, Any], usable: list[Path]) -> tuple[
     return "unknown", "Video with no sign of its role"
 
 
-def _recall(cache: dict[tuple, Any] | None, path: Path, row: dict) -> Callable[..., Any]:
-    """Read a file once per size and modification time, so a new choice needs no second probe."""
+def _cache_key(path: Path, row: dict) -> tuple:
+    return str(path), row["bytes"], row["_modified"]
+
+
+def _recall(cache: dict[tuple, dict] | None, path: Path, row: dict) -> Callable[..., Any]:
+    """Read a file once per size and modification time, so a new choice needs no second probe.
+
+    Every fact is kept with the identity taken just before it; `forget_replaced` compares that.
+    """
+    from .progressive import fast_source_fingerprint
 
     def recall(kind: str, read: Callable[[], Any]) -> Any:
         if cache is None:
             return read()
-        key = (kind, str(path), row["bytes"], row["_modified"])
+        key = _cache_key(path, row)
         if key not in cache:
-            cache[key] = read()
-        return cache[key]
+            cache[key] = {"identity": fast_source_fingerprint(path)}
+        facts = cache[key]
+        if kind not in facts:
+            facts[kind] = read()
+        return facts[kind]
 
     return recall
 
 
+def forget_replaced(cache: dict[tuple, dict]) -> None:
+    """Drop everything known about files whose data changed behind the same size and time."""
+    from .progressive import fast_source_fingerprint
+
+    for key, facts in list(cache.items()):
+        try:
+            same = fast_source_fingerprint(Path(key[0])) == facts["identity"]
+        except OSError:
+            same = False
+        if not same:
+            del cache[key]
+
+
 def _read_video(
-    root: Path, row: dict, ffprobe: str, problems: list[dict], cache: dict[tuple, Any] | None
+    root: Path, row: dict, ffprobe: str, problems: list[dict], cache: dict[tuple, dict] | None
 ) -> tuple[dict[str, Any] | None, str]:
     """ffprobe's result for a file with one usable video stream, or None and the reason."""
     path = root / row["path"]
@@ -253,7 +277,7 @@ def _classify(
     rows: list[dict],
     ffprobe: str,
     problems: list[dict],
-    cache: dict[tuple, Any] | None = None,
+    cache: dict[tuple, dict] | None = None,
     progress: Callable[[str, int, int], None] = lambda *_: None,
 ) -> dict[str, dict[str, Any]]:
     """Group every row; returns ffprobe's result for each readable video."""
@@ -341,7 +365,7 @@ def _choose(rows: list[dict], choices: dict[str, Any], found: dict[str, dict]) -
 
 
 def _identify(
-    root: Path, rows: list[dict], problems: list[dict], cache: dict[tuple, Any] | None
+    root: Path, rows: list[dict], problems: list[dict], cache: dict[tuple, dict] | None
 ) -> None:
     """Remember which data each chosen file held, so that a job can refuse a replacement."""
     from .progressive import fast_source_fingerprint
@@ -531,7 +555,7 @@ def preview_contents(
     presets: dict[str, dict[str, Any]] | None = None,
     fit_reserve_bytes: int | None = None,
     ffprobe: str = "ffprobe",
-    cache: dict[tuple, Any] | None = None,
+    cache: dict[tuple, dict] | None = None,
     progress: Callable[[str, int, int], None] = lambda *_: None,
 ) -> dict[str, Any]:
     """Every file under `source` with a suggested group, and what each storage choice would leave.
@@ -630,6 +654,9 @@ def preview_contents(
         _recheck(root, rows, problems)
     except KeyboardInterrupt:
         interrupted = True
+    if cache is not None and not interrupted:
+        for key in cache.keys() - {_cache_key(root / row["path"], row) for row in rows}:
+            del cache[key]
     complete = not interrupted and not problems
     if unknown := set(choices["files"]) - {row["path"] for row in rows}:
         if not interrupted:
@@ -689,7 +716,11 @@ def preview_contents(
         # Nothing saves these; creating a job from the same options does.
         "choices": choices if chosen else None,
         "chosen_but_kept": grouped_reasons(
-            [(row["bytes"], row["kept_because"]) for row in rows if row.get("kept_because")]
+            [
+                (0 if "same_data_as" in row else row["bytes"], row["kept_because"])
+                for row in rows
+                if row.get("kept_because")
+            ]
         ),
         "selection_id": fingerprint(
             {

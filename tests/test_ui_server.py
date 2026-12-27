@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -260,7 +261,11 @@ def test_end_to_end_bench_save_archive_and_cleanup_gates(live_server, monkeypatc
     status, _ = _req(
         f"{base}/api/archive/run",
         method="POST",
-        body={"job_path": preflight["job_path"], "accept_uncertain_suitability": True},
+        body={
+            "job_path": preflight["job_path"],
+            "job_id": preflight["job_id"],
+            "accept_uncertain_suitability": True,
+        },
         token=tok,
     )
     assert status == 202
@@ -1134,3 +1139,174 @@ def test_single_clip_is_not_a_project(live_server):
         token=state.csrf_token,
     )
     assert (status, answer) == (200, {"individual_clips": True})
+
+
+@pytest.fixture
+def project_page(live_server):
+    """A folder with two clips, and the requests that the project page sends."""
+    from test_choice_jobs import clip
+
+    base, state, tmp_path = live_server
+    source = tmp_path / "project"
+    for name in ("a.mkv", "b.mkv"):
+        clip(source / name)
+
+    def post(path, body):
+        return _req(f"{base}/api/archive/{path}", method="POST", body=body, token=state.csrf_token)
+
+    def body(**files):
+        return _project_body(tmp_path, source, files={f"{k}.mkv": v for k, v in files.items()})
+
+    def create(**files):
+        _, seen = post("contents", body(**files))
+        return post("contents-job", {**body(**files), "preview_id": seen["selection_id"]})
+
+    return SimpleNamespace(source=source, state=state, post=post, body=body, create=create)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_run_starts_only_the_job_that_the_page_showed(project_page):
+    page = project_page
+    _, first = page.create(a="smaller")
+    _, second = page.create(b="smaller")
+    assert first["job_path"] == second["job_path"] and first["job_id"] != second["job_id"]
+    run = {"job_path": first["job_path"], "accept_uncertain_suitability": True}
+    status, error = page.post("run", {**run, "job_id": first["job_id"]})
+    assert status == 400 and "not the job shown here" in error["error"]
+    status, _ = page.post("run", run)
+    assert status == 400 and not page.state.archive_running
+    assert not Path(page.body()["output_root"]).exists()
+    status, _ = page.post("run", {**run, "job_id": second["job_id"]})
+    assert status == 202
+    page.state.archive_thread.join(60)
+    records = page.state.last_archive_status["records"]
+    assert [Path(record["source"]).name for record in records] == ["b.mkv"]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_job_file_that_this_page_did_not_write_is_kept(project_page):
+    page = project_page
+    _, plan = page.create(a="smaller")
+    path = Path(plan["job_path"])
+    edited = path.read_bytes() + b"\n"
+    path.write_bytes(edited)
+    status, error = page.create(b="smaller")
+    assert status == 400 and "another destination" in error["error"]
+    # The same choices would only rewrite it, so that is no reason to touch it either.
+    status, plan = page.create(a="smaller")
+    assert status == 200 and path.read_bytes() == edited
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_old_job_stays_in_place_until_the_new_one_is_written(project_page, monkeypatch):
+    from archivebench import ui
+
+    page = project_page
+    _, plan = page.create(a="smaller")
+    path = Path(plan["job_path"])
+    before = path.read_bytes()
+    real, seen = ui.chosen_job, []
+
+    def spy(*args, **options):
+        seen.append(path.read_bytes())
+        return real(*args, **options)
+
+    def full(*_args):
+        seen.append(path.read_bytes())
+        raise OSError("No space left")
+
+    monkeypatch.setattr(ui, "chosen_job", spy)
+    monkeypatch.setattr(ui.core, "save", full)
+    status, _ = page.create(b="smaller")
+    assert status == 400 and seen == [before, before] and path.read_bytes() == before
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_job_that_starts_while_another_is_prepared_is_not_replaced(project_page, monkeypatch):
+    from archivebench import ui
+
+    page = project_page
+    _, plan = page.create(a="smaller")
+    path = Path(plan["job_path"])
+    before, real = path.read_bytes(), ui.chosen_job
+
+    def start_meanwhile(*args, **options):
+        page.state.archive_running = True
+        return real(*args, **options)
+
+    monkeypatch.setattr(ui, "chosen_job", start_meanwhile)
+    status, error = page.create(b="smaller")
+    page.state.archive_running = False
+    assert status == 400 and "running archive job" in error["error"]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_replaced_file_loses_every_remembered_fact(project_page, monkeypatch):
+    import os
+
+    from archivebench import contents
+
+    page = project_page
+    path = page.source / "a.mkv"
+    _, first = page.post("contents", page.body(b="smaller"))
+    probes, real = [], contents.probe
+    monkeypatch.setattr(
+        contents, "probe", lambda path, *rest: probes.append(path.name) or real(path, *rest)
+    )
+
+    def same_size_and_time(change):
+        entry, data = path.stat(), bytearray(path.read_bytes())
+        change(data)
+        path.write_bytes(data)
+        os.utime(path, ns=(entry.st_atime_ns, entry.st_mtime_ns))
+
+    # The replacement is no video at all, so its old probe and role are wrong.
+    def erase(data):
+        data[:] = bytes(len(data))
+
+    same_size_and_time(erase)
+    body = page.body(a="smaller")
+    _, shown = page.post("contents", body)
+    status, error = page.post("contents-job", {**body, "preview_id": shown["selection_id"]})
+    assert status == 400 and "changed since you looked" in error["error"]
+    _, again = page.post("contents", body)
+    assert next(row for row in again["files"] if row["path"] == "a.mkv")["probe_error"]
+    assert set(probes) == {"a.mkv"}, "an unchanged file must not be read again"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_remembered_facts_cover_only_files_that_are_still_there(project_page):
+    page = project_page
+    page.post("contents", page.body())
+    assert {Path(key[0]).name for key in page.state.contents_cache} == {"a.mkv", "b.mkv"}
+    (page.source / "a.mkv").unlink()
+    page.post("contents", page.body())
+    assert {Path(key[0]).name for key in page.state.contents_cache} == {"b.mkv"}
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_plan_shows_the_real_picture_size(project_page):
+    page = project_page
+    # 1080p clips and a 1440p limit: the exception keeps the original size.
+    body = {**page.body(a="smaller", b="fewer-pixels"), "fewer_pixels": "1440p"}
+    _, seen = page.post("contents", body)
+    _, plan = page.post("contents-job", {**body, "preview_id": seen["selection_id"]})
+    assert {row["relative"]: row["output_size"] for row in plan["files"]} == {
+        "a.mkv": [1920, 1080],
+        "b.mkv": [1920, 1080],
+    }
+    _, plan = page.create(a="smaller", b="fewer-pixels")
+    assert plan["files"][1]["output_size"] == [1280, 720]
+
+
+def test_missing_exception_is_named_in_the_page_words(live_server):
+    base, state, tmp_path = live_server
+    (tmp_path / "project").mkdir()
+    status, error = _req(
+        f"{base}/api/archive/contents",
+        method="POST",
+        body=_project_body(tmp_path, tmp_path / "project", files={"gone.mkv": "keep"}),
+        token=state.csrf_token,
+    )
+    assert status == 400 and "step 3" in error["error"] and "gone.mkv" in error["error"]

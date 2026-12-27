@@ -124,6 +124,7 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
       $('proj-steps').hidden = false;
       $('proj-steps').classList.add('failed');
       $('proj-policy').open = true;
+      renderExceptions();
       setBusy('');
       setError(err.message);
       return false;
@@ -211,8 +212,9 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
   }
 
   function renderExceptions() {
+    // After a failed request the list still opens, so that an exception can be removed.
     const { report } = flow;
-    const rows = new Map(report.files.map((row) => [row.path, row]));
+    const rows = new Map(report?.files.map((row) => [row.path, row]));
     const line = (kind, name, label, about, option, result) => `<div class="proj-exc">
       <div><strong>${esc(label)}</strong><span class="note">${about}</span></div>
       <div><select data-exc="${kind}" data-name="${esc(name)}" data-key="${kind}-${esc(name)}" aria-label="Choice for ${esc(label)}">${optionList(option)}</select><span class="note">${esc(result)}</span></div>
@@ -222,10 +224,10 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
       'proj-exceptions',
       [
         ...Object.entries(choices.groups).map(([group, option]) =>
-          line('groups', group, GROUPS[group], `Group · ${files(report.groups[group].files)} · ${fmtBytes(report.groups[group].bytes)}`, option, groupOutcome(group, option)),
+          line('groups', group, GROUPS[group], report ? `Group · ${files(report.groups[group].files)} · ${fmtBytes(report.groups[group].bytes)}` : 'Group', option, report ? groupOutcome(group, option) : ''),
         ),
         ...Object.entries(choices.files).map(([name, option]) =>
-          line('files', name, name, `File · ${fmtBytes(rows.get(name)?.bytes)}`, option, outcome(rows.get(name) ?? {})),
+          line('files', name, name, rows.has(name) ? `File · ${fmtBytes(rows.get(name).bytes)}` : 'File', option, rows.has(name) ? outcome(rows.get(name)) : ''),
         ),
       ].join('') || '<p>No exceptions.</p>',
     );

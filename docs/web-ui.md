@@ -60,9 +60,9 @@ In **Archive & Cleanup**, enter one project folder and select **Scan clips**. Ar
 1. **Where will you use the copies?** Say what they are for and name the device that must play them. You can leave both at **I don’t know yet**.
 2. **Choose for the whole project.** Compare **Keep unchanged**, **Smaller file, same size in pixels** and **Smaller file, fewer pixels**. Each card shows the size, what you lose and what you keep. The size is **Unknown** when nobody measured it. **Fewer pixels means** sets the largest picture, or uses one of your presets with fewer pixels.
 3. **Make exceptions.** **Add a group or a file…** gives a group or one video its own choice. **See why** explains each file that stays unchanged, and which setting would change that.
-4. **Create the job.** Check the size now and later, and the output folder. **Create archive job** saves the job and tests one frame of each file. It encodes nothing and deletes no originals.
+4. **Create the job.** Check the size now and later, and the output folder. **Create archive job** saves the job and tests one frame of each file in a temporary folder. It makes no copy and deletes no originals.
 
-Then check the job below and select **Run verified archive**. Until it runs, you can change a choice and create the job again; the new job replaces the unused one. After it has run, use another output folder for other choices.
+Then check the job below and select **Run verified archive**. Until it runs, you can change a choice and create the job again; the new job replaces the unused one. ArchiveBench replaces only a job file that this page wrote and nobody changed. If another window changed the job, **Run verified archive** refuses it, and you create the job again. After it has run, use another output folder for other choices.
 
 Name a device to get **How to check…** on a card. Play a file yourself and record the result. It covers only that device, format and picture size. Files whose format does not play stay unchanged, unless the copies are only for storage.
 

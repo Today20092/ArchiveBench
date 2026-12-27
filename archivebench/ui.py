@@ -24,7 +24,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
@@ -39,7 +39,7 @@ from .calibration import (
     submit_eye_calibration,
 )
 from .choices import option_presets
-from .contents import preview_contents
+from .contents import forget_replaced, preview_contents
 from .estimates import clip_duration_sync, duration_label, measured_rate
 from .formats import RESOLUTIONS
 from .hardware import inventory
@@ -137,13 +137,14 @@ class SessionState:
         self.archive_stop = threading.Event()
         self.archive_running = False
         self.last_job_path: Path | None = None
+        self.written_jobs: dict[Path, bytes] = {}  # What this server wrote, to replace only that.
         self.last_archive_status: dict[str, Any] | None = None
         self.hardware_cache: dict[str, Any] | None = None
         # One project preview at a time; a newer request stops an older one.
         self.contents_lock = threading.Lock()
         self.contents_ticket = 0
         self.contents_source: Path | None = None
-        self.contents_cache: dict[tuple, Any] = {}
+        self.contents_cache: dict[tuple, dict] = {}
 
     def subscribe(self) -> queue.Queue[dict[str, Any] | None]:
         sub: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=256)
@@ -388,14 +389,32 @@ def _job_policies(body: dict[str, Any]) -> dict[str, Any]:
     return {name: policies[name] for name in names if policies.get(name) is not None}
 
 
+class _SavedJob(NamedTuple):
+    """The job file beside an output folder, to notice when anything changes it."""
+
+    path: Path
+    data: bytes | None
+    started: bool
+
+
+def _saved_job(output_root: Path) -> _SavedJob:
+    path = Path(str(output_root) + ".job.json")
+    started = (output_root / "archive-job.json").exists() or read_manifest(output_root) is not None
+    return _SavedJob(path, path.read_bytes() if path.is_file() else None, started)
+
+
 def _preview_project(
     state: SessionState, body: dict[str, Any], *, recheck: bool = False
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """The `archivebench contents` report for the page's choices, and the presets behind it.
 
-    `recheck` reads the chosen files' identities again instead of trusting size and time.
+    `recheck` compares every remembered file with its data instead of trusting size and time.
     """
     source = safe(Path(body["source"]))
+    if missing := [name for name in body.get("files", {}) if not (source / name).is_file()]:
+        raise ValueError(
+            f"No longer in this folder: {', '.join(missing)}. Remove its exception in step 3."
+        )
     smaller = json.loads(Path(body["preset_path"]).read_text(encoding="utf-8"))
     fewer = body["fewer_pixels"]
     if fewer not in RESOLUTIONS:
@@ -423,8 +442,7 @@ def _preview_project(
         if state.contents_source != source:
             state.contents_source, state.contents_cache = source, {}
         if recheck:
-            for key in [key for key in state.contents_cache if key[0] == "identity"]:
-                del state.contents_cache[key]
+            forget_replaced(state.contents_cache)
         report = preview_contents(
             source,
             destination=destination,
@@ -1133,10 +1151,11 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 selected = list(body.get("selected_files", []))
                 if not selected:
                     raise ValueError("Select at least one clip to archive")
+                before = _saved_job(output_root)
                 job = selected_job(
                     source_root, output_root, preset_path, selected, _job_policies(body)
                 )
-                self._save_and_preflight(job, output_root)
+                self._save_and_preflight(job, output_root, before)
                 return
 
             if path == "/api/archive/contents":
@@ -1160,24 +1179,17 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         "The chosen files or their settings changed since you looked. "
                         "Check the new result, then create the job again."
                     )
-                job_path = Path(str(output_root) + ".job.json")
+                before = _saved_job(output_root)
                 # Choices stay open until a job runs, so this page may replace its own unused job.
-                unused = None
-                if (
-                    job_path == state.last_job_path
-                    and job_path.is_file()
-                    and not (output_root / "archive-job.json").exists()
-                    and read_manifest(output_root) is None
-                ):
-                    unused = job_path.read_bytes()
-                    job_path.unlink()
-                try:
-                    job = chosen_job(safe(Path(body["source"])), output_root, report, presets)
-                except BaseException:
-                    if unused is not None:
-                        job_path.write_bytes(unused)
-                    raise
-                self._save_and_preflight(job, output_root)
+                own = before.data is not None and before.data == state.written_jobs.get(before.path)
+                job = chosen_job(
+                    safe(Path(body["source"])),
+                    output_root,
+                    report,
+                    presets,
+                    replace_unused=own and not before.started,
+                )
+                self._save_and_preflight(job, output_root, before)
                 return
 
             if path == "/api/archive/run":
@@ -1192,6 +1204,11 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     )
                     if job_path is None or not job_path.is_file():
                         raise ValueError("Run preflight first to create an archive job")
+                    if core.digest(job_path) != body["job_id"]:
+                        raise ValueError(
+                            "The saved job is not the job shown here; another window or program "
+                            "changed it. Create the job again."
+                        )
                     accept_uncertain = bool(body.get("accept_uncertain_suitability", False))
                     state.archive_running = True
                     state.archive_stop.clear()
@@ -1348,16 +1365,32 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
-        def _save_and_preflight(self, job: dict[str, Any], output_root: Path) -> None:
-            job_path = Path(str(output_root) + ".job.json")
-            job_path.parent.mkdir(parents=True, exist_ok=True)
-            core.save(job_path, job)
+        def _save_and_preflight(
+            self, job: dict[str, Any], output_root: Path, before: _SavedJob
+        ) -> None:
+            job_path = before.path
             with state.lock:
+                if state.archive_running:
+                    raise ValueError("Wait for the running archive job to finish")
+                if _saved_job(output_root) != before:
+                    raise ValueError("The saved job changed meanwhile. Create the job again.")
+                if before.data is None or json.loads(before.data) != job:
+                    if before.data not in (None, state.written_jobs.get(job_path)):
+                        raise ValueError(
+                            f"{job_path} holds another job that this page did not write; choose "
+                            "another destination"
+                        )
+                    core.save(job_path, job)
+                    state.written_jobs[job_path] = job_path.read_bytes()
+                job_id = core.digest(job_path)
                 state.last_job_path = job_path
             plan = run_job(job_path, execute=False, log=lambda *_args, **_options: None)
             report = plan_report(job, plan, files=True)
             report["suitability"] = plan["suitability"]
+            if core.digest(job_path) != job_id:
+                raise ValueError("The saved job changed meanwhile. Create the job again.")
             report["job_path"] = str(job_path)
+            report["job_id"] = job_id
             self._send_json(HTTPStatus.OK, report)
 
         def _start_bench(self, body: dict[str, Any], *, upgrade: bool) -> None:

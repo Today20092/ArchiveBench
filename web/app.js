@@ -2338,6 +2338,13 @@ function renderProjectPlan(project) {
     <p class="note">Includes recognized supporting files. Estimates exclude container overhead. Unknown rates and unmeasured verification time are left open. Original removal always requires separate approval.</p>`;
 }
 
+// The real picture size of a copy: an option with fewer pixels keeps a clip that is small enough.
+function pictureSize({ action, footage, output_size: size }) {
+  if (action !== 'encode' || !size || !footage) return '';
+  const [from, to] = [`${footage.width}×${footage.height}`, size.join('×')];
+  return `<span class="note" style="display:block;margin-top:4px">${from === to ? `${to}, same size` : `${from} → ${to}`}</span>`;
+}
+
 // The saved job after its one-frame check: what it will do, and the button that runs it.
 function showPreflight(res) {
   state.archivePreflight = res;
@@ -2346,14 +2353,14 @@ function showPreflight(res) {
   const needSuitability = res.suitability?.status === 'acceptance-required';
   $('archive-suitability-box').hidden = !needSuitability;
   $('archive-run-btn').disabled = needSuitability;
-  $('archive-preflight-summary').textContent = `${res.summary?.encode?.files ?? 0} to encode, ${(res.summary?.keep ?? []).reduce((n, item) => n + item.files, 0)} kept as original. Nothing has been encoded yet.`;
+  $('archive-preflight-summary').textContent = `${res.summary?.encode?.files ?? 0} to encode, ${(res.summary?.keep ?? []).reduce((n, item) => n + item.files, 0)} kept as original. ArchiveBench tested one frame of each clip. No copy was made yet.`;
   $('archive-preflight-job').textContent = `Job saved at ${res.job_path}`;
   renderProjectPlan(res.summary?.project);
   $('archive-preflight-body').innerHTML = (res.files || [])
     .map(
       (f) => `<tr>
         <td class="wrap">${esc(f.relative)}</td>
-        <td><span class="chip ${f.action === 'encode' ? '' : 'warn'}">${f.action === 'encode' ? '' : '! '}${esc(f.action)}${f.exception === 'other-resolution' ? ', fewer pixels' : ''}</span></td>
+        <td><span class="chip ${f.action === 'encode' ? '' : 'warn'}">${f.action === 'encode' ? '' : '! '}${esc(f.action)}</span>${pictureSize(f)}</td>
         <td class="wrap">${esc(f.compatibility || (f.gaps || []).join('; '))}</td>
         <td class="num">${f.action === 'encode' ? esc(estimatedSize(f.estimates?.output_bytes)) : '—'}${f.estimates?.likely_small_saving ? '<br><span class="chip warn">Low savings</span>' : ''}</td>
         <td class="num">${f.estimates?.encode_seconds != null ? esc(fmtDur(f.estimates.encode_seconds)) : '—'}</td>
@@ -2401,6 +2408,7 @@ $('archive-run-btn').addEventListener('click', async () => {
   try {
     await apiPost('/api/archive/run', {
       job_path: state.archivePreflight.job_path,
+      job_id: state.archivePreflight.job_id,
       accept_uncertain_suitability: $('archive-accept-suitability').checked,
     });
     state.archiveRunning = true;
@@ -2412,6 +2420,7 @@ $('archive-run-btn').addEventListener('click', async () => {
     $('archive-log-box').textContent = '';
     $('archive-result').hidden = true;
   } catch (err) {
+    setStatus(err.message, true);
     showToast(err.message);
   }
 });

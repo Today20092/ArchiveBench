@@ -53,7 +53,11 @@ def project_defaults(root: Path) -> tuple[Path, list[tuple[Path, bool]]]:
 
 
 def chosen_job(
-    source: Path, output: Path, preview: dict[str, Any], presets: dict[str, dict[str, Any]]
+    source: Path,
+    output: Path,
+    preview: dict[str, Any],
+    presets: dict[str, dict[str, Any]],
+    replace_unused: bool = False,
 ) -> dict:
     """A job for exactly the files and choices that a contents preview showed."""
     main, files, others = job_parts(preview, presets)
@@ -61,6 +65,7 @@ def chosen_job(
         *(source, output, main, files, {}, others),
         choices=preview["choices"],
         identities={row["path"]: row.get("identity") for row in preview["files"]},
+        replace_unused=replace_unused,
     )
 
 
@@ -73,8 +78,12 @@ def selected_job(
     exceptions: list[dict] | None = None,
     choices: dict[str, Any] | None = None,
     identities: dict[str, str] | None = None,
+    replace_unused: bool = False,
 ) -> dict:
-    """A job for exactly these files. `identities` are the ones a preview showed, if any."""
+    """A job for exactly these files. `identities` are the ones a preview showed, if any.
+
+    `replace_unused` ignores the destination's saved job; the caller knows that it never ran.
+    """
     from .progressive import fast_source_fingerprint
 
     job = create_job(source, output, preset, exceptions)
@@ -99,4 +108,4 @@ def selected_job(
             [n for n, seen in job["source_identities"].items() if identities.get(n) != seen],
             "the preview",
         )
-    return resume_destination(job)
+    return job if replace_unused else resume_destination(job)
