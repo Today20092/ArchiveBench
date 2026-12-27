@@ -15,7 +15,8 @@ from typing import Any
 from . import core, evidence, programs
 from .archive import DetailedError
 from .discovery import validate_limits
-from .hardware import inventory
+from .formats import PIXEL_FORMATS
+from .hardware import inventory, probe_encode
 from .presets import resolve_settings
 from .progressive import fast_source_fingerprint
 
@@ -70,15 +71,96 @@ def _corrected(document: Row) -> Row:
     return document
 
 
-def _history(scope: str, as_of: datetime) -> list[Row]:
+def _history(scope: str, as_of: datetime, kind: str | None = "benchmark") -> list[Row]:
     documents = evidence.usable_documents(scope)
     return [
         _corrected(document)
         for document in documents
-        if document["kind"] == "benchmark"
+        if kind in (None, document["kind"])
         # A record can only be measured before its import, so this never shows a newer result.
         and datetime.fromisoformat(document["imported_at"]) <= as_of
     ]
+
+
+def _problems(documents: list[Row]) -> list[Row]:
+    """Standing problem reports that may be the encode's fault, each in its latest imported state."""
+    latest: dict[Any, Row] = {}
+    for document in documents:
+        for row in document["observations"]:
+            if not row["reference"].startswith("reports/"):
+                continue
+            key = row["event"] or (document["document"], row["reference"])
+            if key not in latest or row["facts"]["revision"] > latest[key]["facts"]["revision"]:
+                latest[key] = row
+    return [
+        row["facts"]
+        for row in latest.values()
+        if row["status"] == "problem"
+        and not row["facts"]["retracted"]
+        and row["facts"]["attribution"] not in ("already-in-source", "false-technical-flag")
+    ]
+
+
+def _warnings(setting: Row, reports: list[Row]) -> list[Row]:
+    """Reports on the same setting, or on the same encoder within two quality steps."""
+    found = []
+    for report in reports:
+        past = report["settings"] or {}
+        quality, wanted = past.get("quality"), setting["quality"]
+        if past.get("encoder") != setting["encoder"] or None in (quality, wanted):
+            continue
+        # shortcut: two steps is one fixed distance for every encoder's quality scale.
+        if abs(quality - wanted) > 2:
+            continue
+        defaults = {"effort": "balanced", "resolution": "original"}
+        differs = [
+            f"{name.replace('_', ' ')} was {value}"
+            for name in SETTING[1:]
+            if (value := past.get(name) or defaults.get(name)) != setting[name]
+            and not (name == "pixel_format" and "source" in (value, setting[name]))
+        ]
+        date = report["reported_at"]
+        warning = {
+            "match": "similar" if differs else "same",
+            "setting": {name: past.get(name) or defaults.get(name) for name in SETTING},
+            "differs": differs,
+            "reason": report["reason"],
+            "reported_on": date and date[:10],
+        }
+        if warning not in found:
+            found.append(warning)
+    return found
+
+
+def _excluded(
+    row: Row, clip: Row | None, ten_bit: bool, hardware: Row | None, purpose: str | None, seen: Row
+) -> list[str]:
+    """Why the person's filters leave this setting out; unknown never passes a filter."""
+    setting, reasons = row["setting"], []
+    pixel = setting["pixel_format"]
+    if pixel == "source":
+        pixel = clip and clip["pixel_format"]
+    if ten_bit:
+        if pixel not in PIXEL_FORMATS:
+            reasons.append("its bit depth is unknown")
+        elif not pixel.endswith("10le"):
+            reasons.append(f"writes {pixel}, which is not 10-bit")
+    if hardware is not None:
+        try:
+            probe = probe_encode(
+                hardware, setting["encoder"], setting["quality"], {**(clip or {}), "pix_fmt": pixel}
+            )
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError) as error:
+            probe = {"status": "unknown", "reason": str(error)}
+        if probe["status"] != "verified":
+            why = (probe.get("reason") or probe["status"]).strip().splitlines()[-1]
+            reasons.append(f"this computer did not encode it in a short test: {why}")
+    # A purpose belongs to past results; a saved setting without any has none to compare.
+    if purpose and row["observations"]:
+        found = {seen.get(item["document"]) or "unknown" for item in row["observations"]}
+        if purpose not in found:
+            reasons.append(f"its past results are for purpose {', '.join(sorted(found))}")
+    return reasons
 
 
 def _projects(documents: list[Row]) -> dict[str, tuple[int, bool]]:
@@ -143,6 +225,7 @@ def _trials(documents: list[Row]) -> list[Row]:
                         "machine": row["machine"],
                         "build": row["build"],
                         "rec709_policy": facts.get("rec709_policy"),
+                        "stale": row.get("stale"),
                     }
                 )
     return found
@@ -208,6 +291,9 @@ def _summary(
         weak.append(f"{unproven} project(s) do not record which footage they used")
     if nearest:
         weak.append("even the closest past section differs: " + "; ".join(nearest))
+    if stale := [why for row in trials if (why := row.get("stale"))]:
+        found = ", ".join(sorted({item for why in stale for item in why}))
+        weak.append(f"{len(stale)} result(s) are stale ({found})")
     if any(row["section"].get("source") == clip["source"] is not None for row in trials):
         weak.append("part of it is this same file, which was not validated on fresh sections here")
     return {
@@ -267,6 +353,9 @@ def suggest(
     as_of: str | None = None,
     ffmpeg: str = "ffmpeg",
     ffprobe: str = "ffprobe",
+    ten_bit: bool = False,
+    this_computer: bool = False,
+    purpose: str | None = None,
 ) -> Row:
     """Settings to test first, in order. The person's own saved setting always leads."""
     if goal not in ("smallest", "fastest"):
@@ -285,11 +374,12 @@ def suggest(
     if preset:
         command += ["--preset", str(preset)]
     try:
-        documents, history = _history(scope, asked), None
+        everything, history = _history(scope, asked, None), None
     except DetailedError as error:
         if error.details.get("cause") not in ("index_absent", "unknown_scope"):
             raise
-        documents, history = [], str(error)
+        everything, history = [], str(error)
+    documents = [document for document in everything if document["kind"] == "benchmark"]
     trials = _trials(documents)
     ranked, facts = [], None
     if trials:
@@ -304,6 +394,26 @@ def suggest(
         ranked.insert(0, {**first, "from": "your saved setting", "setting": own})
     if history is None and not any(row["observations"] for row in ranked):
         history = "Nothing eligible in this scope reached the floor."
+    reports = _problems(everything)
+    for row in ranked:
+        row["problem_reports"] = _warnings(row["setting"], reports)
+    filtered = []
+    if ranked and (ten_bit or this_computer or purpose):
+        if (ten_bit or this_computer) and facts is None:
+            facts = clip_facts(Path(clip), ffprobe)
+        hardware = inventory(ffmpeg, ffprobe) if this_computer else None
+        seen = {d["document"]: d["facts"].get("purpose") for d in documents}
+        kept = []
+        for row in ranked:
+            reasons = _excluded(row, facts, ten_bit, hardware, purpose, seen)
+            if reasons:
+                shown = {key: row[key] for key in ("setting", "from", "problem_reports")}
+                filtered.append({**shown, "reasons": reasons})
+            else:
+                kept.append(row)
+        ranked = kept
+        if preset and any(row["from"] == "your saved setting" for row in filtered):
+            del command[-2:]
     return {
         "scope": scope,
         "goal": goal,
@@ -313,6 +423,7 @@ def suggest(
         "note": "An order for fresh tests only. No setting here is qualified or approved.",
         "clip": facts,
         "suggestions": ranked,
+        "filtered_out": filtered,
         "first_test": command,
         "first_test_command": shlex.join(command),
     }

@@ -17,6 +17,7 @@ It exits with code 1, because one file of the fixture is missing on purpose.
 | `inventory.json` | The record described here. |
 | `relink.txt` | The same mapping as text, for a person. |
 | `companions/` | Copies of the extra files that were selected at export. |
+| `problem-reports.json` | Only when the archive holds [problem reports](problem-reports.md#recovery-folders) about these files. Not part of the inventory or its `binding`. Readers may ignore it. |
 | `checks.json` | Only after [`recovery health --record`](archive-health.md). Readers may ignore it. |
 | `archive.sha256`, `companions.sha256` | Only with [`--sha256-list`](#sha-256-lists). |
 

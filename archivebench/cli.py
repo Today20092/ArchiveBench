@@ -1455,6 +1455,15 @@ def add_suggest_parser(commands: Any) -> None:
     action.add_argument("--floor", type=float, default=93, help="Minimum VMAF (default 93)")
     action.add_argument("--preset", type=Path, help="Your own saved preset; it is listed first")
     action.add_argument("--as-of", help="Ignore evidence imported after this ISO time")
+    action.add_argument(
+        "--10-bit", dest="ten_bit", action="store_true", help="Only settings that write 10-bit"
+    )
+    action.add_argument(
+        "--this-computer",
+        action="store_true",
+        help="Only encoders that pass a short test encode here",
+    )
+    action.add_argument("--purpose", choices=PURPOSES, help="Only results for this purpose")
     action.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable")
     action.add_argument("--ffprobe", default="ffprobe", help="ffprobe executable")
 
@@ -1463,6 +1472,7 @@ def run_suggest(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
     from .suggest import suggest
 
     names = ("goal", "floor", "preset", "as_of", "ffmpeg", "ffprobe")
+    names += ("ten_bit", "this_computer", "purpose")
     emit(suggest(args.clip, args.scope, **{name: getattr(args, name) for name in names}))
 
 
