@@ -168,6 +168,8 @@ def benchmark_fixed(config: dict[str, Any], output: Path) -> dict[str, Any]:
                 if result["identity"] not in (None, identity):
                     raise ValueError("Source/toolchain changed; use a new output folder")
                 result.update(identity=identity, tools=versions, environment=environment)
+                if aliases := core.source_aliases(sources):
+                    result["source_aliases"] = aliases
                 for trial in result["trials"]:
                     if (
                         not Path(trial["output"]).is_file()

@@ -4,9 +4,11 @@ import sys
 
 import pytest
 
+from archivebench import core, fixed, hardware, progressive
 from archivebench.cli import main
 from archivebench.optimization import analyze, describe, load_preferences
 from archivebench.progressive import build_preset_pack
+from archivebench.report import public_result
 
 GIB = 2**30
 
@@ -161,6 +163,74 @@ def test_old_target_runs_keep_their_default_floor():
 
 def uncertainty(result):
     return explore(result)["storage"]["frontier"][1]["uncertainty"]
+
+
+@pytest.mark.parametrize("strategy", ["fixed", "tune", "progressive"])
+@pytest.mark.parametrize("copies", [True, False])
+def test_source_copies_share_one_statistical_unit(tmp_path, monkeypatch, strategy, copies):
+    samples = []
+    for i in range(6):
+        path = tmp_path / f"private-copy-{i}"
+        path.write_bytes(b"same footage" if copies else bytes([i]))
+        samples.append({"path": str(path), "start": 0, "seconds": 1})
+    config = dict(
+        version=1,
+        strategy=strategy,
+        mode="quick",
+        profile="compact",
+        pixel_format="source",
+        budget_minutes=1,
+        encoders=["libx264"],
+        samples=samples,
+    )
+    plan = tmp_path / "config.json"
+    core.save(plan, config)
+    for module in (hardware, fixed, progressive):
+        monkeypatch.setattr(module, "inventory", lambda *a: {})
+        monkeypatch.setattr(module, "availability", lambda *a, **kw: {"checks": []})
+    monkeypatch.setattr(progressive, "detect_scoring_backends", lambda *a: {})
+    monkeypatch.setattr(core, "toolchain", lambda *a: {})
+    monkeypatch.setattr(core, "machine", lambda *a: {})
+    monkeypatch.setattr(core, "run", lambda *a: "")
+
+    def stop_before_encoding(*args):
+        raise InterruptedError("fixture checkpoint")
+
+    monkeypatch.setattr(core, "inspect_source", stop_before_encoding)
+    with pytest.raises(InterruptedError, match="fixture checkpoint"):
+        core.benchmark(plan, tmp_path / "run")
+    result = json.loads((tmp_path / "run" / "results.json").read_text(encoding="utf-8"))
+    if copies:
+        assert result["source_aliases"] == {f"source-{i}": "source-1" for i in range(2, 7)}
+    else:
+        assert "source_aliases" not in result
+    measurements = run((95, 96), seconds=(1,) * 6)
+    result.update(samples=measurements["samples"], trials=measurements["trials"])
+    public = public_result(result)
+    assert "private-copy" not in json.dumps(public)
+    assert "source_fingerprints" not in public
+    for evidence in (result, public):
+        paired = uncertainty(evidence)
+        assert paired["sources"] == (1 if copies else 6)
+        assert ("weakest_vmaf" not in paired) == copies
+        assert explore(evidence)["options"][0]["coverage"] == 6
+        assert len({s["source_id"] for s in evidence["samples"]}) == 6
+
+
+def test_legacy_fingerprints_group_copies_and_repeated_sections_in_any_trial_order():
+    result = run((95, 96), seconds=(1, 2, 3, 4, 5, 6, 7, 8, 9))
+    result["samples"][-1]["source_id"] = "source-2"
+    assert uncertainty(result)["sources"] == 8
+    result["source_fingerprints"] = {f"path-{i}": fp for i, fp in enumerate("abacdebf")}
+    paired = uncertainty(result)
+    assert paired["sources"] == 6
+    assert paired["weakest_vmaf"]["ci95"] == [1, 1]
+    # Group a contributes 60 / (1 + 3), group b contributes 90 / (2 + 7 + 9).
+    assert paired["hours_per_source_hour"]["ci95"] == [30 / 8, 15]
+    result["samples"].reverse()
+    result["trials"].reverse()
+    assert uncertainty(result) == paired
+    assert "source_aliases" not in result
 
 
 def test_paired_median_uses_independent_sources_and_duration_rates():

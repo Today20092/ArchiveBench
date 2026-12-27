@@ -1944,6 +1944,8 @@ def run_progressive(
                 environment=environment,
                 source_fingerprints={**prior_sources, **source_fps},
             )
+            if aliases := core.source_aliases(result["source_fingerprints"]):
+                result["source_aliases"] = aliases
             if depth_name not in result.setdefault("depth_history", []):
                 result["depth_history"].append(depth_name)
 

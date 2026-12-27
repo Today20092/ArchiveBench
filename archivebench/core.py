@@ -41,6 +41,20 @@ def fingerprint(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def source_aliases(fingerprints: dict[str, str]) -> dict[str, str]:
+    """Group matching content for statistics only, in the runners' source ID order."""
+    first: dict[str, str] = {}
+    aliases = {}
+    for index, value in enumerate(fingerprints.values(), 1):
+        if not isinstance(value, str) or not value:
+            continue
+        source = f"source-{index}"
+        original = first.setdefault(value, source)
+        if original != source:
+            aliases[source] = original
+    return aliases
+
+
 @contextmanager
 def locked(root: Path) -> Generator[None]:
     """Hold `root/.lock` as the folder's single writer; raises FileExistsError if another run holds it."""
@@ -766,6 +780,8 @@ def _benchmark(config: dict[str, Any], output: Path) -> dict[str, Any]:
     )
     if result["identity"] != identity:
         raise ValueError("Config, source content or toolchain changed. Use another output folder")
+    if aliases := source_aliases(source_hashes):
+        result["source_aliases"] = aliases
     for trial in result["trials"] + result["screening"]:
         if not Path(trial["output"]).is_file() or digest(Path(trial["output"])) != trial["sha256"]:
             raise ValueError("Cached output missing/modified; use a new output folder")

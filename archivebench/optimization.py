@@ -137,14 +137,16 @@ def _eligible(rows: list[Row], floor: float) -> list[Row]:
     return sorted(eligible, key=_key)
 
 
-def _source_rates(row: Row, samples: Row) -> dict[str, tuple[float, float, float]]:
+def _source_rates(
+    row: Row, samples: Row, aliases: dict[str, str]
+) -> dict[str, tuple[float, float, float]]:
     """One observation per source, on the same complete tuning sections for each setting."""
     groups: dict[str, list[Row]] = {}
     for trial in row["trials"]:
         source = samples[trial["sample"]].get("source_id")
         if not isinstance(source, str) or not source:
             return {}
-        groups.setdefault(source, []).append(trial)
+        groups.setdefault(aliases.get(source, source), []).append(trial)
     rates = {}
     for source, trials in groups.items():
         seconds = sum(samples[t["sample"]]["seconds"] for t in trials)
@@ -465,6 +467,7 @@ def analyze(
     max_minutes_per_gib: float | None = None,
 ) -> Row:
     """Rebuild both domains from canonical trials, never a saved pack or recommendation."""
+    from .core import source_aliases
     from .progressive import aggregate_configs
 
     preferences = {
@@ -483,6 +486,7 @@ def analyze(
     if size_limit is not None and not (_finite(size_limit) and size_limit > 0):
         raise ValueError("Invalid run GiB per source hour limit")
     winner = result.get("discovery", {}).get("winner")
+    aliases = result.get("source_aliases") or source_aliases(result.get("source_fingerprints", {}))
     samples = {
         s["id"]: s for s in result.get("samples", []) if s.get("stage", "tuning") == "tuning"
     }
@@ -513,7 +517,7 @@ def analyze(
                 and all(r[k] == winner.get(k) for k in ("encoder", "effort", "quality"))
             ]
         for row in eligible:
-            row["_sources"] = _source_rates(row, samples)
+            row["_sources"] = _source_rates(row, samples, aliases)
             row["timing_noise"] = _timing_noise(row)
             row["hours_per_source_hour"] = row["encode_seconds_per_second"]
             row["gib_per_source_hour"] = row["bytes"] * 3600 / row["sample_seconds"] / _GIB
