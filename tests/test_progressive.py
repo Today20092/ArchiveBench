@@ -12,6 +12,7 @@ from archivebench import progressive
 from archivebench.archive import archive
 from archivebench.calibration import apply_quality_floor
 from archivebench.cli import main
+from archivebench.core import reference_sha, sample_reference
 from archivebench.encoders import available_efforts, is_hardware_encoder, options
 from archivebench.presets import resolve_settings
 from archivebench.progressive import (
@@ -741,6 +742,27 @@ def test_cli_next_depth_preserves_lanes_and_explicit_choices(tmp_path, monkeypat
 def test_thorough_resume_rechecks_each_target(tmp_path, monkeypatch, synthetic_thorough):
     config = synthetic_thorough
     attempts = []
+    reads = []
+    digest = progressive.core.digest
+
+    def track_read(path):
+        if path.name == "reference.mkv":
+            reads.append(path.parent.name)
+        return digest(path)
+
+    def prepare(directory, source, start, video, ffmpeg, timeout):
+        fmt = dict(index=0, width=32, height=32, pix_fmt="yuv420p")
+        return sample_reference(directory, source, start, {**video, **fmt}, ffmpeg, timeout)
+
+    def encode_reference(args, _timeout):
+        assert Path(args[-1]).name == "reference.partial.mkv"
+        Path(args[-1]).write_bytes(b"fixture")
+
+    monkeypatch.setattr(progressive.core, "run", encode_reference)
+    monkeypatch.setattr("archivebench.scoring.x264_lossless_pix_fmts", lambda _: set())
+    monkeypatch.setattr(progressive.core, "digest", track_read)
+    monkeypatch.setattr(progressive.core, "sample_reference", prepare)
+    monkeypatch.setattr(progressive.core, "reference_sha", reference_sha)
 
     def measure(result, stage, sample_id, variant, encoder, quality, **kw):
         if stage == "validation":
@@ -775,6 +797,11 @@ def test_thorough_resume_rechecks_each_target(tmp_path, monkeypatch, synthetic_t
     assert len(attempts) == 2
     assert resumed["validation_shortlist"][0]["evidence_status"] == "incomplete"
     assert not any(s["met_tier"] for s in resumed["preset_pack"]["slots"])
+    assert reads == ["sample-1", "validation-1"] * 2
+    reference = output / "sample-1" / "reference.mkv"
+    reference.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Cached reference"):
+        run_progressive(config, output, cache_dir=tmp_path)
 
 
 @pytest.mark.parametrize(
