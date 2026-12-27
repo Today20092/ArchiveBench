@@ -6,3 +6,5 @@ import os
 _ffmpeg = os.path.expanduser("~/.local/share/archivebench/ffmpeg/bin")
 if os.path.isdir(_ffmpeg):
     os.environ["PATH"] = _ffmpeg + os.pathsep + os.environ.get("PATH", os.defpath)
+
+from . import children as children  # noqa: E402 - first, so every later start of FFmpeg uses it.

@@ -48,7 +48,7 @@ The summary is a snapshot of recorded verification, settings and historical pres
 Reopening it does not recheck changed files or validate the preset on a new project. Use
 `archivebench job inspect project-job.json` to inspect the saved job before restarting it;
 execution retains its existing identity and verification checks. Completed verified files can
-be reused, while an interrupted file restarts from the beginning.
+be reused, while an [interrupted file](#after-an-interruption) usually restarts from the beginning.
 
 ```powershell
 archivebench job create project-job.json --source footage --output archive-output --preset accepted-preset.json --container mov --timecode preserve --data preserve --audio copy
@@ -113,6 +113,16 @@ Run `archivebench --json job inspect project-job.json --files`. Use `summary.pro
 - **Today.** The scan counts selected originals (including those to keep), unselected video and recognized assets under the source root. Examples include project files, audio, LUTs and sidecars. It skips proxies, archive folders and hidden items. It does not find every dependency or copy these files. Check scan errors and external assets separately.
 - **During encoding.** Allow room for originals and outputs together. Compare scratch and available bytes. Scratch uses source sizes and can underestimate peak use. Historical video rates project video size and encode time. The plan adds retained audio, subtitles, attachments and camera data using available rates, AAC targets or attachment sizes. Container overhead is extra. Missing rates or verification timings mean unknown, never zero.
 - **After cleanup.** Potential savings assume outputs below the minimum saving will be discarded. Hard links can make savings uncertain. Only completed deletions contribute to `actual_reclaimed_bytes`. A smaller verified copy still takes extra space while you keep both files.
+
+## After an interruption
+
+Run the same job or command again. Finished files are checked and skipped. The file that was being encoded starts again from the beginning, unless its encode was already verified:
+
+- **A verified encode is used again.** ArchiveBench records its hash before it moves the file into place. A restart accepts the file only if it still has that hash, and checks its streams, duration and frames again.
+- **Any other file in that place is refused.** The run stops, names the file and changes nothing. Move the file elsewhere and run again. This covers a file that appears while ArchiveBench encodes, a `.partial` file that no record explains, and an output that an older version finished but had not recorded a hash for, because nothing proves which file it is.
+- **FFmpeg stops with ArchiveBench** on Windows and Linux, also when ArchiveBench is killed. A restart also deletes its own unfinished `.partial` file before it encodes. Windows refuses this while a program has the file open; the run then stops and says so.
+
+An FFmpeg can still run on after a kill in three cases: on macOS, when Windows refuses the job object that ties the two together, and on Linux when `ffmpeg` is a wrapper script that starts the real program without `exec`. The checks above still protect the archive. Short read-only FFmpeg queries are not tied to ArchiveBench; they write no file and have time limits of 5 to 30 seconds.
 
 ## How files are hashed
 

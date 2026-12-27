@@ -8,6 +8,8 @@ from queue import Empty, Queue
 from threading import Thread
 from collections.abc import Callable
 
+from .children import start
+
 
 def encode_progress(
     args: list[str],
@@ -21,7 +23,7 @@ def encode_progress(
 ) -> None:
     started = time.monotonic()
     with tempfile.TemporaryFile(mode="w+b") as errors:
-        process = subprocess.Popen(
+        process = start(
             [args[0], "-progress", "pipe:1", "-nostats", *args[1:]],
             stdout=subprocess.PIPE,
             stderr=errors,
