@@ -26,6 +26,8 @@ Run only the ones that answer the user's question. Add `--json`. None of them ch
 - `defects SOURCE ENCODE --start S --seconds D`: what the source already had and what the encode added.
 - `look SOURCE ENCODE [--lut FILE]`: difference under one LUT and fixed stress steps. Answer its `questions` from the user, never from a camera tag.
 
+To hand a plan to another agent, use `explain job JOB.json` or `explain contents FOLDER`. Add `--full-paths` only when the user wants names in it. It approves and starts nothing.
+
 After archiving, record what the user saw with `problem add`. It grants no acceptance or deletion. `job inspect` reports `summary.timing`; report `unknown` as unknown. Add `--sha256-list` to `recovery export` when another tool must check the copy. `evidence forget` removes one client from the private history and `evidence correct` records a correction; use them only when the user asks.
 
 ## Job execution
