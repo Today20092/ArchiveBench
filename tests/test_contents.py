@@ -73,6 +73,7 @@ def test_extra_copy_adds_space_and_replacement_is_only_potential(wedding, tmp_pa
         "projected_project_bytes": 660 * GB,
         "peak_bytes": 660 * GB,
         "actual_reclaimed_bytes": 0,
+        "not_applicable_because": None,
     }
     replacement = storage["replacement"]
     assert replacement["projected_project_bytes"] == 160 * GB
@@ -92,7 +93,7 @@ def test_unknown_copy_size_is_never_estimated(wedding):
     assert storage["extra_copy"]["projected_project_bytes"] is None
     assert storage["extra_copy"]["actual_reclaimed_bytes"] == 0
     assert storage["replacement"]["potential_savings_bytes"] is None
-    assert "--copy-gb" in storage["replacement"]["unknown_because"]
+    assert "--copy-gb" in storage["replacement"]["unavailable_because"]
 
 
 def test_other_drive_keeps_the_copy_and_offline_drive_stays_unknown(wedding, tmp_path, monkeypatch):
@@ -134,7 +135,7 @@ def test_render_only_folder_has_nothing_to_replace(project):
     assert groups(report) == {"Exports/Film_master.mov": "finished_exports"}
     replacement = report["storage"]["replacement"]
     assert replacement["potential_savings_bytes"] is None
-    assert "No video files" in replacement["unknown_because"]
+    assert "No video files" in replacement["unavailable_because"]
     chosen = preview_contents(project.root, copy_gb=2, copy_of=["finished_exports"])
     assert chosen["storage"]["replacement"]["potential_savings_bytes"] == 8 * GB
 
@@ -212,7 +213,7 @@ def test_inaccessible_path_makes_totals_unknown(wedding, monkeypatch):
     assert report["storage"]["extra_copy"]["projected_project_bytes"] is None
     assert report["storage"]["replacement"]["potential_savings_bytes"] is None
     text = contents_text(report)
-    assert "INCOMPLETE" in text and "at least 510.00 GB" in text
+    assert "INCOMPLETE" in text and "510.00 GB in 3 files seen during the scan" in text
 
 
 def test_links_are_not_followed(wedding, monkeypatch):
@@ -240,7 +241,7 @@ def test_hard_link_counts_once_and_promises_no_saving(project):
     report = preview_contents(project.root, copy_gb=1e-9)
     assert report["project_bytes"] == 5 and report["groups"]["camera_clips"]["files"] == 2
     assert report["files"][1]["same_data_as"] == "A/C0001.MP4"
-    assert "share data" in report["storage"]["replacement"]["unknown_because"]
+    assert "share data" in report["storage"]["replacement"]["unavailable_because"]
 
 
 def test_empty_changing_and_vanishing_files_do_not_crash(project, monkeypatch):
@@ -257,8 +258,8 @@ def test_empty_changing_and_vanishing_files_do_not_crash(project, monkeypatch):
     report = preview_contents(project.root)
     assert groups(report)["empty.mp4"] == "unknown"
     assert [(p["path"], p["problem"]) for p in report["problems"]] == [
+        ("C0002.MP4", "unreadable"),
         ("C0001.MP4", "changed"),
-        ("C0002.MP4", "changed"),
     ]
     assert report["project_bytes"] is None
 
@@ -283,7 +284,7 @@ def test_playback_claims_need_a_device_and_evidence(wedding):
         preview_contents(wedding.root, device="TV", playback_checks=["hevc=plays"])
 
 
-@pytest.mark.parametrize("size", [0, -1, float("nan"), float("inf")])
+@pytest.mark.parametrize("size", [0, -1, float("nan"), float("inf"), 1e308, 1e-12])
 def test_copy_size_must_be_real(wedding, size):
     with pytest.raises(ValueError, match="--copy-gb"):
         preview_contents(wedding.root, copy_gb=size)
@@ -364,3 +365,121 @@ def test_shorten_keeps_the_full_report_intact(wedding):
     report = preview_contents(wedding.root)
     shorten(report)
     assert len(report["files"]) == 3
+
+
+@pytest.mark.parametrize("problem", ["empty", "unreadable", "earlier archive"])
+def test_proxy_needs_a_usable_full_size_clip(project, problem):
+    project.add("Proxy/C0001.mov", 5)
+    folder = "Archive" if problem == "earlier archive" else "Footage"
+    if problem == "earlier archive":
+        project.add("Archive/archive-manifest.json")
+    info = RuntimeError("invalid data") if problem == "unreadable" else video(CAMERA)
+    project.add(f"{folder}/C0001.MP4", 0 if problem == "empty" else 9, info)
+    report = preview_contents(project.root)
+    assert groups(report)["Proxy/C0001.mov"] == "unknown"
+    assert "Proxy/C0001.mov" in [row["path"] for row in report["review"]]
+
+
+@pytest.mark.parametrize(
+    "info",
+    [
+        {"streams": [{"codec_type": "audio", "codec_name": "aac"}], "format": CAMERA},
+        RuntimeError("invalid data"),
+    ],
+)
+def test_file_without_usable_video_is_never_copied(project, info):
+    project.add("DCIM/C0001.MP4", 5, info)
+    report = preview_contents(project.root, copy_gb=1e-9)
+    [row] = report["files"]
+    assert (row["group"], row["review"], row["in_copy"]) == ("unknown", "ambiguous", False)
+    assert report["storage"]["replacement"]["potential_savings_bytes"] is None
+
+
+@pytest.mark.parametrize("change", ["online_only", "link", "linked folder"])
+def test_file_is_checked_again_just_before_opening(project, monkeypatch, change):
+    project.add("A.MP4", 5)
+    later = project.add("Z/C0002.MP4", 5)
+    changed, opened = [], []
+    current = Path.lstat
+
+    def lstat(path):
+        entry = current(path)
+        if changed and change == "online_only" and path == later:
+            return SimpleNamespace(**{**vars(entry), "st_file_attributes": 0x400000})
+        return entry
+
+    def is_junction(path):
+        target = {"link": later, "linked folder": later.parent}.get(change)
+        return bool(changed) and path == target
+
+    def probe(path, ffprobe):
+        opened.append(path.name)
+        changed.append(True)
+        return video(CAMERA)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(Path, "is_junction", is_junction)
+    monkeypatch.setattr(contents, "probe", probe)
+    report = preview_contents(project.root)
+    assert opened == ["A.MP4"]
+    [problem] = report["problems"]
+    expected = "online_only" if change == "online_only" else "link"
+    assert (problem["path"], problem["problem"]) == ("Z/C0002.MP4", expected)
+    assert report["project_bytes"] is None and groups(report)["Z/C0002.MP4"] == "unknown"
+
+
+def test_link_added_during_the_scan_blocks_the_saving(project, tmp_path, monkeypatch):
+    clip = project.add("C0001.MP4", 5)
+
+    def probe(path, ffprobe):
+        (tmp_path / "outside.mp4").hardlink_to(clip)
+        return video(CAMERA)
+
+    monkeypatch.setattr(contents, "probe", probe)
+    replacement = preview_contents(project.root, copy_gb=1e-9)["storage"]["replacement"]
+    assert replacement["potential_savings_bytes"] is None
+    assert "share data" in replacement["unavailable_because"]
+
+
+@pytest.mark.parametrize("size", [451, 500, 600])
+def test_copy_that_saves_too_little_is_no_replacement(wedding, size):
+    report = preview_contents(wedding.root, copy_gb=size, destination=wedding.root)
+    storage = report["storage"]
+    replacement = storage["replacement"]
+    assert replacement["potential_savings_bytes"] is None
+    assert replacement["projected_project_bytes"] is None
+    assert "less than 10%" in replacement["unavailable_because"]
+    assert storage["drives"][0]["available_after_replacement_bytes"] is None
+    assert storage["extra_copy"]["projected_project_bytes"] == (510 + size) * GB
+    enough = preview_contents(wedding.root, copy_gb=449)["storage"]["replacement"]
+    assert enough["potential_savings_bytes"] == 51 * GB
+
+
+@pytest.mark.parametrize("chosen", [True, False])
+def test_copy_size_changes_nothing_when_no_file_can_be_copied(project, chosen):
+    project.add("notes.txt", 10 * GB)
+    report = preview_contents(
+        project.root, copy_gb=150, destination=project.root if chosen else None
+    )
+    storage = report["storage"]
+    extra = storage["extra_copy"]
+    assert extra["projected_project_bytes"] == extra["peak_bytes"] == 10 * GB
+    assert "No video files" in extra["not_applicable_because"]
+    assert storage["output_bytes"] is None
+    assert storage["replacement"]["peak_bytes"] == 10 * GB
+    assert storage["replacement"]["potential_savings_bytes"] is None
+    assert storage["drives"][0]["available_after_copy_bytes"] == 200 * GB
+    text = contents_text(report)
+    assert "Not applicable: No video files" in text and "150.00 GB" not in text
+
+
+def test_vanished_files_are_not_a_minimum(project, monkeypatch):
+    clip = project.add("C0001.MP4", 5 * GB)
+
+    def probe(path, ffprobe):
+        clip.unlink()
+        return video(CAMERA)
+
+    monkeypatch.setattr(contents, "probe", probe)
+    text = contents_text(preview_contents(project.root))
+    assert "5.00 GB in 1 files seen during the scan" in text and "at least" not in text

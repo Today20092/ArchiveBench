@@ -34,6 +34,8 @@ EXTENSIONS = {".mov", ".mp4", ".mkv", ".mxf", ".avi", ".mts", ".m2ts", ".webm", 
 
 
 MANIFEST = "archive-manifest.json"
+# An archive that saves a smaller share than this is not worth replacing its original.
+MINIMUM_SAVING = 0.1
 
 
 def read_manifest(output_root: Path) -> dict[str, Any] | None:
@@ -134,8 +136,8 @@ def validate_settings(settings: dict[str, Any]) -> None:
         "yuv420p" if settings["pixel_format"] == "source" else settings["pixel_format"],
         effort=settings.get("effort", "balanced"),
     )
-    if not 0.1 <= float(settings.get("minimum_saving", 0.1)) < 1:
-        raise ValueError("Minimum saving must be at least 10%")
+    if not MINIMUM_SAVING <= float(settings.get("minimum_saving", MINIMUM_SAVING)) < 1:
+        raise ValueError(f"Minimum saving must be at least {MINIMUM_SAVING:.0%}")
 
 
 def retained_audio(info: dict[str, Any], policy: dict[str, Any]) -> list[dict[str, Any]]:
@@ -630,7 +632,7 @@ def archive(
                 record["output_bytes"] = output.stat().st_size
                 record["output_hash"] = digest(output)
                 record["status"] = "verified"
-                if record["saving"] < settings.get("minimum_saving", 0.1):
+                if record["saving"] < settings.get("minimum_saving", MINIMUM_SAVING):
                     output.unlink()
                     record["status"] = "not_worth_encoding"
                     record["output_hash"] = ""
@@ -686,7 +688,7 @@ def _legacy_replacements(
             ):
                 raise ValueError("Source/output changed or path mismatch; cleanup refused")
             if 1 - output.stat().st_size / source.stat().st_size < settings.get(
-                "minimum_saving", 0.1
+                "minimum_saving", MINIMUM_SAVING
             ):
                 raise ValueError("Insufficient actual savings")
             verify_archive(output, source, settings, ffmpeg, ffprobe)

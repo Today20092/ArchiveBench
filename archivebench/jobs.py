@@ -16,6 +16,7 @@ from typing import Any
 from .advisories import clip_summary, collect_advisories
 from .archive import (
     CROP_LOST,
+    MINIMUM_SAVING,
     archive,
     candidates,
     encode_command,
@@ -225,7 +226,7 @@ def validate_job(job: dict[str, Any]) -> None:
                     ("effort", "balanced"),
                     ("pixel_format", None),
                     ("resolution", "original"),
-                    ("minimum_saving", 0.1),
+                    ("minimum_saving", MINIMUM_SAVING),
                     ("container", "mkv"),
                     ("data_mode", "reject"),
                     ("timecode_mode", "reject"),

@@ -17,7 +17,7 @@ The command runs ffprobe on each video it can open, so a large project takes a w
 Files are sorted into camera clips, finished exports, proxies, audio, subtitles, project files, LUTs and unknown. Add `--files` to list every file with its size, group and reason.
 
 - A video gets a group when the file records its camera or editing program, or when two name or folder signs agree. One weak sign, or signs that disagree, puts it in **Review these yourself**.
-- A file in a `Proxy` folder counts as a proxy only when a clip with the same name exists outside it. Otherwise it may be your only copy.
+- A file in a `Proxy` folder counts as a proxy only when ffprobe can read a clip with the same name outside it. Otherwise it may be your only copy.
 - Files inside an earlier ArchiveBench run or archive folder are counted, but stay unknown.
 - A group, or the lack of one, never means that a file is unused or unwanted.
 
@@ -32,13 +32,15 @@ For 500 GB of camera clips, a 10 GB film and a 150 GB copy:
 | Keep everything and add the copy | 660 GB | 660 GB | 0 |
 | Replace the originals later | 160 GB | 660 GB | 350 GB possible, 0 until cleanup |
 
+The preview shows no saving when the copy would save less than 10%, because the [archive runner](archiving.md) then keeps the original. If no file can be copied, `--copy-gb` changes nothing.
+
 Replacing originals needs verified copies, [replacement acceptance](editor-acceptance.md) and a separate approval of the exact deletion list.
 
 Free space is shown for the project's drive and the drive that holds `--destination`. That folder must exist. If the drive is offline, its free space is `unknown`. Sizes are file sizes, not disk allocation.
 
 ## Incomplete results
 
-The total becomes `unknown`, with an "at least" figure, when the preview:
+The total becomes `unknown`, and the output shows only what was "seen during the scan", when the preview:
 
 - cannot read a file or folder
 - finds a link or junction, which it does not follow
@@ -46,7 +48,9 @@ The total becomes `unknown`, with an "at least" figure, when the preview:
 - sees a file change during the scan
 - is stopped with Ctrl+C; it prints what it saw and exits with code 130
 
-A video that ffprobe cannot read still counts in the total.
+A video that ffprobe cannot read still counts in the total, but it goes to the review list and is never part of the copy.
+
+If you set FFmpeg's own `FFREPORT` variable, ffprobe writes the log file you asked for.
 
 ## Playback
 

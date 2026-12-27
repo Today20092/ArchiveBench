@@ -4,6 +4,7 @@ Groups are suggestions. Nothing here selects, encodes, approves or deletes a fil
 """
 
 import math
+import os
 import re
 import shutil
 import stat
@@ -12,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .archive import EXTENSIONS, safe
+from .archive import EXTENSIONS, MINIMUM_SAVING, safe
 from .core import primary, probe
 
 GROUPS = {
@@ -62,6 +63,23 @@ def _is_link(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
 
+def _look(path: Path, root: Path) -> tuple[os.stat_result | None, tuple[str, str] | None]:
+    """The entry of a regular local file inside `root`, or the problem that stops its use."""
+    try:
+        entry = path.lstat()
+        if stat.S_ISLNK(entry.st_mode) or any(
+            _is_link(part) for part in (path, *path.parents) if part.is_relative_to(root)
+        ):
+            return None, ("link", "Linked file or folder; not followed or counted")
+    except OSError as error:
+        return None, ("unreadable", error.strerror or str(error))
+    if not stat.S_ISREG(entry.st_mode):
+        return None, ("not_a_file", "Special file; not counted")
+    if getattr(entry, "st_file_attributes", 0) & ONLINE_ONLY:
+        return None, ("online_only", "Stored online, not on this drive; not opened")
+    return entry, None
+
+
 def _scan(root: Path, rows: list[dict], problems: list[dict]) -> None:
     """Append every regular file under `root` to `rows`, and everything not counted to `problems`."""
 
@@ -85,18 +103,10 @@ def _scan(root: Path, rows: list[dict], problems: list[dict]) -> None:
         directories.sort()
         for name in sorted(files):
             path = folder / name
-            try:
-                entry = path.lstat()
-            except OSError as error:
-                problem(path, "unreadable", error.strerror or str(error))
-                continue
-            if _is_link(path):
-                problem(path, "link", "Linked file; not followed or counted")
-            elif not stat.S_ISREG(entry.st_mode):
-                problem(path, "not_a_file", "Special file; not counted")
-            elif getattr(entry, "st_file_attributes", 0) & ONLINE_ONLY:
-                problem(path, "online_only", "Stored online, not on this drive; not opened")
-            else:
+            entry, trouble = _look(path, root)
+            if trouble:
+                problem(path, *trouble)
+            elif entry:
                 relative = path.relative_to(root).as_posix()
                 first = seen.setdefault((entry.st_dev, entry.st_ino), relative)
                 rows.append(
@@ -123,12 +133,12 @@ def _tags(info: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def _is_proxy_of(path: Path, videos: list[Path]) -> bool:
-    """A full-size clip with the same name exists outside any proxy folder."""
+def _is_proxy_of(path: Path, usable: list[Path]) -> bool:
+    """A readable full-size clip with the same name exists outside any proxy folder."""
     stem = re.sub(r"[ _.-]?proxy$|S\d\d$", "", path.stem, flags=re.IGNORECASE).casefold()
     return any(
         other.stem.casefold() in (stem, path.stem.casefold()) and not _in_proxies(other)
-        for other in videos
+        for other in usable
     )
 
 
@@ -136,14 +146,17 @@ def _in_proxies(path: Path) -> bool:
     return any(part.casefold() in ("proxy", "proxies") for part in path.parts[:-1])
 
 
-def _video_group(path: Path, info: dict[str, Any] | None, videos: list[Path]) -> tuple[str, str]:
+def _video_group(path: Path, info: dict[str, Any], usable: list[Path]) -> tuple[str, str]:
     """Suggested group and reason. One recorded fact or two agreeing name hints; else unknown."""
     if _in_proxies(path):
-        if _is_proxy_of(path, videos):
-            return "proxies", "In a proxy folder and named after a clip outside it"
-        return "unknown", "In a proxy folder, but no matching full-size clip was found"
+        if _is_proxy_of(path, usable):
+            return "proxies", "In a proxy folder and named after a readable clip outside it"
+        return (
+            "unknown",
+            "In a proxy folder, but no readable full-size clip with its name was found",
+        )
     folders = {part.casefold() for part in path.parts[:-1]}
-    camera, export, written_by = [], [], ""
+    camera, export = [], []
     if CAMERA_NAME.fullmatch(path.stem):
         camera.append("camera-style file name")
     if folders & CAMERA_FOLDERS:
@@ -153,18 +166,17 @@ def _video_group(path: Path, info: dict[str, Any] | None, videos: list[Path]) ->
     if EXPORT_NAME.search(path.stem):
         export.append("export-style file name")
     recorded_camera = recorded_export = False
-    if info:
-        tags = _tags(info)
-        written_by = " ".join(
-            tags.get(key, "") for key in ("encoder", "software", "com.apple.quicktime.software")
-        ).lower()
-        data = {s.get("codec_tag_string", "").lower() for s in info["streams"]}
-        if CAMERA_TAGS & tags.keys() or data & CAMERA_DATA:
-            recorded_camera = True
-            camera.append("camera details recorded in the file")
-        if editor := next((name for name in EDITORS if name.lower() in written_by), None):
-            recorded_export = True
-            export.append(f"written by {editor}")
+    tags = _tags(info)
+    written_by = " ".join(
+        tags.get(key, "") for key in ("encoder", "software", "com.apple.quicktime.software")
+    ).lower()
+    data = {s.get("codec_tag_string", "").lower() for s in info["streams"]}
+    if CAMERA_TAGS & tags.keys() or data & CAMERA_DATA:
+        recorded_camera = True
+        camera.append("camera details recorded in the file")
+    if editor := next((name for name in EDITORS if name.lower() in written_by), None):
+        recorded_export = True
+        export.append(f"written by {editor}")
     if camera and export:
         return "unknown", "Mixed signs: " + ", ".join(camera + export)
     if camera and any(name in written_by for name in CONVERTERS):
@@ -178,8 +190,43 @@ def _video_group(path: Path, info: dict[str, Any] | None, videos: list[Path]) ->
     return "unknown", "Video with no sign of its role"
 
 
-def _classify(root: Path, rows: list[dict], ffprobe: str) -> None:
-    videos = [Path(row["path"]) for row in rows if Path(row["path"]).suffix.lower() in EXTENSIONS]
+def _read_video(
+    root: Path, row: dict, ffprobe: str, problems: list[dict]
+) -> tuple[dict[str, Any] | None, str]:
+    """ffprobe's result for a file with one usable video stream, or None and the reason."""
+    path = root / row["path"]
+    # The scan may have listed this file long ago. A small race remains until ffprobe opens it.
+    _, trouble = _look(path, root)
+    if trouble:
+        problems.append({"path": row["path"], "problem": trouble[0], "detail": trouble[1]})
+        return None, trouble[1]
+    info = None
+    try:
+        info = probe(path, ffprobe)
+        video = primary(info)
+        row["format"] = "/".join(
+            (video["codec_name"], video.get("pix_fmt", "unknown"), path.suffix.lower()[1:])
+        )
+        return info, ""
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+        row["probe_error"] = (
+            "No single video stream"
+            if info
+            else "ffprobe is missing"
+            if isinstance(error, FileNotFoundError)
+            else "ffprobe could not read it"
+        )
+        return None, row["probe_error"]
+
+
+def _classify(root: Path, rows: list[dict], ffprobe: str, problems: list[dict]) -> None:
+    # Proxies are matched against readable clips, so every video is read before any is grouped.
+    read = {
+        row["path"]: _read_video(root, row, ffprobe, problems)
+        for row in rows
+        if Path(row["path"]).suffix.lower() in EXTENSIONS and row["bytes"] and not row["_archive"]
+    }
+    usable = [Path(name) for name, (info, _) in read.items() if info]
     clips: dict[tuple[Path, str], dict] = {}
     companions = []
     for row in rows:
@@ -191,38 +238,15 @@ def _classify(root: Path, rows: list[dict], ffprobe: str) -> None:
             group, reason = "unknown", "Empty file"
         elif suffix in BY_TYPE:
             group, reason = BY_TYPE[suffix], f"{suffix} file type"
-        elif suffix in EXTENSIONS:
-            info, failure = None, ""
-            try:
-                info = probe(root / path, ffprobe)
-                video = primary(info)
-                row["format"] = "/".join(
-                    (video["codec_name"], video.get("pix_fmt", "unknown"), suffix[1:])
-                )
-            except (
-                OSError,
-                RuntimeError,
-                ValueError,
-                KeyError,
-                subprocess.TimeoutExpired,
-            ) as error:
-                failure = (
-                    "no single video stream"
-                    if info
-                    else "ffprobe is missing"
-                    if isinstance(error, FileNotFoundError)
-                    else "ffprobe could not read it"
-                )
-                row["probe_error"] = failure
-                info = None
-            group, reason = _video_group(path, info, videos)
-            reason += f" ({failure})" if failure else ""
+        elif row["path"] in read:
+            info, failure = read[row["path"]]
+            group, reason = _video_group(path, info, usable) if info else ("unknown", failure)
             clips[path.parent, path.stem.casefold()] = row
         else:
             group, reason = "unknown", f"No group for {suffix or 'files without an extension'}"
             if suffix in COMPANIONS:
                 companions.append((row, path))
-        ambiguous = suffix in EXTENSIONS and row["bytes"] and not row["_archive"]
+        ambiguous = row["path"] in read
         row.update(
             group=group,
             reason=reason,
@@ -243,20 +267,16 @@ def _classify(root: Path, rows: list[dict], ffprobe: str) -> None:
 
 
 def _recheck(root: Path, rows: list[dict], problems: list[dict]) -> None:
+    reported = {problem["path"] for problem in problems}
     for row in rows:
-        try:
-            entry = (root / row["path"]).lstat()
-            changed = (entry.st_size, entry.st_mtime_ns) != (row["bytes"], row["_modified"])
-        except OSError:
-            changed = True
-        if changed:
-            problems.append(
-                {
-                    "path": row["path"],
-                    "problem": "changed",
-                    "detail": "Changed or disappeared during the scan; the first size is shown",
-                }
-            )
+        entry, trouble = _look(root / row["path"], root)
+        if entry:
+            # A link added during the scan also keeps the original's data in use.
+            row["_links"] = entry.st_nlink
+            if (entry.st_size, entry.st_mtime_ns) != (row["bytes"], row["_modified"]):
+                trouble = "changed", "Changed during the scan; the first size is shown"
+        if trouble and row["path"] not in reported:
+            problems.append({"path": row["path"], "problem": trouble[0], "detail": trouble[1]})
 
 
 def _drive(path: Path | None) -> dict[str, Any]:
@@ -290,18 +310,27 @@ def _storage(
     source = sum(row["bytes"] for row in copied)
     untouched = [row for row in rows if not row["in_copy"]]
     linked = any(row["_links"] > 1 for row in copied)
+    nothing = None if copied else "No video files are in the groups to copy"
+    if nothing:
+        output = None
     if not complete:
         blocked = "The scan is incomplete"
-    elif not copied:
-        blocked = "No video files are in the groups to copy"
+    elif nothing:
+        blocked = nothing
     elif linked:
         blocked = "Some originals share data with another file name; deleting one may free nothing"
     elif output is None:
         blocked = "The size of the smaller copy is unknown; pass --copy-gb"
+    elif 1 - output / source < MINIMUM_SAVING:
+        blocked = (
+            f"The copy saves less than {MINIMUM_SAVING:.0%} of the originals, so the archive "
+            "runner would keep them"
+        )
     else:
         blocked = None
     freed = None if blocked else source
-    together = plus(project, output)
+    added = 0 if nothing else output
+    together = plus(project, added)
 
     here, there = _drive(root), _drive(destination)
     same = (
@@ -309,7 +338,7 @@ def _storage(
         if destination and there["status"] == "available"
         else None
     )
-    less = None if output is None else -output
+    less = None if added is None else -added
     if same:
         drives = [
             {
@@ -322,7 +351,7 @@ def _storage(
         ]
     else:
         # Until the copy has a known drive, what remains here after it is unknown too.
-        free = here["available_bytes"] if same is False else None
+        free = here["available_bytes"] if same is False or nothing else None
         drives = [
             {
                 "holds": "project",
@@ -344,16 +373,21 @@ def _storage(
         "untouched_files": len(untouched),
         "untouched_bytes": sum(row["bytes"] for row in untouched if "same_data_as" not in row),
         "output_bytes": output,
-        "output_basis": "given with --copy-gb" if output is not None else "unknown",
+        "output_basis": "not applicable"
+        if nothing
+        else "given with --copy-gb"
+        if output is not None
+        else "unknown",
         "extra_copy": {
             "projected_project_bytes": together,
             "peak_bytes": together,
             "actual_reclaimed_bytes": 0,
+            "not_applicable_because": nothing,
         },
         "replacement": {
             "requires": "Verified copies, replacement acceptance and separate approval of the exact "
             "deletion list. This preview approves nothing.",
-            "unknown_because": blocked,
+            "unavailable_because": blocked,
             "projected_project_bytes": plus(together, -freed) if freed is not None else None,
             "peak_bytes": together,
             "potential_savings_bytes": plus(freed, less),
@@ -404,7 +438,8 @@ def preview_contents(
 
     Ctrl+C returns what was seen so far with `status` "interrupted" and unknown totals.
     """
-    if copy_gb is not None and not (math.isfinite(copy_gb) and copy_gb > 0):
+    output = None if copy_gb is None else copy_gb * 1e9
+    if output is not None and not (math.isfinite(output) and output >= 1):
         raise ValueError("--copy-gb must be a positive number of GB (1 GB = 1,000,000,000 bytes)")
     checks = {}
     for check in playback_checks or []:
@@ -432,7 +467,7 @@ def preview_contents(
     interrupted = False
     try:
         _scan(root, rows, problems)
-        _classify(root, rows, ffprobe)
+        _classify(root, rows, ffprobe, problems)
         _recheck(root, rows, problems)
     except KeyboardInterrupt:
         interrupted = True
@@ -473,7 +508,7 @@ def preview_contents(
             rows,
             known,
             complete,
-            round(copy_gb * 1e9) if copy_gb is not None else None,
+            None if output is None else round(output),
             copy_of,
             destination,
         ),
@@ -524,8 +559,8 @@ def contents_text(report: dict[str, Any]) -> str:
         lines.append(f"Total: {_size(report['project_bytes'])} in {report['files_seen']} files")
     else:
         lines.append(
-            f"INCOMPLETE ({report['status']}): total unknown, at least "
-            f"{_size(report['known_bytes'])} in {report['files_seen']} files seen"
+            f"INCOMPLETE ({report['status']}): total unknown, "
+            f"{_size(report['known_bytes'])} in {report['files_seen']} files seen during the scan"
         )
     lines.append("\nSuggested groups (check them; a group never means unused):")
     lines += [
@@ -550,22 +585,25 @@ def contents_text(report: dict[str, Any]) -> str:
     if report["probe_errors"]:
         lines.append(f"\nffprobe gave no video details for {report['probe_errors']} files.")
     names = ", ".join(GROUPS[group].lower() for group in storage["copy_of"])
+    not_applicable = extra["not_applicable_because"]
     lines += [
         "\nStorage choices (nothing has been changed or approved):",
         f"  Smaller copy of: {names}: {storage['copied_files']} files, "
-        f"{_size(storage['copied_source_bytes'])}; copy size {_size(storage['output_bytes'])}",
+        f"{_size(storage['copied_source_bytes'])}; copy size "
+        + ("not applicable" if not_applicable else _size(storage["output_bytes"])),
         f"  Left untouched: {storage['untouched_files']} files, {_size(storage['untouched_bytes'])}",
         f"  1. Keep everything and add the copy: {_size(extra['projected_project_bytes'])} "
         f"occupied, peak {_size(extra['peak_bytes'])}, reclaimed "
         f"{_size(extra['actual_reclaimed_bytes'])}",
+        *([f"     Not applicable: {not_applicable}"] if not_applicable else []),
         f"  2. Replace originals later: {_size(replacement['projected_project_bytes'])} occupied, "
         f"peak {_size(replacement['peak_bytes'])}, possible saving "
         f"{_size(replacement['potential_savings_bytes'])}, reclaimed so far "
         f"{_size(replacement['actual_reclaimed_bytes'])}",
         f"     Requires: {replacement['requires']}",
     ]
-    if replacement["unknown_because"]:
-        lines.append(f"     Unknown because: {replacement['unknown_because']}")
+    if replacement["unavailable_because"]:
+        lines.append(f"     Not available: {replacement['unavailable_because']}")
     for drive in storage["drives"]:
         where = drive["path"] or "no folder chosen"
         lines.append(
