@@ -605,8 +605,6 @@ def checkpoint_server(live_server, monkeypatch):
 
 
 def test_running_checkpoint_is_read_only_until_resumed(checkpoint_server, monkeypatch):
-    import platform
-
     from archivebench import locks, ui
 
     base, state, root, post, resumed = checkpoint_server
@@ -655,11 +653,11 @@ def test_running_checkpoint_is_read_only_until_resumed(checkpoint_server, monkey
     lock.write_text("123")
     assert check("Wait for the benchmark") is None
     assert post("bench/resume", checkpoint=checkpoint)[0] == 400
-    owner.write_text(json.dumps({"host": "other-machine", "pid": 123}))
+    owner.write_text(json.dumps({**locks.owner_record(), "host": "other-machine", "pid": 123}))
     monkeypatch.setattr(locks, "process_alive", lambda *_: False)
     assert check("Wait for the benchmark") is None
     assert post("bench/resume", checkpoint=checkpoint)[0] == 400
-    owner.write_text(json.dumps({"host": platform.node(), "pid": 123}))
+    owner.write_text(json.dumps({**locks.owner_record(), "pid": 123}))
     monkeypatch.setattr(locks, "process_alive", lambda *_: True)
     assert check("Wait for the benchmark") is None
     assert post("bench/resume", checkpoint=checkpoint)[0] == 400

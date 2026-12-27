@@ -173,7 +173,16 @@ The time budget applies per invocation, including encoding, scoring and referenc
 
 After an interruption, check `archivebench --json status RUN`. `checkpoint_status` and `last_updated` describe the last save. `activity` is `unknown`. Resume a progressive run with the original `bench` command and a saved plan with `benchmark`. An interrupted fixed or progressive run can retain its last saved measurements even if report generation did not finish.
 
-Only one writer may use a run or archive folder at a time. A `.lock` file records the process ID and `.lock-owner` identifies the computer. The next writer can clear a lock if it confirms that a local process has stopped. If `folder_locked` reports `running: null`, the owner is uncertain. Check every computer sharing the folder before removing a lock.
+Only one writer may use a run or archive folder at a time. A `.lock` file records the process ID and `.lock-owner` identifies the computer. The next writer can clear a lock if it confirms that a local process has stopped. If `folder_locked` reports `running: null`, the owner is uncertain. Check every computer and container sharing the folder before removing a lock.
+
+On Linux, a lock is cleared only if this computer's host name is in its record and one of these is true:
+
+- Since the last restart: the run used the same set of process IDs (process ID namespace), and its ID is now unused or belongs to a program that started at another time.
+- After a restart: the machine ID is the same, and both the run and the next writer use the system's main set of process IDs. Most containers have their own set, so their locks stay. WSL can have its own too.
+
+Every other lock stays with `running: null`, for example from an older version or on a drive that refuses the folder lock that recovery needs. If nothing uses the folder, delete `.lock` yourself.
+
+**Limit:** two computers with the same host name and the same machine ID, such as cloned disks, look like one restarted computer. If they share a folder, one can clear the other's running lock. Give each its own host name or machine ID before they share a folder.
 
 ## Share a report
 
