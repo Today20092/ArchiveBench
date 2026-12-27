@@ -648,8 +648,34 @@ def scans(binary: str, root: Path) -> None:
         print(json.dumps(row), flush=True)
 
 
+def replace_redundant(scenes: list[dict], count: int) -> list[dict]:
+    """Drop the current picks that look most like another section until `count` remain."""
+    kept = list(scenes)
+    keys = scenes[0]["observations"]
+    span = {
+        k: max(s["observations"][k] for s in scenes) - min(s["observations"][k] for s in scenes)
+        for k in keys
+    }
+
+    def nearest(scene: dict) -> float:
+        return min(
+            sum(
+                abs(scene["observations"][k] - other["observations"][k]) / (span[k] or 1)
+                for k in keys
+            )
+            for other in kept
+            if other is not scene
+        )
+
+    while len(kept) > count:
+        current = [s for s in kept if s["role"] not in ("darkest", "flattest")]
+        # Two similar picks always tie: drop the typical one, then the later one.
+        kept.remove(min(reversed(current), key=lambda s: (nearest(s), s["role"] == "demanding")))
+    return kept
+
+
 def picks(binary: str, root: Path, reels: int) -> None:
-    """Weak sections with and without the darkest and flattest picks, over shuffled reels.
+    """Weak sections with the current, added and replaced picks, over shuffled reels.
 
     Every clip is scored once per quality, so a reel's preset is the smallest one at which
     all its chosen sections reach VMAF 93. Nothing is tuned, validated or timed here.
@@ -682,8 +708,9 @@ def picks(binary: str, root: Path, reels: int) -> None:
 
     with ThreadPoolExecutor(8) as pool:
         scores = dict(zip(REEL, pool.map(score, REEL)))
-    totals = {"before": 0, "after": 0}
-    added = helped = 0
+    variants = ("current", "added", "replaced")
+    totals = {v: dict(found=0, missed=0, false_picks=0, encoded_seconds=0) for v in variants}
+    presets: dict[str, list[int]] = {v: [] for v in variants}
     for seed in range(reels):
         order = list(REEL)
         if seed:
@@ -711,24 +738,38 @@ def picks(binary: str, root: Path, reels: int) -> None:
 
         scenes = suggest_scenes([reel], count=3, ffmpeg=binary)
         reel.unlink()
-        current = [s["start"] for s in scenes[:3]]
-        before, after = weak(current), weak([s["start"] for s in scenes])
-        extra = {s["role"]: s["start"] for s in scenes[3:]}
-        useful = [role for role, start in extra.items() if weak([*current, start])[0] < before[0]]
-        added, helped = added + len(extra), helped + len(useful)
-        totals["before"] += len(before[1])
-        totals["after"] += len(after[1])
-        row = dict(
-            reel=seed,
-            added=extra,
-            clips={role: order[int(start // seconds)] for role, start in extra.items()},
-            useful=useful,
-            quality=[before[0], after[0]],
-            weak_before=before[1],
-            weak_after=after[1],
-        )
-        print(json.dumps(row), flush=True)
-    print(json.dumps(dict(reels=reels, weak=totals, added=added, changed_the_preset=helped)))
+        chosen = {
+            "current": scenes[:3],
+            "added": scenes,
+            "replaced": replace_redundant(scenes, 3),
+        }
+        base = weak([s["start"] for s in chosen["current"]])
+        print(json.dumps(dict(reel=seed, order=order, weak_at_current=base[1])), flush=True)
+        for variant, sections in chosen.items():
+            starts = [s["start"] for s in sections]
+            quality, missed = weak(starts)
+            hard = [s for s in sections if s["role"] in ("darkest", "flattest")]
+            # A false pick is a hard section whose removal leaves the preset as it is.
+            false = [
+                s["role"]
+                for s in hard
+                if weak([t for t in starts if t != s["start"]])[0] == quality
+            ]
+            total = totals[variant]
+            total["found"] += len(set(base[1]) - set(missed))
+            total["missed"] += len(missed)
+            total["false_picks"] += len(false)
+            total["encoded_seconds"] += seconds * len(sections)
+            presets[variant].append(quality)
+            row = dict(
+                variant=variant,
+                sections={s["start"]: s["role"] for s in sections},
+                quality=quality,
+                missed=missed,
+                false_picks=false,
+            )
+            print(json.dumps(row), flush=True)
+    print(json.dumps(dict(reels=reels, totals=totals, presets=presets)))
 
 
 if __name__ == "__main__":
