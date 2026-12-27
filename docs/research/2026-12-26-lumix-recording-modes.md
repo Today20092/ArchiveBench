@@ -99,7 +99,7 @@ ArchiveBench's [`core.probe()`](../../archivebench/core.py) reads streams, forma
 | ProRes HQ or not | `profile`, `codec_tag_string` ([profile names](https://github.com/FFmpeg/FFmpeg/blob/n8.1/libavcodec/profiles.c)) | |
 | Bit depth and chroma | `pix_fmt`: expected `yuv420p`, `yuv420p10le`, `yuv422p10le` | `yuvj420p` is 8-bit 4:2:0 full range. The mapping from Panasonic files is unverified |
 | H.264/HEVC profile | `profile` | Which profile or intra flag Panasonic writes is unverified. Do not rely on a profile name for ALL-Intra |
-| MP4 or MOV | `format_name` is `mov,mp4,m4a,3gp,3g2,mj2` for both ([source](https://github.com/FFmpeg/FFmpeg/blob/n8.1/libavformat/mov.c)); `format.tags.major_brand` and audio codec differ | Brand values are unverified. A remux changes both |
+| MP4 or MOV | `format_name` is `mov,mp4,m4a,3gp,3g2,mj2` for both ([source](https://github.com/FFmpeg/FFmpeg/blob/n8.1/libavformat/mov.c)). Check `format.tags.major_brand` and the original audio codec for clues | Brand values are unverified. A remux can change the brand while keeping the audio stream intact |
 | Stated bitrate | `bit_rate` | Measured average of a VBR recording, not the menu setting. It can differ either way, is affected by scene content and remuxing, and may be absent. It is weak evidence for ranking, never for proof or conflict on its own |
 | GOP | per-frame `pict_type`, `key_frame` (`-show_frames`), or packet `flags` (`-show_packets`) | See below |
 | Audio | `codec_name`, `sample_rate`, `channels` | Often stripped or converted in copies |
@@ -148,8 +148,8 @@ All cases are progressive. `gop` summarises frame evidence.
 
 - **Bodies.** A1–A5, B1–B3, B6, B7, B9, B12 and C1–C3 are printed identically for two or three models. E1 is identical on S5M2 and S5M2X; B4, B8, B10, B11, D1 and D2 on S5M2X and GH7; B14–B16 on S5M2 and S5M2X.
 - **B10 and B11** (800 and 600 Mbps ALL-Intra), and every other `(H)`/`(L)` pair: only VBR bitrate differs.
-- **B12 and P1** (FHD original and `[H]` proxy) once audio is removed: only bitrate differs.
-- **A2 and B5** (GH7 MP4 and MOV 8-bit) after audio and container brand are changed or lost: only bitrate differs, and both are 100.
+- **B12 and P1** (FHD original and `[H]` proxy). Without the original audio, their nominal bitrates alone cannot identify the file. The proxy's container and GOP still need verification.
+- **A2 and B5** (GH7 MP4 and MOV 8-bit). Both specify 100 Mbps. If the original audio and container brand are lost, the listed video fields cannot distinguish them.
 - **V-Log, any other Photo Style, and a baked LUT** in H.264, HEVC and ProRes 422, unless a real file shows a tag.
 - **S&Q and normal takes** at the same Rec Quality, apart from a possible audio difference.
 - **External and internal ProRes 422** with the same size and rate: not checked whether any tag differs.
