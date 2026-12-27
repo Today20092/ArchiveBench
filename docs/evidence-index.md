@@ -6,6 +6,8 @@
 
 Nothing is recorded unless you run `evidence import`. Benchmarks, archive jobs and the Web UI never write to the index, and no recommendation uses it yet.
 
+**ArchiveBench keeps this history until you delete it.** No entry expires or is removed because of its age. To delete everything about one client, see [Delete one client](#delete-one-client).
+
 ## Import and look
 
 ```powershell
@@ -33,6 +35,8 @@ Each document is one record, a run or a job, as it was when you imported it. It 
 
 An observation keeps the settings, footage section, numbers with units, tool build, machine and recorded status. Facts that the source does not contain are listed under `unknown`.
 
+A benchmark document also keeps `rec709_policy`, which names how Rec.709 footage was prepared for scoring. Do not compare scores from different policies as if they were the same measurement. Results that do not record it, and documents imported by an older version, show `null` (unknown). Importing the same record again does not fill it in.
+
 It stores text only from a fixed list of technical words, such as encoder names and statuses. Any other text becomes `other` or is left out. So the index holds no frames, prompts, paths, file names, labels, notes, reviewer names, variant names, processor names or error text. An error becomes a short reason code. References such as `trials/2` or `records/3` are positions in the original record. The scope name is stored as you typed it, so the file itself is private.
 
 ## Import again
@@ -51,14 +55,31 @@ An identity that the record does not prove is `null`. For example, fixed and tar
 
 When a record contradicts itself, the index stores the fact as unknown. A visual review names a trial only if it judged that trial's exact output in the same experiment; otherwise the review stays, without a trial. A file that waits in an archive job shows the settings of its own exception, not the job's default.
 
-## Forget a client
+## Correct a fact
+
+```powershell
+archivebench evidence correct --scope "Client A" DOCUMENT_ID facts.settings.quality 22 --reference trials/1
+archivebench evidence correct --scope "Client A" DOCUMENT_ID facts.purpose unknown
+archivebench evidence retract --scope "Client A" DOCUMENT_ID CORRECTION_ID
+```
+
+A correction is a separate record beside the fact. The stored fact, your run folder and your jobs stay as they were. `inspect` and `export` list the corrections of each document under `corrections`, with the observation and field each one points to and the time it was recorded.
+
+- The field is a path in what `inspect` shows: `status`, or a name under `facts`, such as `facts.values.vmaf`. Add `--reference` for one observation; without it the field belongs to the document.
+- The value is a number, `true`, `false`, a technical word that ArchiveBench knows, or `unknown`. It must be the same kind as the recorded value. Identities, hashes, times and free text cannot be entered.
+- A new correction of the same field withdraws the earlier one. `retract` withdraws one without a replacement. A withdrawn correction stays listed with `retracted_at`.
+- Nothing applies a correction for you. No recommendation reads the index yet, and a tool that reads the export must look at `corrections` itself.
+
+Corrections exist only in the index. A rebuild keeps them, and they reappear when you import their document again. Deleting the index file or rebuilding a damaged one loses them, so export first if you need them.
+
+## Delete one client
 
 ```powershell
 archivebench --json evidence forget --scope "Client A"
 archivebench --json evidence forget --scope "Client A" --execute --preview-id ID_FROM_THE_PREVIEW
 ```
 
-The first command is a preview. The second removes the scope and refuses it later, even after a rebuild or under another scope name, until you import it with `--readd`. If another scope also holds some of this evidence, its stored copy stays, but importing it there again needs `--readd` too.
+The first command is a preview. The second removes the scope with its corrections and refuses it later, even after a rebuild or under another scope name, until you import it with `--readd`. If another scope also holds some of this evidence, its stored copy stays, but importing it there again needs `--readd` too.
 
 This covers every SHA-256 and BLAKE3 value anywhere in the imported records, such as those of footage, encodes and experiments. A later import that contains one of them is refused. Hashes of the FFmpeg programs and the computer do not count, because every client shares them.
 
@@ -82,15 +103,18 @@ archivebench --json evidence rebuild
 archivebench --json evidence rebuild --execute --preview-id ID_FROM_THE_PREVIEW
 ```
 
-A rebuild empties the index and keeps the forget list. Import each scope again afterwards. A damaged index, or one from another ArchiveBench version, is reported and left alone until you approve a rebuild. A busy or unreadable file stops the rebuild.
+A rebuild empties the index and keeps the forget list and your corrections. Import each scope again afterwards. A damaged index, or one from another ArchiveBench version, is reported and left alone until you approve a rebuild. A busy or unreadable file stops the rebuild.
+
+The forget list is a separate file beside the index, `evidence-forgotten.json`. Deleting or rebuilding the index does not touch it. An index from the version that held the list inside is moved to this layout by the first command that reads it; nothing needs to be imported again. An older ArchiveBench then refuses the index and asks you to update.
 
 Some cases need care:
 
-- **The forget list lives only in this file.** If you delete the file, or the preview says `"forget_list": "unreadable"`, forget those scopes again before you import anything.
+- **Keep `evidence-forgotten.json`.** If you delete it, forgotten evidence is accepted again. If it cannot be read, imports and `forget` stop without changing it: restore it, or move it away and forget those scopes again.
+- If the preview says `"forget_list": "unreadable"`, a damaged older index held the list and it is lost. Forget those scopes again before you import anything.
 - If the file is empty or not recognizably an ArchiveBench index, no command changes it. Move it away yourself.
 - If the preview says `"forget_list": "scope names only"`, the index comes from another version. Forgotten names stay refused, but their evidence is no longer recognized under another scope name.
 - SQLite owns the names `evidence.sqlite3-journal`, `-wal` and `-shm` beside the index. Do not keep your own files under them, and move or delete them together with the index.
 
 ## Read it with other tools
 
-The export is plain JSON. The index is a normal SQLite database with the tables `scope`, `document` and `observation`; `PRAGMA user_version` holds the format version. Open it read-only. The format can change between versions.
+The export is plain JSON. The index is a normal SQLite database with the tables `scope`, `document`, `observation` and `correction`; `PRAGMA user_version` holds the format version. Open it read-only. The format can change between versions.

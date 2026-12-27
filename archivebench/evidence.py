@@ -2,8 +2,9 @@
 
 `results.json`, `visual-reviews.json` and `archive-manifest.json` stay the source of truth: this
 module only reads them, and only when the user imports them. It copies numbers, hashes and words
-from a closed list, so nothing a person typed can enter the index except the scope name. The one
-thing the index owns is the list of forgotten evidence.
+from a closed list, so nothing a person typed can enter the index except the scope name. What it
+owns itself are a person's corrections, kept in the index, and the list of forgotten evidence, kept
+in a file of its own so that losing the index cannot lose it.
 """
 
 import hashlib
@@ -37,7 +38,9 @@ Row = dict[str, Any]
 
 # Raise this when a table changes, or how a mark is made.
 # Stored marks cannot be converted, so after a rebuild only forgotten scope names carry over.
-SCHEMA_VERSION = 4
+# Version 4 held the forget list in a table; its marks are unchanged, so it is moved in place.
+SCHEMA_VERSION = 5
+IN_INDEX_VERSION = 4
 # "ABev" in the SQLite header. It tells our file from any other database, even a damaged one.
 APPLICATION_ID = 0x41426576
 
@@ -75,11 +78,25 @@ CREATE TABLE observation (
     facts TEXT NOT NULL
 );
 CREATE INDEX observation_document ON observation (document_id);
-CREATE TABLE forgotten (digest TEXT PRIMARY KEY, what TEXT NOT NULL) WITHOUT ROWID;
-CREATE TABLE secret (salt BLOB NOT NULL);
+CREATE TABLE secret (salt BLOB NOT NULL)
 """
 
-TABLES = {"scope", "document", "mark", "observation", "forgotten", "secret"}
+# A correction is not tied to a document row, so a rebuild keeps it for the next import. `scope` is
+# the keyed hash of the scope name.
+CORRECTIONS = """
+CREATE TABLE correction (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope TEXT NOT NULL,
+    document TEXT NOT NULL,
+    reference TEXT,
+    field TEXT NOT NULL,
+    value TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    retracted_at TEXT
+)
+"""
+
+TABLES = {"scope", "document", "mark", "observation", "correction", "secret"}
 
 UNITS = {
     "bytes": "B",
@@ -445,6 +462,9 @@ def _benchmark(folder: Path) -> Row:
         observations.append(_observation(reference, "human-judgment", decision, facts))
 
     purpose = _word(config.get("purpose"))
+    policy = result.get("rec709_policy")
+    if policy is not None:
+        policy = _match(r"native-samples-v\d{1,3}", policy) or "other"
     return {
         "kind": "benchmark",
         "status": _word(result.get("status")),
@@ -456,6 +476,7 @@ def _benchmark(folder: Path) -> Row:
             "depth": _word(config.get("depth")),
             "purpose": purpose,
             "validation_status": _word(result.get("validation_status")),
+            "rec709_policy": policy,
             "session_seconds": _number(result.get("session_seconds")),
             "tools": tools,
             "hardware_identity": machine,
@@ -463,6 +484,7 @@ def _benchmark(folder: Path) -> Row:
             "sections": sections,
             "unknown": [
                 *([] if purpose else ["purpose"]),
+                *([] if policy else ["rec709 policy"]),
                 *([] if build else ["tool build"]),
                 *([] if any(s["source"] for s in sections.values()) else ["source identity"]),
                 "whether another source file is an independent shoot",
@@ -704,23 +726,31 @@ def _refuse(path: Path, state: str) -> None:
     raise DetailedError(messages[state], **details)
 
 
-def _recognize(path: Path) -> None:
-    """Refuse a file that does not carry our mark, before SQLite opens it."""
+def _recognize(path: Path) -> int:
+    """Refuse a file without our mark, before SQLite opens it; return its format version."""
     with path.open("rb") as stream:
         header = stream.read(100)
     ours = header[68:72] == APPLICATION_ID.to_bytes(4, "big")
     if header[:16] != b"SQLite format 3\0" or not ours:
         _refuse(path, "unrecognized")
+    return int.from_bytes(header[60:64], "big")
+
+
+def _version(db: sqlite3.Connection) -> int:
+    return db.execute("PRAGMA user_version").fetchone()[0]
 
 
 def _state(db: sqlite3.Connection) -> str:
-    [version] = db.execute("PRAGMA user_version").fetchone()
-    if version != SCHEMA_VERSION:
+    version = _version(db)
+    if version not in (IN_INDEX_VERSION, SCHEMA_VERSION):
         return "older" if version < SCHEMA_VERSION else "newer"
+    needed = TABLES
+    if version == IN_INDEX_VERSION:
+        needed = TABLES - {"correction"} | {"forgotten"}
     try:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
         intact = db.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
-        salted = TABLES <= tables and db.execute("SELECT salt FROM secret").fetchone()
+        salted = needed <= tables and db.execute("SELECT salt FROM secret").fetchone()
         return "ready" if intact and salted else "damaged"
     except sqlite3.Error as error:
         if _proves_damage(error):
@@ -734,32 +764,49 @@ def _proves_damage(error: sqlite3.Error) -> bool:
     return code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
 
 
+def _upgrade(db: sqlite3.Connection) -> None:
+    """Move an index's own forget list to its file, inside the caller's write transaction."""
+    if _version(db) != IN_INDEX_VERSION or _state(db) != "ready":
+        return
+    rows = [(row["digest"], row["what"]) for row in db.execute("SELECT * FROM forgotten")]
+    # On disk before the table goes: an interruption leaves it in both places, never in neither.
+    _add_forgotten(_salt(db), rows)
+    db.execute("DROP TABLE forgotten")
+    db.execute(CORRECTIONS)
+    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
 @contextmanager
 def _transaction(path: Path, write: bool = False) -> Generator[sqlite3.Connection]:
     """One consistent view of a usable index; a write commits as a whole or not at all."""
-    _recognize(path)
+    version = _recognize(path)
     try:
-        with _connect(path) as db, db:
-            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            _refuse(path, _state(db))
-            yield db
+        with _connect(path) as db:
+            if version == IN_INDEX_VERSION:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    _upgrade(db)
+            with db:
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                _refuse(path, _state(db))
+                yield db
     except sqlite3.Error as error:
         if _proves_damage(error):
             _refuse(path, "damaged")
         raise OSError(f"The evidence index could not be used: {error}") from error
 
 
-def _create(db: sqlite3.Connection, salt: bytes, forgotten: list[tuple[str, str]]) -> None:
+def _create(db: sqlite3.Connection, salt: bytes, corrections: list[tuple]) -> None:
     """Every table of an empty index, inside the caller's transaction."""
-    for statement in SCHEMA.split(";"):
+    for statement in [*SCHEMA.split(";"), CORRECTIONS]:
         db.execute(statement)
     db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     db.execute("INSERT INTO secret VALUES (?)", (salt,))
-    db.executemany("INSERT INTO forgotten VALUES (?, ?)", forgotten)
+    db.executemany("INSERT INTO correction VALUES (?, ?, ?, ?, ?, ?, ?, ?)", corrections)
 
 
-def _install(path: Path, salt: bytes, forgotten: list[tuple[str, str]], old: str | None) -> None:
+def _install(path: Path, salt: bytes, old: str | None) -> None:
     """Put an empty index in place of the damaged file whose digest is `old`, or of no file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, name = tempfile.mkstemp(prefix="evidence-", suffix=".new", dir=path.parent)
@@ -768,7 +815,7 @@ def _install(path: Path, salt: bytes, forgotten: list[tuple[str, str]], old: str
     try:
         with _connect(fresh) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            _create(db, salt, forgotten)
+            _create(db, salt, [])
         if old is None:
             # Unlike a rename, a link never replaces an index another import made just now.
             with suppress(FileExistsError):
@@ -780,6 +827,79 @@ def _install(path: Path, salt: bytes, forgotten: list[tuple[str, str]], old: str
             fresh.replace(path)
     finally:
         fresh.unlink(missing_ok=True)
+
+
+# --- The forget list: for each salt, the keyed hashes of what was forgotten.
+
+
+def forgotten_path() -> Path:
+    """Beside the index, and left alone when the index is deleted or rebuilt."""
+    return index_path().with_name("evidence-forgotten.json")
+
+
+def _forgotten() -> dict[str, dict[str, str]]:
+    """The list; empty without a file, and an error rather than empty when it cannot be read."""
+    path = forgotten_path()
+    try:
+        content = path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    try:
+        value = _dict(json.loads(content))
+    except ValueError:
+        value = {}
+    salts = value.get("salts")
+    known = value.get("type") == "archivebench-forgotten" and value.get("version") == 1
+    if (
+        not known
+        or not isinstance(salts, dict)
+        or not all(
+            _sha(salt)
+            and isinstance(group, dict)
+            and all(
+                _sha(digest) and what in ("scope", "evidence") for digest, what in group.items()
+            )
+            for salt, group in salts.items()
+        )
+    ):
+        raise DetailedError(
+            "The list of forgotten evidence cannot be read. Nothing was changed. Restore that "
+            "file, or move it away and forget those scopes again.",
+            cause="forget_list_unreadable",
+            forget_list=str(path),
+        )
+    return salts
+
+
+def _write_forgotten(salts: dict[str, dict[str, str]]) -> None:
+    """Replace the list as a whole: an interrupted write leaves the earlier one."""
+    path = forgotten_path()
+    value = {"type": "archivebench-forgotten", "version": 1, "salts": salts}
+    handle, name = tempfile.mkstemp(prefix="evidence-", suffix=".new", dir=path.parent)
+    fresh = Path(name)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(value, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(fresh, path)
+    finally:
+        fresh.unlink(missing_ok=True)
+
+
+def _add_forgotten(salt: bytes, rows: list[tuple[str, str]]) -> None:
+    if rows:
+        salts = _forgotten()
+        group = salts.setdefault(salt.hex(), {})
+        for digest, what in rows:
+            group.setdefault(digest, what)
+        _write_forgotten(salts)
+
+
+def _new_salt() -> bytes:
+    """The salt the forget list already uses, so that a new index adds no other."""
+    known = next(iter(_forgotten()), None)
+    return bytes.fromhex(known) if known else secrets.token_bytes(32)
 
 
 # --- Scopes, marks and the forget list.
@@ -797,9 +917,9 @@ def _salt(db: sqlite3.Connection) -> bytes:
     return db.execute("SELECT salt FROM secret").fetchone()[0]
 
 
-def _scope_digest(db: sqlite3.Connection, key: str) -> str:
+def _scope_digest(salt: bytes, key: str) -> str:
     # A name is easy to guess, so make each guess slow.
-    return hashlib.scrypt(key.encode(), salt=_salt(db), n=2**14, r=8, p=1, dklen=32).hex()
+    return hashlib.scrypt(key.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32).hex()
 
 
 def _scope_id(db: sqlite3.Connection, name: str) -> int:
@@ -853,26 +973,27 @@ def import_evidence(scope: str, sources: list[Path], readd: bool = False) -> dic
         raise ValueError("Name at least one run folder, archive folder or saved job")
     path = index_path()
     if not path.exists():
-        _install(path, secrets.token_bytes(32), [], None)
+        _install(path, _new_salt(), None)
     with _transaction(path, write=True) as db:
-        salt, scope_digest = _salt(db), _scope_digest(db, key)
-        marked = []
-        for document in documents:
-            # The content itself is a mark too: a record may hold no hash at all. Keep the order of
-            # its keys: `source-1` means the first of the source fingerprints.
-            content = _digest(salt, json.dumps(document["raw"]))
-            marks = {content, *(_digest(salt, value) for value in {*_hashes(document["raw"])})}
-            marked.append((document, content, marks))
-        wanted = [scope_digest, *(digest for _, _, marks in marked for digest in marks)]
-        if readd:
-            db.executemany("DELETE FROM forgotten WHERE digest = ?", [(d,) for d in wanted])
-        refused = {
-            row["what"]
-            for row in db.execute(
-                "SELECT what FROM forgotten WHERE digest IN (SELECT value FROM json_each(?))",
-                (json.dumps(wanted),),
-            )
-        }
+        salt = _salt(db)
+        # The content itself is a mark too: a record may hold no hash at all. Keep the order of
+        # its keys: `source-1` means the first of the source fingerprints.
+        found = [
+            (document, [json.dumps(document["raw"]), *{*_hashes(document["raw"])}])
+            for document in documents
+        ]
+        # Each salt in the list recognizes what was forgotten under it.
+        forgotten, refused, readded = _forgotten(), set(), False
+        for other, group in forgotten.items():
+            key_salt = bytes.fromhex(other)
+            wanted = {_scope_digest(key_salt, key)}
+            wanted |= {_digest(key_salt, value) for _, values in found for value in values}
+            for digest in wanted & group.keys():
+                if readd:
+                    del group[digest]
+                    readded = True
+                else:
+                    refused.add(group[digest])
         if refused:
             scoped = "scope" in refused
             raise DetailedError(
@@ -886,7 +1007,13 @@ def import_evidence(scope: str, sources: list[Path], readd: bool = False) -> dic
             )
         db.execute("INSERT OR IGNORE INTO scope (key, name) VALUES (?, ?)", (key, name))
         scope_id = _scope_id(db, scope)
-        stored = [_store(db, scope_id, *item) for item in marked]
+        stored = []
+        for document, values in found:
+            marks = {_digest(salt, value) for value in values}
+            stored.append(_store(db, scope_id, document, _digest(salt, values[0]), marks))
+        # Last, so that an import that fails takes nothing off the list.
+        if readded:
+            _write_forgotten(forgotten)
     results = dict(Counter(row["result"] for row in stored))
     return {"scope": name, "index": str(path), "results": results, "documents": stored}
 
@@ -900,7 +1027,16 @@ def _documents(db: sqlite3.Connection, scope_id: int, key: str | None = None) ->
     return [{**dict(row), "facts": json.loads(row["facts"])} for row in rows]
 
 
-def _with_observations(db: sqlite3.Connection, document: Row) -> Row:
+def _corrections(db: sqlite3.Connection, scope: str, document: str) -> list[Row]:
+    rows = db.execute(
+        "SELECT id, reference, field, value, recorded_at, retracted_at FROM correction "
+        "WHERE scope = ? AND document = ? ORDER BY id",
+        (scope, document),
+    )
+    return [{**dict(row), "value": json.loads(row["value"])} for row in rows]
+
+
+def _with_observations(db: sqlite3.Connection, document: Row, scope: str) -> Row:
     rows = db.execute(
         f"SELECT reference, kind, status, {', '.join(IDS)}, facts "
         "FROM observation WHERE document_id = ? ORDER BY id",
@@ -910,7 +1046,14 @@ def _with_observations(db: sqlite3.Connection, document: Row) -> Row:
     # Older versions of the index stored a build for hashes that may be of a launcher.
     if _build(_dict(document["facts"].get("tools"))) is None:
         observations = [{**row, "build": None} for row in observations]
-    return {**document, "observations": observations}
+    if document["kind"] == "benchmark":
+        document["facts"].setdefault("rec709_policy", None)
+    corrections = _corrections(db, scope, document["document"])
+    return {**document, "observations": observations, "corrections": corrections}
+
+
+def _scope_key_digest(db: sqlite3.Connection, name: str) -> str:
+    return _scope_digest(_salt(db), _scope_name(name)[1])
 
 
 def _scopes(db: sqlite3.Connection) -> list[Row]:
@@ -957,23 +1100,117 @@ def inspect_document(scope: str, key: str) -> dict[str, Any]:
         found = _documents(db, _scope_id(db, scope), key)
         if not found:
             raise ValueError("No document with that id in this scope; see `evidence list --scope`")
-        return {"scope": _scope_name(scope)[0], **_with_observations(db, found[0])}
+        digest = _scope_key_digest(db, scope)
+        return {"scope": _scope_name(scope)[0], **_with_observations(db, found[0], digest)}
 
 
 def export(scopes: list[str] | None) -> dict[str, Any]:
     """Everything stored about the named scopes, kept apart; None asks for every scope."""
     with _transaction(_existing()) as db:
         names = [row["scope"] for row in _scopes(db)] if scopes is None else scopes
-        exported = [
-            {
-                "scope": _scope_name(name)[0],
-                "documents": [
-                    _with_observations(db, row) for row in _documents(db, _scope_id(db, name))
-                ],
-            }
-            for name in names
-        ]
+        exported = []
+        for name in names:
+            rows = _documents(db, _scope_id(db, name))
+            digest = _scope_key_digest(db, name)
+            documents = [_with_observations(db, row, digest) for row in rows]
+            exported.append({"scope": _scope_name(name)[0], "documents": documents})
     return {"type": "archivebench-evidence", "version": SCHEMA_VERSION, "scopes": exported}
+
+
+# --- Corrections.
+
+
+def _recorded(target: Row, field: str) -> Any:
+    """The one recorded value a field names, such as "facts.settings.quality"."""
+    parts = field.split(".")
+    node: Any = target if parts[0] in ("facts", "status") else None
+    for part in parts:
+        if isinstance(node, list):
+            # A list of named numbers: "facts.values.vmaf".
+            node = {row["name"]: row["value"] for row in _rows(node) if "name" in row}
+        if not isinstance(node, dict) or part not in node:
+            raise ValueError("No such recorded fact; see `evidence inspect`")
+        node = node[part]
+    if isinstance(node, (dict, list)):
+        raise ValueError("Name one value inside that fact; see `evidence inspect`")
+    return node
+
+
+# Statuses that this module writes itself, beside the words it copies from records.
+STATUSES = {"measured", "skipped"}
+
+
+def _check_correction(current: Any, value: Any) -> None:
+    """Only a number, a known word or unknown, of the kind the record holds; never typed text."""
+    words = WORDS | STATUSES
+    if isinstance(current, str) and current not in words | {"other"}:
+        raise ValueError("That fact is an identity or a time, which cannot be corrected")
+    if value is None:
+        return
+    if isinstance(value, bool):
+        fits = current is None or isinstance(current, bool)
+    elif isinstance(value, str):
+        fits = value in words and (current is None or isinstance(current, str))
+    else:
+        number = current is None or type(current) in (int, float)
+        fits = number and _number(value) is not None
+    if not fits:
+        raise ValueError(
+            "Give a number for a number, a technical word ArchiveBench knows for a word, or unknown"
+        )
+
+
+def correct(
+    scope: str, document: str, field: str, value: Any, reference: str | None = None
+) -> dict[str, Any]:
+    """Record a correction of one fact beside the original, which stays as it was."""
+    with _transaction(_existing(), write=True) as db:
+        found = _documents(db, _scope_id(db, scope), document)
+        if not found:
+            raise ValueError("No document with that id in this scope; see `evidence list --scope`")
+        digest = _scope_key_digest(db, scope)
+        shown = _with_observations(db, found[0], digest)
+        targets = [shown]
+        if reference is not None:
+            targets = [row for row in shown["observations"] if row["reference"] == reference]
+        if len(targets) != 1:
+            raise ValueError("That reference does not name one observation of this document")
+        _check_correction(_recorded(targets[0], field), value)
+        same = [
+            row
+            for row in shown["corrections"]
+            if (row["reference"], row["field"]) == (reference, field) and not row["retracted_at"]
+        ]
+        # Compared as JSON: 1, 1.0 and true are different records.
+        if same and json.dumps(same[0]["value"]) == json.dumps(value):
+            return {**same[0], "result": "unchanged"}
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        db.executemany(
+            "UPDATE correction SET retracted_at = ? WHERE id = ?",
+            [(now, row["id"]) for row in same],
+        )
+        made = db.execute(
+            "INSERT INTO correction (scope, document, reference, field, value, recorded_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (digest, document, reference, field, json.dumps(value), now),
+        ).lastrowid
+    record = {"id": made, "reference": reference, "field": field, "value": value}
+    return {**record, "recorded_at": now, "retracted_at": None, "result": "corrected"}
+
+
+def retract(scope: str, document: str, correction: int) -> dict[str, Any]:
+    """Withdraw one correction; it stays on record with the time it was withdrawn."""
+    with _transaction(_existing(), write=True) as db:
+        digest = _scope_key_digest(db, scope)
+        rows = _corrections(db, digest, document)
+        found = [row for row in rows if row["id"] == correction]
+        if not found:
+            raise ValueError("No correction with that id on this document; see `evidence inspect`")
+        if found[0]["retracted_at"]:
+            return {**found[0], "result": "unchanged"}
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        db.execute("UPDATE correction SET retracted_at = ? WHERE id = ?", (now, correction))
+    return {**found[0], "retracted_at": now, "result": "retracted"}
 
 
 def _preview_id(*plan: Any) -> str:
@@ -999,12 +1236,19 @@ def forget(scope: str, preview_id: str | None = None) -> dict[str, Any]:
     # The preview and the removal use the same transaction, so they see the same rows.
     with _transaction(path, write=True) as db:
         row = db.execute("SELECT id FROM scope WHERE key = ?", (key,)).fetchone()
+        digest = _scope_key_digest(db, scope)
         documents = _documents(db, row["id"]) if row else []
-        documents = [_with_observations(db, document) for document in documents]
-        current = _preview_id("forget", key, documents)
+        documents = [_with_observations(db, document, digest) for document in documents]
+        # A rebuild leaves corrections without their document, so count them by scope.
+        corrections = [
+            list(found)
+            for found in db.execute("SELECT * FROM correction WHERE scope = ?", (digest,))
+        ]
+        current = _preview_id("forget", key, documents, corrections)
         plan = {
             "scope": name,
             "documents": len(documents),
+            "corrections": len(corrections),
             "preview_id": current,
             "executed": _approved(preview_id, current),
             "not_covered": [
@@ -1014,45 +1258,53 @@ def forget(scope: str, preview_id: str | None = None) -> dict[str, Any]:
             ],
         }
         if plan["executed"]:
-            db.execute(
-                "INSERT OR IGNORE INTO forgotten SELECT digest, 'evidence' FROM mark m "
-                "JOIN document d ON d.id = m.document_id JOIN scope s ON s.id = d.scope_id "
-                "WHERE s.key = ?",
+            marks = db.execute(
+                "SELECT digest FROM mark m JOIN document d ON d.id = m.document_id "
+                "JOIN scope s ON s.id = d.scope_id WHERE s.key = ?",
                 (key,),
             )
-            digest = _scope_digest(db, key)
-            db.execute("INSERT OR IGNORE INTO forgotten VALUES (?, 'scope')", (digest,))
+            forgotten = [(mark["digest"], "evidence") for mark in marks]
+            # The list first: if the removal then fails, too much is refused, never too little.
+            _add_forgotten(_salt(db), [*forgotten, (digest, "scope")])
+            db.execute("DELETE FROM correction WHERE scope = ?", (digest,))
             db.execute("DELETE FROM scope WHERE key = ?", (key,))
     return plan
 
 
-def _forget_list(db: sqlite3.Connection, state: str) -> tuple[str, bytes, list[tuple[str, str]]]:
-    """What a rebuild can keep of the forget list, and the salt its digests need."""
+def _index_forget_list(
+    db: sqlite3.Connection, state: str, version: int
+) -> tuple[str, bytes | None, list[tuple[str, str]]]:
+    """What the index itself still holds of the forget list, which only older formats do."""
     try:
         [salt] = db.execute("SELECT salt FROM secret").fetchone() or [None]
-        rows = [(row["digest"], row["what"]) for row in db.execute("SELECT * FROM forgotten")]
+        find = "SELECT 1 FROM sqlite_master WHERE name = 'forgotten'"
+        rows = None
+        if db.execute(find).fetchone():
+            rows = [(row["digest"], row["what"]) for row in db.execute("SELECT * FROM forgotten")]
     except sqlite3.Error as error:
         # Another format may lack these tables. Any other failure that does not prove damage, such
         # as a busy file, must not cost the user the forget list.
         missing = getattr(error, "sqlite_errorcode", 0) == sqlite3.SQLITE_ERROR
         if not _proves_damage(error) and not (missing and state != "ready"):
             raise
-        salt = None
-    if salt is None:
-        return "unreadable", secrets.token_bytes(32), []
+        salt = rows = None
+    if salt is None or rows is None:
+        # From this version on, the list is not in the index, so nothing of it is at stake.
+        return ("kept" if version >= SCHEMA_VERSION else "unreadable"), salt, []
     if state in ("older", "newer"):
         return "scope names only", salt, [row for row in rows if row[1] == "scope"]
     return "kept", salt, rows
 
 
 def _rebuild_plan(path: Path, preview_id: str | None, *found: Any) -> Row:
-    state, scopes, forget_list, _digest_of_file = found
+    state, scopes, forget_list, corrections, _digest_of_file = found
     current = _preview_id("rebuild", *found)
     return {
         "state": state,
         "index": str(path),
         "scopes_removed": scopes,
         "forget_list": forget_list,
+        "corrections_kept": None if corrections is None else len(corrections),
         "preview_id": current,
         "executed": _approved(preview_id, current),
     }
@@ -1061,28 +1313,41 @@ def _rebuild_plan(path: Path, preview_id: str | None, *found: Any) -> Row:
 def rebuild(preview_id: str | None = None) -> dict[str, Any]:
     """Preview emptying the index; with that preview's id, empty it.
 
-    The forget list stays. Import each scope again afterwards.
+    The forget list and the corrections stay. Import each scope again afterwards.
     """
     path = _existing()
-    _recognize(path)
-    salt, forgotten = secrets.token_bytes(32), []
+    version = _recognize(path)
+    fallback = _new_salt()
+    salt = None
     try:
         with _connect(path) as db, db:
             db.execute("BEGIN IMMEDIATE")
             state, old = _state(db), core.digest(path)
             scopes = _scopes(db) if state == "ready" else None
-            forget_list, salt, forgotten = _forget_list(db, state)
-            plan = _rebuild_plan(path, preview_id, state, scopes, forget_list, old)
-            if plan["executed"] and state != "damaged":
-                find = "SELECT name FROM sqlite_master WHERE type = 'table'"
-                for table in TABLES & {row["name"] for row in db.execute(find)}:
-                    db.execute(f"DROP TABLE {table}")
-                _create(db, salt, forgotten)
+            forget_list, salt, held = _index_forget_list(db, state, _version(db))
+            # None when they cannot be read, or are of a format this version does not know.
+            corrections = None
+            if state == "ready":
+                corrections = []
+                if _version(db) == SCHEMA_VERSION:
+                    corrections = [tuple(row) for row in db.execute("SELECT * FROM correction")]
+            elif state == "older" and version < IN_INDEX_VERSION:
+                corrections = []
+            plan = _rebuild_plan(path, preview_id, state, scopes, forget_list, corrections, old)
+            if plan["executed"]:
+                if salt is not None:
+                    _add_forgotten(salt, held)
+                if state != "damaged":
+                    find = "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    for table in (TABLES | {"forgotten"}) & {r["name"] for r in db.execute(find)}:
+                        db.execute(f"DROP TABLE {table}")
+                    _create(db, salt or fallback, corrections or [])
     except sqlite3.Error as error:
         if not _proves_damage(error):
             raise OSError(f"The evidence index could not be read: {error}") from error
         old = core.digest(path)
-        plan = _rebuild_plan(path, preview_id, "damaged", None, "unreadable", old)
+        kept = "kept" if version >= SCHEMA_VERSION else "unreadable"
+        plan = _rebuild_plan(path, preview_id, "damaged", None, kept, None, old)
     if plan["executed"] and plan["state"] == "damaged":
-        _install(path, salt, forgotten, old)
+        _install(path, salt or fallback, old)
     return plan

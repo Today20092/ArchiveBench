@@ -1118,8 +1118,10 @@ def build_parser() -> argparse.ArgumentParser:
         ("list", "Show the scopes, or one scope's documents and how its measurements relate"),
         ("inspect", "Show every stored fact of one document"),
         ("export", "Print the stored facts as JSON, or write them to a new file"),
+        ("correct", "Record a correction of one fact; the original stays"),
+        ("retract", "Withdraw a correction"),
         ("forget", "Remove one scope and refuse it later; a preview unless --execute"),
-        ("rebuild", "Replace the index, keeping the forget list; a preview unless --execute"),
+        ("rebuild", "Empty the index, keeping the forget list; a preview unless --execute"),
     ):
         action = actions.add_parser(name, help=summary, description=summary)
         action.add_argument(
@@ -1132,8 +1134,16 @@ def build_parser() -> argparse.ArgumentParser:
                 nargs="+",
                 help="Run folder, archive folder, or saved job JSON",
             )
-        if name == "inspect":
+        if name in ("inspect", "correct", "retract"):
             action.add_argument("document", help="Document id from `evidence list --scope`")
+        if name == "correct":
+            action.add_argument(
+                "field", help='A fact from inspect, such as "facts.settings.quality"'
+            )
+            action.add_argument("value", help='A number, a known word, true, false or "unknown"')
+            action.add_argument("--reference", help='One observation, such as "trials/1"')
+        if name == "retract":
+            action.add_argument("correction", type=int, help="Correction id from inspect")
         if name == "export":
             chosen = action.add_mutually_exclusive_group(required=True)
             chosen.add_argument(
@@ -1146,7 +1156,7 @@ def build_parser() -> argparse.ArgumentParser:
         elif name != "rebuild":
             action.add_argument(
                 "--scope",
-                required=name in ("import", "inspect", "forget"),
+                required=name in ("import", "inspect", "correct", "retract", "forget"),
                 help="Client or project name that keeps this evidence apart",
             )
         if name == "import":
@@ -1206,6 +1216,17 @@ def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
         emit(evidence.list_documents(args.scope) if args.scope else evidence.list_scopes())
     elif args.operation == "inspect":
         emit(evidence.inspect_document(args.scope, args.document))
+    elif args.operation == "correct":
+        given = args.value
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(given)
+            # Only numbers, true and false; other text stays a word.
+            given = parsed if isinstance(parsed, (int, float)) else given
+        given = None if given == "unknown" else given
+        target = (args.scope, args.document, args.field)
+        emit(evidence.correct(*target, given, args.reference))
+    elif args.operation == "retract":
+        emit(evidence.retract(args.scope, args.document, args.correction))
     elif args.operation == "export":
         value = evidence.export(None if args.all_scopes else args.scope)
         if args.output:
@@ -1234,14 +1255,17 @@ def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             again = ["rebuild"]
             if value["forget_list"] == "unreadable":
                 warnings.append(
-                    "The forget list cannot be read, so forgotten scopes would be accepted again. "
-                    "Run `evidence forget` for each of them after the rebuild."
+                    "This older index holds its own forget list, which cannot be read, so scopes "
+                    "forgotten with it would be accepted again. Run `evidence forget` for each of "
+                    "them after the rebuild."
                 )
             elif value["forget_list"] != "kept":
                 warnings.append(
                     "Forgotten scope names stay refused, but this version cannot recognize their "
                     "evidence under another scope name."
                 )
+            if value["corrections_kept"] is None:
+                warnings.append("Corrections in this index cannot be read and will be lost.")
         value["warnings"] = warnings
         if not value["executed"]:
             # Kept out of `next`: it needs a person's yes to this exact preview.
