@@ -23,11 +23,23 @@ archivebench --json bench "D:\Project\Originals" --output runs/fast --goal faste
 
 `--preset` alone selects `check`. For either other goal it fixes the encoder, effort and format and supplies the first quality. Omit encoder, effort and lane flags with a preset. Without one, choose one format (default `match-source`) and optionally repeat `--encoder` or `--effort`. Use the four-goal pack to compare formats.
 
-Each goal uses Thorough, full-frame VMAF and up to three suggested scenes by default. The floor defaults to 93 (75 to 99 in half steps). An optional positive GiB/hour limit applies to the combined tuning video. Allow extra space for retained streams and container overhead. Use `--purpose keep`, `edit` or `client` to try a [compatible local preference](web-ui.md#manage-local-preferences) first.
+Each goal defaults to Thorough, full-frame VMAF, a 45-minute allowance and up to three suggested scenes. The CLI uses five seconds per scene unless you set `--sample-seconds`. The floor defaults to 93 (75 to 99 in half steps). An optional positive GiB/hour limit applies to the combined tuning video. Allow extra space for retained streams and container overhead. Use `--purpose keep`, `edit` or `client` to try a [compatible local preference](web-ui.md#manage-local-preferences) first.
+
+The search varies one integer quality control per encoder and effort. The same number can mean different things across encoders. Some encoders offer only Balanced. Check unsupported efforts, failed hardware probes and skipped formats separately. The model cannot tune custom FFmpeg flags, choose a different format or predict how the footage will grade.
 
 The search tries up to seven quality settings per encoder and effort. After a clear miss it can skip the remaining scenes for that setting. For equal-length sections of one source, Smallest can also stop when the partial bytes already equal or exceed the best total. Read the result as the best passing choice found within the search. The runner freezes that choice before fresh checks. A failed fresh check cannot select a replacement.
 
 When the first setting comfortably exceeds the floor, Smallest can try a more compressed setting several steps away. A curve fitted to scores on one scene can suggest the next quality control. Only measured scores count. A prediction near the target never rounds a miss up to a pass.
+
+For Smallest or Fastest, [Bayesian search](optimization.md#choose-the-next-test) can weigh the likely improvement against the time to measure it. For an existing run, [compare the measured tradeoffs](optimization.md#set-your-limits) without another search.
+
+### Reuse a starting setting
+
+With `--search bayesian`, the CLI accepts `--prior-run RUN` or a path to its `results.json`. Use a single-format progressive run with complete, full-frame tuning measurements for an available encoder and effort. Match the recording modes, output pixel format and resolution policy, purpose (including omitted), hardware and tools. If the run is incompatible, omit the flag and start in a new folder.
+
+ArchiveBench chooses the prior setting with the smallest shortfall from the new floor, then the lowest cost for the new goal. It can estimate a starting quality from that encoder's tuning curve. The new plan stores the controls and a scope fingerprint. Old holdout scores and approvals do not carry over. A prior run takes precedence over slider history and cannot accompany `--preset`.
+
+The separate progressive cache indexes measurements by reference content, output properties, encoder controls, tools and environment. A matching score needs sufficient precision and an intact encoded file that passes its hash check. A new output folder can still reuse it. Cache entries can contain local paths. Keep them private along with run files. The default cache lives in `%LOCALAPPDATA%\ArchiveBench\measurements` or `~/.cache/ArchiveBench/measurements` without `LOCALAPPDATA`. Set `ARCHIVEBENCH_CACHE_DIR` to change it.
 
 ### Check scene coverage
 
@@ -49,15 +61,19 @@ archivebench pack runs/scout/results.json --quality-floor 94
 archivebench calibrate apply runs/scout/results.json --floor 94
 ```
 
-The first command saves available slots. The second previews a different floor for an existing Scout pack. The third updates that run and its report. Changing the floor reassesses existing scores without encoding. Balanced, Smallest and Fastest use the personal floor. Quality priority can aim higher. Smallest can disappear if nothing qualifies. Check each slot's target and evidence even when a preset file exists. Start a new single-goal search to tune for a different floor.
+The first command saves the frozen choice only if it passed fresh checks. A workspace record also skips saving an unqualified goal. The second previews a different floor for an existing Scout pack. The third updates that pack and its report. Balanced, Smallest and Fastest use the personal floor. Quality priority can aim higher. Smallest can disappear if nothing qualifies.
+
+For a single goal, `calibrate apply` and point refinement are unavailable. A stricter `optimize --quality-floor` can reject the frozen choice. A lower floor cannot rescue it. Start a new search to tune for a different floor.
 
 ### Resume and read the clock
 
 Repeat the same `bench` command and output path with an authorized `--budget` in minutes. Each invocation gets a new allowance. Keep the single-goal inputs unchanged. A frozen choice stays fixed on restart. Use a new folder for a changed search. Fast scoring, point refinement and shallower depths apply only to the broader comparison.
 
-Check `discovery.search_complete` separately from the score. A setting can pass fresh validation even if the time allowance cut the comparison short. If `frozen` is true, resuming checks the same choice. To compare the remaining settings, start a new search in another output folder. ArchiveBench can reuse matching verified measurements.
+Check `discovery.search_complete` separately from the score. A setting can pass fresh validation even if the time allowance cut the comparison short. Read `discovery.stops` when present. An untested quality control differs from an unmeasured section of an attempted setting. If `frozen` is true, resuming checks the same choice. To compare the remaining settings, start a new search in another output folder. ArchiveBench can reuse matching verified measurements.
 
 For a pack, upgrade from Scout to Quick, Standard and Thorough in the same folder. Keep the original samples. Quick adds target predictions, Standard adds eligible effort profiles and Thorough reserves 30% of the remaining time for fresh checks. Allow time for preparation, scoring, the pack and report. Check `budget_overrun_seconds` and unfinished work.
+
+The JSON `next` upgrade command carries forward explicit lanes, encoders, effort and nondefault sample, budget and scoring options. Review these before upgrading. For example, `--effort balanced` limits Standard to that effort. Earlier formats can remain in the results even when only selected formats receive new tests. Use a new folder to change the output policy of a named format.
 
 ```powershell
 archivebench bench "D:\Project\clip.mov" --output runs/scout --depth quick --budget 10

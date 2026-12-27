@@ -2,7 +2,11 @@
 
 ## Guided intake before encoding
 
+If the user asks whether another quality point is worth the time or space, check existing evidence first. Run `archivebench --json optimize RUN` with the [agreed limits](optimization.md#set-your-limits). Give the personal choice, the cost of the alternative and the weakest section for each format. Explain any missing choice. Keep measured starting points separate from validated results. Follow the [agent comparison procedure](../skills/archivebench/references/comparisons.md#compare-existing-measurements) for uncertainty, preferences and handoff.
+
 For an explicit preset check or a single size or speed goal, use [one-goal discovery](benchmark.md#check-a-preset-or-search-for-one-goal). Agree on the floor, one format, scene coverage, any video size cap and time allowance. Keep the saved preset and any proposed alternative distinct. Explain missing modes and the weakest tuning and fresh scores. Apply the [project accounting and recovery checks](archiving.md#plan-project-space) when planning an archive or checking a moved copy.
+
+For [Bayesian search](optimization.md#choose-the-next-test), record any prior run and minimum expected gain. Explain that more probes can cost more. Report the stopping reason and untested scope even when the winner passes. Separate elapsed search time, projected encoding time and the extra minutes per GiB saved. Do not infer a person's visual preference or vote for them.
 
 Default to the progressive comparison: `archivebench --json bench SOURCE --output RUN --depth scout`, then the same command with `--depth quick`, `standard` or `thorough` and the same `RUN` folder to reuse finished encodes. Follow [comparisons](../skills/archivebench/references/comparisons.md) for reading its results.
 

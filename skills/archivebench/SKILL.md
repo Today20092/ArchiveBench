@@ -17,7 +17,7 @@ license: MIT
 
 ## The work
 
-For a saved preset check or a single size or speed objective, follow [one-goal discovery](references/comparisons.md#one-goal) instead of Scout. For a moved archive or project restore, follow [recovery](references/archive-jobs.md#recovery).
+For an existing run, a personal choice or diminishing returns, [compare existing measurements](references/comparisons.md#compare-existing-measurements) before encoding. For a saved preset check, Bayesian search or a single size or speed objective, follow [one-goal discovery](references/comparisons.md#one-goal) instead of Scout. For a moved archive or project restore, follow [recovery](references/archive-jobs.md#recovery).
 
 Help the user decide how much space an encode saves, how long it takes, and whether its changes are acceptable. A keep-original recommendation is a successful outcome.
 

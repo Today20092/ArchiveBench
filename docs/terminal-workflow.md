@@ -23,6 +23,20 @@ Inspect the saved configuration before running. Setup defaults to `strategy: "fi
 
 Open `comparison-run/report.html` beside its companion media. At your acceptable quality, compare fastest/smallest measured choices. VMAF is not a quality percentage or grading guarantee. Projections cover video only; actual archive savings include retained streams. Incomplete measurements cannot establish a recommendation.
 
+## Compare existing measurements
+
+```powershell
+archivebench optimize comparison-run --quality-floor 93 --priority time --tolerance 0.5
+archivebench --json optimize comparison-run/results.json --priority storage
+archivebench ui --run comparison-run
+```
+
+The first two commands [compare measured choices](optimization.md) without writing a preset. In JSON, inspect `variants` by format, then `exploration` and `validated`. Read `choices.personal`, `choices.alternative` and `choices.reason`. The third command opens the run in the app. Use [Find your balance](web-ui.md#find-your-balance) for custom limits and **Save to preset library**. The separate `pack --save` command saves pack slots from progressive runs.
+
+Offline, open **Measured tradeoffs by format** in `report.html`. It uses the run's floor and default analysis preferences. Changing projected footage length leaves the sample totals intact. If filters hide the analysis, use **Quality filters and chart display → Reset exploration** to restore all sections, encoders and default limits.
+
+Select the format, Tab to **Inspect personal choice** and press Enter. This selects the matching setting and pins its alternative when available. Check **Your selection → Review footage** before **Use these settings**. The report can export inspected settings even when the evidence is provisional. Check the evidence label before reuse. The offline report cannot load local preferences, run a blind round or start a search.
+
 ## Review and save reusable settings
 
 ```powershell
@@ -32,7 +46,7 @@ archivebench review launch --results comparison-run/results.json --trial TRIAL_I
 
 The optional native viewer receives aligned exact files. Inspect movement, texture, noise and intended editing needs. It is silent; check audio separately. Browser previews are converted aids. Record only your actual decision using `review record` (see `--help`). Rejections can include objection timestamps. Regenerate the report with `archivebench report comparison-run/results.json` to include decisions.
 
-Use **Export portable preset** in the report for exact settings, tested scope and evidence. Legacy **Export archive settings** remains available; import it with:
+Use **Export reusable preset** for the settings, tested scope and evidence. **Copy message** prepares a request for an agent. Attach the file from **Export archive settings** if you use that message. To import those legacy settings, run the following commands.
 
 ```powershell
 archivebench preset import archive-settings.json --output preset.json --name "HEVC archive" --description "Reason for choosing these settings"

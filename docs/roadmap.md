@@ -4,7 +4,9 @@
 
 An editor should be able to choose a preset for the current project, explain the weakest result and reopen the project from another drive. The items below describe the intended outcome and its acceptance test. See the linked guides for available commands and supported workflows.
 
-Items 01–12 have implementations and synthetic regression coverage in this change. For 13, the repeatable comparison below covers one software encoder and one generated clip. It leaves real camera performance open. Item 14 needs a person to check a copy of a real project. Item 15 covers review, testing and publication.
+Items 01–12 have implementations and synthetic regression coverage. For 13, the original timing comparison below covers one software encoder and one generated clip. It leaves real camera performance open. Item 14 needs a person to check a copy of a real project. Item 15 covers review, testing and publication.
+
+The [optimization guide](optimization.md) covers the follow-up work in [#42](https://github.com/Today20092/ArchiveBench/issues/42) and its subissues [#43](https://github.com/Today20092/ArchiveBench/issues/43), [#44](https://github.com/Today20092/ArchiveBench/issues/44), [#45](https://github.com/Today20092/ArchiveBench/issues/45), [#46](https://github.com/Today20092/ArchiveBench/issues/46), [#47](https://github.com/Today20092/ArchiveBench/issues/47), [#48](https://github.com/Today20092/ArchiveBench/issues/48) and [#49](https://github.com/Today20092/ArchiveBench/issues/49).
 
 ## 1. Get the answer right
 
@@ -69,3 +71,24 @@ The repeat on revision `12da706` used a Ryzen 9 3950X, Python 3.15.3 and FFmpeg 
 All 20 runs saved and reloaded libx264 balanced Q28 for Smallest. The two tuning sections totaled 39,431 video bytes and the lowest tuning VMAF was 93.45. The fresh section scored 94.57. There were no failures, skips, missing answers, different winners or extra bytes. Each cold pack used eight measurements and validated two settings. Each cold single-goal run used seven measurements and validated one setting. Neither resumed path needed a new encode.
 
 The first complete tuning pass arrived earlier in all five cold pairs, by a median 1.68 seconds. The single-goal save finished earlier in four of five cold pairs, by a median 0.54 seconds across all pairs. The ranges overlap. Results for cached runs were mixed. This small synthetic comparison cannot establish a general speedup or a 100× gain on camera footage.
+
+## Compare search accuracy
+
+**Bayesian search without a percentage stop found more exact winners, at higher simulated cost.** It can keep testing for faster encodes after finding the quality boundary. A higher minimum expected gain can cut that work and miss better choices.
+
+The [simulation](../tests/compare_search.py) compares four searches against every allowed libx265 quality setting for Smallest and Fastest at a floor of 93. The stress test includes three sections, noise and some size caps. Of 64 cases, 48 had a passing setting. All 58 single-section grid cases had one.
+
+| Test | Search | Exact / missed best | Settings tried | Sections tested | Cost vs default | Worst excess |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Stress | Default | 44 / 4 | 321 | 618 | 0% | 21.767% |
+| Stress | Bayesian | 46 / 2 | 357 | 752 | +22.705% | 1.132% |
+| Stress | Bayesian 5% | 43 / 5 | 294 | 607 | −1.212% | 6.859% |
+| Stress | Bayesian 9% | 41 / 7 | 291 | 600 | −2.486% | 8.873% |
+| Grid | Default | 42 / 16 | 298 | 298 | 0% | 28.800% |
+| Grid | Bayesian | 58 / 0 | 330 | 330 | +12.833% | 0% |
+| Grid | Bayesian 5% | 32 / 26 | 196 | 196 | −34.766% | 7.200% |
+| Grid | Bayesian 9% | 26 / 32 | 185 | 185 | −38.565% | 18.136% |
+
+Exact and missed counts cover feasible cases. Work totals include every case. Cost sums simulated encoding and scoring time for sections actually tried. Worst excess measures how much larger or slower the chosen setting was than the true best passing one. A 9% stop still allowed an 18.136% gap on the grid.
+
+Every search found a passing setting when one existed. None reported a false pass or falsely claimed a complete Fastest search. These simulations measure neither fresh validation nor elapsed time on a computer. See [how to repeat the checks](development.md#remeasure-optimization).

@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="#install"><b>Install</b></a> · <a href="#quick-start">Quick start</a> · <a href="docs/web-ui.md">Web UI guide</a> · <a href="docs/roadmap.md">Roadmap</a> · <a href="docs/release-notes.md">Release notes</a> · <a href="https://github.com/Today20092/ArchiveBench/issues">Support</a> · <a href="#development">Build from source</a>
+  <a href="#install"><b>Install</b></a> · <a href="#quick-start">Quick start</a> · <a href="docs/optimization.md">Choose a setting</a> · <a href="docs/web-ui.md">Web UI guide</a> · <a href="docs/roadmap.md">Roadmap</a> · <a href="docs/release-notes.md">Release notes</a> · <a href="https://github.com/Today20092/ArchiveBench/issues">Support</a> · <a href="#development">Build from source</a>
 </p>
 
 <picture>
@@ -72,18 +72,19 @@ This opens a page in your browser that runs on your own computer. No footage is 
 
 1. **Choose footage.** Pick a clip you would normally archive. Motion, fine detail and dark scenes make the best test.
 2. **Run a Scout.** Start with a three-minute allowance for two settings per encoder on a five-second section. If you already have a preset, choose **Check on footage** in the Preset Library instead.
-3. **Review the presets.** Compare charts and stills, try the slider or the optional [blind A/B test](docs/web-ui.md#compare-two-encodes-blind), then save the presets you want.
+3. **Choose a setting.** Open [Find your balance](docs/web-ui.md#find-your-balance) to see what another 30 seconds buys you. Try the slider or a [blind A/B test](docs/web-ui.md#compare-two-encodes-blind), then save your choice.
 4. **Archive a project.** Open **Archive & Cleanup**, choose a folder and a saved preset, and run the preflight before you encode.
 
 Scout gives you starting settings. For a validated choice, check that the same setting passed your target on every tuning and fresh section. Check new recording modes separately. See the [Web UI guide](docs/web-ui.md).
 
 ### From the command line
 
-Every step also works in a terminal. Add `--json` for output that scripts and agents can read.
+Add `--json` for output that scripts and agents can read. The [terminal workflow](docs/terminal-workflow.md) covers review and export. Blind voting needs the Web UI.
 
 ```powershell
-# Find presets, then save them
+# Compare measured settings, then save the pack
 archivebench bench "D:\Project\clip.mov" --output runs/scout --depth scout
+archivebench optimize runs/scout --priority time --tolerance 0.5
 archivebench pack runs/scout/results.json --save "D:\Archive Presets"
 
 # Replace the example preset filename with a path printed by pack
@@ -111,6 +112,8 @@ Testing every setting would take hours. ArchiveBench starts small and adds tests
 | **Thorough** | about 45 min | Full scoring, plus a check on footage the earlier tests did not use. |
 
 Upgrade in the same folder to reuse finished encodes. These times are default allowances per run. The CLI starts with one scene for a pack. Use `--scenes 3` to request more.
+
+For a single size or speed goal, [Bayesian search](docs/optimization.md#choose-the-next-test) can estimate which setting is worth testing next. It can take more tests. Compare [search accuracy and cost](docs/roadmap.md#compare-search-accuracy) before setting an early stop.
 
 Quality is measured with [VMAF](https://github.com/Netflix/vmaf), a model that predicts how viewers rate a picture. It is not a percentage of the original quality, and it does not show whether footage will grade well. Read the [method and limits](docs/benchmark.md) before you rely on a score.
 
