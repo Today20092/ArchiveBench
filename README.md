@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="#install"><b>Install</b></a> · <a href="#quick-start">Quick start</a> · <a href="docs/optimization.md">Choose a setting</a> · <a href="docs/web-ui.md">Web UI guide</a> · <a href="docs/roadmap.md">Roadmap</a> · <a href="docs/release-notes.md">Release notes</a> · <a href="https://github.com/Today20092/ArchiveBench/issues">Support</a> · <a href="#development">Build from source</a>
+  <a href="#install"><b>Install</b></a> · <a href="#features">Features</a> · <a href="#quick-start">Quick start</a> · <a href="docs/web-ui.md">Web UI guide</a> · <a href="docs/roadmap.md">Roadmap</a> · <a href="docs/release-notes.md">Release notes</a> · <a href="https://github.com/Today20092/ArchiveBench/issues">Support</a> · <a href="#development">Build from source</a>
 </p>
 
 <picture>
@@ -23,18 +23,9 @@
   <img alt="The ArchiveBench Web UI with four measured presets (quality priority, balanced everyday, smallest storage, fastest encode) above charts of file size against encode time and quality against file size." src="docs/images/web-ui-light.png" width="1392">
 </picture>
 
-<p align="center"><sub>The numbers in this picture come from a generated test clip. Your footage gives different results.</sub></p>
-
 ## What it does
 
-Camera footage is large. Compressing it again saves space, but every encoder and quality setting gives a different mix of picture quality, file size and encoding time. The best mix depends on your camera and your computer. ArchiveBench measures it on your own clips.
-
-- **Tests your hardware.** It finds which CPU and GPU encoders (H.264, H.265, AV1, VP9) can handle your clip's color format and bit depth.
-- **Compares up to four presets.** Compare quality, everyday use, size and speed. Or [check a saved preset or search for one goal](docs/benchmark.md#check-a-preset-or-search-for-one-goal).
-- **Lets your eyes decide.** Slide between moving clips of your own footage, from the original down to the smallest file, and stop at the smallest one you are okay with. ArchiveBench saves that setting as a preset.
-- **Warns you early.** It flags 10-bit files that free DaVinci Resolve may not open, slow hard disks, low disk space, timecode, extra audio tracks and laptop heat.
-- **Makes verified copies.** Archive jobs encode a project folder, check every output and resume after an interruption.
-- **Keeps originals.** Nothing is deleted until you accept the copies and approve the exact list of files to delete.
+Camera footage is large. Compressing it again saves space, but the best setting depends on your camera and your computer. ArchiveBench measures it on your own clips, then makes smaller copies of finished projects and checks every one. No footage is uploaded, and no original is deleted until you accept the copies and approve the exact list.
 
 Windows is the tested platform. macOS, Linux and their hardware encoders are experimental. Automated checks on x86_64 Linux cover the Python tests, reports, the Web UI in a headless browser, the installed package and archives moved between Windows and Linux, all with generated footage. Linux desktops, GPU encoders and real footage are untested there. HDR, interlaced and variable-frame-rate footage are not supported.
 
@@ -61,6 +52,88 @@ archivebench doctor
 The installer uses the current `main` branch. The [v0.2.0 release](https://github.com/Today20092/ArchiveBench/releases/tag/v0.2.0) is older and does not have the Web UI or the `bench` command shown below. See [installation](docs/installation.md) for manual steps and a check-only mode.
 
 To see a report first, download the [synthetic demo](https://github.com/Today20092/ArchiveBench/releases/download/v0.2.0/archivebench-synthetic-demo.zip), extract the whole ZIP and open `report.html`.
+
+## Features
+
+### Find your setting
+
+- **Tests your hardware.** It finds which CPU and GPU encoders (H.264, H.265, AV1, VP9) can handle your clip's color format and bit depth.
+- **Picks the test scenes.** It looks for typical, busy, dark and grainy moments, so you don't have to choose them.
+- **Compares up to four presets.** Compare quality, everyday use, size and speed. Or [check a saved preset or search for one goal](docs/benchmark.md#check-a-preset-or-search-for-one-goal).
+- **Lets your eyes decide.** Slide between moving clips of your own footage, from the original down to the smallest file, or take a [blind A/B test](docs/web-ui.md#compare-two-encodes-blind). Save the setting you like as a preset.
+- **Warns you early.** It flags 10-bit files that free DaVinci Resolve may not open, slow hard disks, low disk space, timecode, extra audio tracks and laptop heat.
+
+### Archive finished projects
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/projects-dark.webp">
+  <img alt="The ArchiveBench project list. Garden Wedding went down to about a third of its size and is ready to check, Travel Film is ready to run, and City Interview is not started." src="docs/images/projects-light.webp" width="1280">
+</picture>
+
+- **One next step.** Each project shows where it stands and one button to continue.
+- **Look first.** See [what a folder holds](docs/project-contents.md) and what a smaller copy would free. This changes nothing.
+- **Your choice for each file.** [Choose for the whole project](docs/web-ui.md#choose-what-becomes-smaller), a group or a single file. A file that would not get smaller keeps its original.
+- **Verified copies.** ArchiveBench checks every output. If a job stops, run it again and it skips the files that are done.
+
+### Compare before you accept
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/check-dark.webp">
+  <img alt="The Check step for a project, showing the same moment of a clip with a switch between the original and the smaller copy." src="docs/images/check-light.webp" width="1280">
+</picture>
+
+- **Worst moments.** See [the places where a copy differs most](docs/web-ui.md#check-the-copies), and switch between the original and the copy.
+- **Safe cleanup.** Deleting originals is a separate step. It needs your acceptance and your approval of each file.
+
+### Keep the archive safe
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/health-dark.webp">
+  <img alt="The Archive health page, saying that all three files were unchanged, with the date of the next check and a list of files to use in a practice restore." src="docs/images/health-light.webp" width="1280">
+</picture>
+
+- **Health checks.** [Check every copy](docs/web-ui.md#archive-health) for damage or missing files, on the drive where it is now.
+- **Practice restores.** Copy a few files to a new folder and check them there, before you need them.
+- **Problem reports.** [Write down a bad result](docs/problem-reports.md) when you find one, even years later.
+
+The pictures on this page use generated test footage. Your footage gives different results.
+
+### More from the command line
+
+Most of these commands only read your files. Each guide says what its command saves.
+
+<details>
+<summary>Before you archive</summary>
+
+| Question | Command |
+| --- | --- |
+| Do I already have copies of these files? | [`archivebench copies`](docs/existing-copies.md) |
+| Which files does my edit use? | [`archivebench selections`](docs/edit-selections.md) |
+| Will a smaller picture leave room to crop? | [`archivebench reframe`](docs/reframe.md) |
+| What fits in the space I have? | [`archivebench contents --fit-reserve-bytes`](docs/project-contents.md) |
+| Is it cheaper to keep originals or replace them? | [`archivebench ownership`](docs/ownership-costs.md) |
+| Which defects did the encode add? | [`archivebench defects`](docs/added-defects.md), with `--views` for side-by-side pictures |
+| How much does the encode differ under my LUT? | [`archivebench look`](docs/look-check.md) |
+| Which recording mode does this clip use? | [`archivebench scan CLIP --identify`](docs/recording-modes.md), for Panasonic Lumix cameras |
+
+</details>
+
+<details>
+<summary>After you archive, and for clients</summary>
+
+| Question | Command |
+| --- | --- |
+| Is my archive still intact? | [`archivebench recovery health`](docs/archive-health.md) |
+| Can I really restore from it? | [`archivebench recovery rehearse`](docs/archive-health.md#rehearse-a-restore) |
+| How much space did I gain, and what needs attention? | [`archivebench overview`](docs/overview.md) |
+| Does this plan fit my client's rules? | [`archivebench client check`](docs/client-rules.md), or make them binding with `job create --client-rules` |
+| Which setting should I test first for this client? | [`archivebench suggest`](docs/suggestions.md) |
+| Would that order have worked on my earlier projects? | [`archivebench replay`](docs/replay.md) |
+| How good were the time estimates so far? | [`archivebench timing`](docs/timing.md) |
+| Would another computer finish sooner? | [`archivebench offload`](docs/offload.md) |
+| What can I give my client as a report? | [`archivebench overview --redact`](docs/overview.md#a-report-for-a-client) |
+
+</details>
 
 ## Quick start
 
@@ -140,40 +213,8 @@ Start from a preset you measured, or from a built-in starter (`archivebench pres
 - **Recovery.** [Export an inventory](docs/archiving.md#check-a-moved-archive), check a moved archive without the source drive, also between Windows and Linux, and relink a copy of the editing project.
 - **Resume.** Run the same `job run` command again. Verified files are skipped, and an interrupted file starts again.
 - **Files that don't fit.** A file that cannot be preserved, or would not get smaller, keeps its original.
-- **Look first.** `archivebench contents FOLDER` [shows what a finished project holds](docs/project-contents.md) and what a smaller copy would really free. It changes nothing. In the Web UI, open the project folder to see the same and [choose what becomes smaller](docs/web-ui.md#choose-what-becomes-smaller).
-- **Check a camera mode.** `archivebench scan CLIP --identify --camera S5M2X` [lists the Lumix recording modes](docs/recording-modes.md) that could match a clip. The camera and V-Log come from the file when the camera noted them. Six S5IIX modes agree with original files; the others come from the manuals only.
 - **Send to.** In Windows Explorer, right-click footage and choose **Send to > Archive footage**. See [Windows Send to](docs/windows-send-to.md).
 - **Workspace folder.** `archivebench workspace init "D:\ArchiveBench Workspace"` creates one folder for your cameras, presets, benchmarks and projects. It holds plain Markdown notes that you or an agent can read.
-
-### Check a project before you archive it
-
-These commands only read your files. They change nothing.
-
-| Question | Command |
-| --- | --- |
-| Do I already have copies of these files? | [`archivebench copies`](docs/existing-copies.md) |
-| Which files does my edit use? | [`archivebench selections`](docs/edit-selections.md) |
-| Will a smaller picture leave room to crop? | [`archivebench reframe`](docs/reframe.md) |
-| What fits in the space I have? | [`archivebench contents --fit-reserve-bytes`](docs/project-contents.md) |
-| Is it cheaper to keep originals or replace them? | [`archivebench ownership`](docs/ownership-costs.md) |
-| Which defects did the encode add? | [`archivebench defects`](docs/added-defects.md), with `--views` for side-by-side pictures |
-| How much does the encode differ under my LUT? | [`archivebench look`](docs/look-check.md) |
-
-### Look after finished archives
-
-The Web UI can also [check an archive, practise a restore](docs/web-ui.md#archive-health) and [record problems](docs/web-ui.md#problems) on a project page.
-
-| Question | Command |
-| --- | --- |
-| Is my archive still intact? | [`archivebench recovery health`](docs/archive-health.md) |
-| Can I really restore from it? | [`archivebench recovery rehearse`](docs/archive-health.md#rehearse-a-restore) |
-| How much space did I gain, and what needs attention? | [`archivebench overview`](docs/overview.md) |
-| Does this plan fit my client's rules? | [`archivebench client check`](docs/client-rules.md), or make them binding with `job create --client-rules` |
-| Which setting should I test first for this client? | [`archivebench suggest`](docs/suggestions.md) |
-| Would that order have worked on my earlier projects? | [`archivebench replay`](docs/replay.md) |
-| How good were the time estimates so far? | [`archivebench timing`](docs/timing.md) |
-| Would another computer finish sooner? | [`archivebench offload`](docs/offload.md) |
-| What can I give my client as a report? | [`archivebench overview --redact`](docs/overview.md#a-report-for-a-client) |
 
 After archiving, record what you saw in a clip with [`archivebench problem`](docs/problem-reports.md). Archive jobs also [learn how long each step takes](docs/timing.md) on your computer.
 
