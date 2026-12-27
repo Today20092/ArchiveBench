@@ -271,6 +271,7 @@ EXAMPLES = {
     "workspace": "archivebench --json workspace init D:/ArchiveWorkspace",
     "evidence": 'archivebench --json evidence import runs/scout --scope "Client A"',
     "defects": "archivebench --json defects clip.mov encode.mkv --start 12 --seconds 10",
+    "look": "archivebench --json look clip.mov encode.mkv --lut my.cube --lut-kind look",
     "ui": "archivebench ui --run runs/scout",
 }
 
@@ -1181,6 +1182,37 @@ def build_parser() -> argparse.ArgumentParser:
     )
     defects.add_argument(
         "--seconds", type=float, help="Length of the section; default: to the end of the source"
+    )
+    look = commands.add_parser(
+        "look",
+        help="Apply one LUT and stress chain to a source section and its encode",
+        description="Report how much source and encode differ under the same LUT and stress "
+        "steps. Read-only: values, no verdict, never mixed with scores or a run.",
+    )
+    look.add_argument("source", type=Path, help="Original clip")
+    look.add_argument("encode", type=Path, help="Encode of that section")
+    look.add_argument("--start", type=float, default=0, help="Source seconds where it begins")
+    look.add_argument("--seconds", type=float, help="Length of the section; default: to the end")
+    look.add_argument("--lut", type=Path, help="3D LUT file applied to both sides")
+    look.add_argument("--lut-kind", choices=("technical", "look"), help="What the LUT does")
+    look.add_argument(
+        "--source-state", choices=("original", "baked-look", "finished-export"), help="Your word"
+    )
+    look.add_argument(
+        "--transfer",
+        choices=("bt709", "smpte170m", "iec61966-2-1", "bt2020-10", "vlog", "other-log"),
+        help="Your word, for an untagged source",
+    )
+    look.add_argument(
+        "--matrix",
+        choices=("bt709", "smpte170m", "bt470bg", "bt2020nc"),
+        help="Your word, for an untagged source",
+    )
+    look.add_argument("--range", choices=("tv", "pc"), help="Your word, for an untagged source")
+    look.add_argument(
+        "--allow-double-transform",
+        action="store_true",
+        help="Apply a technical LUT to a source you stated as graded",
     )
     ui = commands.add_parser(
         "ui",
@@ -2321,6 +2353,24 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             from .defects import compare
 
             emit(compare(args.source, args.encode, args.start, args.seconds))
+        elif args.command == "look":
+            from .looks import check
+
+            emit(
+                check(
+                    args.source,
+                    args.encode,
+                    args.start,
+                    args.seconds,
+                    args.lut,
+                    args.lut_kind,
+                    args.source_state,
+                    args.transfer,
+                    args.matrix,
+                    args.range,
+                    args.allow_double_transform,
+                )
+            )
         elif args.command == "evidence":
             run_evidence(args, emit)
         elif args.command == "ui":
