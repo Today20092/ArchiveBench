@@ -8,6 +8,9 @@ Portable encoder settings with their explanation and any historical measurement 
 **Archive job**:
 A project-specific snapshot of a preset, source/output folders and per-file exceptions. Execution records verification and actual savings without changing the portable preset.
 
+**Project** (Web UI):
+A finished project's source folder and, once it exists, its archive folder. The project list only remembers these folders; the archive's own records say where the project stands.
+
 **Contents preview**:
 A read-only account of a finished project folder: suggested file groups, uncertain files and storage choices. It approves and deletes nothing, and saves no choice.
 

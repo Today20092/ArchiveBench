@@ -68,12 +68,12 @@ To see a report first, download the [synthetic demo](https://github.com/Today200
 archivebench ui
 ```
 
-This opens a page in your browser that runs on your own computer. No footage is uploaded.
+This opens a page in your browser that runs on your own computer. No footage is uploaded. It starts at your projects. Open **Find Presets** first to measure a setting.
 
 1. **Choose footage.** Pick a clip you would normally archive. Motion, fine detail and dark scenes make the best test.
 2. **Run a Scout.** Start with a three-minute allowance for two settings per encoder on a five-second section. If you already have a preset, choose **Check on footage** in the Preset Library instead.
 3. **Choose a setting.** Open [Find your balance](docs/web-ui.md#find-your-balance) to see what another 30 seconds buys you. Try the slider or a [blind A/B test](docs/web-ui.md#compare-two-encodes-blind), then save your choice.
-4. **Archive a project.** Open **Archive & Cleanup**, choose a folder and a saved preset, and run the preflight before you encode.
+4. **Archive a project.** Under **Projects**, open the folder of a finished project. Five steps take you from [looking inside to freeing up space](docs/web-ui.md#the-five-steps). No original is deleted unless you accept the copies and approve the exact list.
 
 Scout gives you starting settings. For a validated choice, check that the same setting passed your target on every tuning and fresh section. Check new recording modes separately. See the [Web UI guide](docs/web-ui.md).
 
@@ -140,7 +140,7 @@ Start from a preset you measured, or from a built-in starter (`archivebench pres
 - **Recovery.** [Export an inventory](docs/archiving.md#check-a-moved-archive), check a moved archive without the source drive, also between Windows and Linux, and relink a copy of the editing project.
 - **Resume.** Run the same `job run` command again. Verified files are skipped, and an interrupted file starts again.
 - **Files that don't fit.** A file that cannot be preserved, or would not get smaller, keeps its original.
-- **Look first.** `archivebench contents FOLDER` [shows what a finished project holds](docs/project-contents.md) and what a smaller copy would really free. It changes nothing. In the Web UI, scan a project folder under **Archive & Cleanup** to [choose what becomes smaller](docs/web-ui.md#choose-what-becomes-smaller).
+- **Look first.** `archivebench contents FOLDER` [shows what a finished project holds](docs/project-contents.md) and what a smaller copy would really free. It changes nothing. In the Web UI, open the project folder to see the same and [choose what becomes smaller](docs/web-ui.md#choose-what-becomes-smaller).
 - **Check a camera mode.** `archivebench scan CLIP --identify --camera S5M2X` [lists the Lumix recording modes](docs/recording-modes.md) that could match a clip. The entries come from the manuals and are not yet checked against real files.
 - **Send to.** In Windows Explorer, right-click footage and choose **Send to > Archive footage**. See [Windows Send to](docs/windows-send-to.md).
 - **Workspace folder.** `archivebench workspace init "D:\ArchiveBench Workspace"` creates one folder for your cameras, presets, benchmarks and projects. It holds plain Markdown notes that you or an agent can read.
@@ -160,6 +160,8 @@ These commands only read your files. They change nothing.
 | How much does the encode differ under my LUT? | [`archivebench look`](docs/look-check.md) |
 
 ### Look after finished archives
+
+The Web UI can also [check an archive, practise a restore](docs/web-ui.md#archive-health) and [record problems](docs/web-ui.md#problems) on a project page.
 
 | Question | Command |
 | --- | --- |

@@ -1474,8 +1474,8 @@ def build_parser() -> argparse.ArgumentParser:
     ui.add_argument("--run", type=Path, dest="run_dir", help="Preload an existing benchmark run")
     ui.add_argument(
         "--view",
-        choices=("bench", "library", "archive", "cleanup"),
-        default="bench",
+        choices=("projects", "bench", "library", "archive", "cleanup"),
+        default="projects",
         help="First screen",
     )
     ui.add_argument("--no-browser", action="store_true", help="Do not open a browser")

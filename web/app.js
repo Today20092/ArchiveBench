@@ -19,6 +19,7 @@ import { pareto } from '../report/math.js';
 import { esc, renderOptimization, searchTrace } from '../report/optimization.js';
 import { blindEvidence, openBlind } from './blind.js';
 import { createProjectFlow } from './project.js';
+import { mountProjects } from './projects/main.tsx';
 
 const $ = (id) => document.getElementById(id);
 const csrfToken = document.querySelector('meta[name="archivebench-csrf"]')?.getAttribute('content') ?? '';
@@ -164,6 +165,11 @@ function setStatus(message, isError = false) {
   el.className = isError ? 'status-line danger-text' : 'status-line';
 }
 
+// Work of one screen reports there only; it may finish after the person moved on.
+function setBenchStatus(message, isError = false) {
+  if (!$('panel-bench').hidden) setStatus(message, isError);
+}
+
 async function apiGet(url) {
   const res = await fetch(url, { cache: 'no-store' });
   const data = await res.json();
@@ -185,9 +191,14 @@ async function apiPost(url, body = {}) {
   return data;
 }
 
-// Accessible WAI-ARIA tabs with roving tabindex & Arrow/Home/End keys.
-const tabs = ['bench', 'library', 'archive'];
+// Accessible WAI-ARIA tabs with roving tabindex & Arrow/Home/End keys. The router in
+// web/projects/ owns the address; it calls showTab() for the tab that belongs to it.
+const tabs = ['projects', 'bench', 'library'];
 function activateTab(name, focusTab = false) {
+  projects.tab(name);
+  if (focusTab) $(`tab-${name}`).focus();
+}
+function showTab(name) {
   if ($(`tab-${name}`).getAttribute('aria-selected') !== 'true') {
     // A new workspace starts at its top, without the previous one's status line.
     window.scrollTo(0, 0);
@@ -196,11 +207,9 @@ function activateTab(name, focusTab = false) {
   for (const id of tabs) {
     const selected = id === name;
     const tab = $(`tab-${id}`);
-    const panel = $(`panel-${id}`);
     tab.setAttribute('aria-selected', String(selected));
     tab.tabIndex = selected ? 0 : -1;
-    panel.hidden = !selected;
-    if (selected && focusTab) tab.focus();
+    $(`panel-${id}`).hidden = !selected;
   }
   if (name === 'library') {
     refreshLibrary().catch((err) => setStatus(err.message, true));
@@ -226,16 +235,100 @@ for (let i = 0; i < tabs.length; i += 1) {
   });
 }
 
-function setArchiveSubmode(mode) {
-  const isCleanup = mode === 'cleanup';
-  $('mode-archive-btn').setAttribute('aria-pressed', String(!isCleanup));
-  $('mode-cleanup-btn').setAttribute('aria-pressed', String(isCleanup));
-  $('archive-subpanel').hidden = isCleanup;
-  $('cleanup-subpanel').hidden = !isCleanup;
+const jobPath = (output) => `${output}.job.json`;
+
+// The archive screen for one step of a project. It opens the project's own folders, so that
+// nobody types a path twice. "clips" has no project: there the person picks clips from a list.
+function showArchive(step, shown) {
+  if (step !== archiveView.step) setStatus('');
+  $('panel-archive').hidden = !step;
+  archiveView.step = step;
+  if (!step) return;
+  $('panel-archive').dataset.step = step;
+  const cleanup = step === 'check' || step === 'free';
+  $('archive-subpanel').hidden = cleanup;
+  $('cleanup-subpanel').hidden = !cleanup;
+  $('archive-wait').hidden = true;
+  if (step === 'clips') {
+    if (project.active()) project.close();
+    clearPreflight();
+    return;
+  }
+  archiveView.project = shown;
+  if (cleanup) showCleanup(shown);
+  else if (step === 'choose') showChoices(shown);
+  else showJob(shown);
+}
+const archiveView = { step: null, project: null };
+
+function showChoices(shown) {
+  if (project.source() === shown.source) return;
+  $('archive-source-input').value = shown.source;
+  // A folder that already holds an archive takes no second job.
+  const output = shown.files === undefined ? shown.output : `${shown.output} 2`;
+  project.open(shown.source, output || '').catch((err) => showToast(err.message));
 }
 
-$('mode-archive-btn').addEventListener('click', () => setArchiveSubmode('archive'));
-$('mode-cleanup-btn').addEventListener('click', () => setArchiveSubmode('cleanup'));
+const stateLoaded = Promise.withResolvers();
+async function showJob(shown) {
+  const card = $('archive-preflight-card');
+  const wait = $('archive-wait');
+  // After a reload the server first tells whether a job is running.
+  await stateLoaded.promise;
+  if (archiveView.step !== 'archive' || archiveView.project.id !== shown.id) return;
+  const mine = state.archivePreflight?.job_path === jobPath(shown.output);
+  $('archive-stale').hidden = !(mine && project.unsaved() && project.source() === shown.source);
+  // A finished archive has nothing left to run; its result stays until the person moves on.
+  const finished = shown.files !== undefined && !shown.counts.unfinished && !shown.counts.failed;
+  card.hidden = !mine || (finished && $('archive-progress').hidden);
+  if (mine) return;
+  if (state.archiveRunning) {
+    card.hidden = state.runningJob !== jobPath(shown.output);
+    wait.hidden = !card.hidden;
+    wait.textContent = 'Another project is being archived. This one can start when it is done.';
+    return;
+  }
+  if (finished) return;
+  wait.hidden = false;
+  wait.textContent = 'Checking the saved job. This tests one frame of each clip…';
+  try {
+    const plan = await apiPost('/api/project/job', { id: shown.id });
+    if (archiveView.step !== 'archive' || archiveView.project.id !== shown.id) return;
+    showPreflight(plan);
+    $('archive-stale').hidden = !(project.unsaved() && project.source() === shown.source);
+    wait.hidden = true;
+  } catch (err) {
+    if (archiveView.project.id === shown.id) wait.textContent = `The saved job cannot run now: ${err.message}`;
+  }
+}
+
+function showCleanup(shown) {
+  if (state.cleanupRoot === shown.output) return;
+  state.cleanupRoot = shown.output;
+  state.cleanupInspection = null;
+  state.cleanupPreview = null;
+  state.cleanupSelected = new Set();
+  $('cleanup-state-box').innerHTML = '';
+  $('cleanup-accept-card').hidden = true;
+  $('cleanup-preview-card').hidden = true;
+  syncCleanup();
+}
+
+const projects = mountProjects($('app-root'), {
+  apiGet,
+  apiPost,
+  browse: openFsDialog,
+  toast: showToast,
+  clip: openClip,
+  showTab,
+  showArchive,
+});
+
+async function openClip(path) {
+  await projects.clips();
+  $('archive-source-input').value = path;
+  scanArchive(true);
+}
 
 $('theme-toggle').addEventListener('click', () => {
   const light = document.documentElement.classList.toggle('light');
@@ -468,7 +561,7 @@ async function inspectFootage(probe = false) {
     }
     renderMatrix();
     renderClipsSummary();
-    setStatus(`Inspected ${plural(matrix.clips.length, 'clip')}.`);
+    setBenchStatus(`Inspected ${plural(matrix.clips.length, 'clip')}.`);
     if (!state.scenes.length) {
       await loadSuggestedScenes();
     }
@@ -485,7 +578,7 @@ async function loadSuggestedScenes() {
   if (!paths.length || !state.matrix) return;
   const request = ++sceneRequest;
   const count = Number($('bench-scene-count').value);
-  setStatus('Suggesting distinct sample scenes…');
+  setBenchStatus('Suggesting distinct sample scenes…');
   try {
     const data = await apiPost('/api/scenes', { paths, count, sample_seconds: 5.0,
       reserve_validation: Boolean($('bench-goal').value) });
@@ -495,7 +588,7 @@ async function loadSuggestedScenes() {
       enabled: idx === 0,
     }));
     renderScenes();
-    setStatus(`Suggested ${plural(state.scenes.length, 'scene')}. Tick the ones to include.`);
+    setBenchStatus(`Suggested ${plural(state.scenes.length, 'scene')}. Tick the ones to include.`);
   } catch (err) {
     if (request !== sceneRequest) return;
     setStatus(err.message, true);
@@ -882,7 +975,7 @@ async function launchBenchmark(action, body, {depth, budget_minutes} = body) {
     if (action === 'resume' && !$('panel-bench').hidden) $('bench-stop-btn').focus();
   } catch (err) {
     if (ticket !== benchAction) return;
-    if (!$('panel-bench').hidden) setStatus(err.message, true);
+    setBenchStatus(err.message, true);
     showToast(err.message);
     await refreshRun(state.activeRunId, ticket);
   } finally {
@@ -1699,7 +1792,7 @@ $('refine-btn').addEventListener('click', async () => {
     showToast(res.note || `Added Q${res.quality} measurement.`);
   } catch (err) {
     if (ticket !== benchAction) return;
-    if (!$('panel-bench').hidden) setStatus(err.message, true);
+    setBenchStatus(err.message, true);
     showToast(err.message);
     await refreshRun(state.activeRunId, ticket);
   }
@@ -2117,8 +2210,8 @@ function renderLibrary() {
   document.querySelectorAll('[data-use-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
       syncArchivePresetDropdown(btn.dataset.usePreset);
-      setArchiveSubmode('archive');
-      activateTab('archive');
+      showToast('This preset is chosen for your next archive.');
+      projects.choose();
     });
   });
   document.querySelectorAll('[data-del-preset]').forEach((btn) => {
@@ -2197,7 +2290,7 @@ $('confirm-preset-ok').addEventListener('click', async () => {
   }
 });
 
-// Workspace 3: Archive & Cleanup.
+// The archive job, its check and the deletion of originals.
 $('archive-browse-btn').addEventListener('click', () =>
   openFsDialog((picked) => {
     $('archive-source-input').value = picked;
@@ -2244,8 +2337,8 @@ async function scanArchive(asList = false) {
     showToast('Enter a source folder or clip path.');
     return;
   }
-  if (!asList && paths.length === 1 && (await project.open(paths[0]))) return;
   try {
+    if (!asList && paths.length === 1 && (await projects.open(paths[0], 'choose'))) return;
     const data = await apiPost('/api/archive/scan', {
       paths,
       preset_path: $('archive-preset-select').value || null,
@@ -2368,7 +2461,12 @@ function showPreflight(res) {
     )
     .join('');
   renderAdvisories('archive-advisories', res.advisories || [], 'Things to know before archiving');
+  $('archive-stale').hidden = true;
+  $('archive-run-btn').hidden = false;
+  if (!state.archiveRunning) $('archive-progress').hidden = true;
   syncArchive();
+  projects.changed();
+  if (archiveView.step !== 'archive') projects.step(res.project_id, 'archive');
 }
 
 $('archive-preflight-btn').addEventListener('click', async () => {
@@ -2398,10 +2496,19 @@ $('archive-accept-suitability').addEventListener('change', (e) => {
   syncArchive();
 });
 
-$('archive-to-cleanup-btn').addEventListener('click', () => {
-  setArchiveSubmode('cleanup');
-  inspectCleanup();
-});
+$('archive-to-cleanup-btn').addEventListener('click', () => projects.step(archiveView.project.id, 'check'));
+
+function showRunning(job) {
+  state.archiveRunning = true;
+  state.runningJob = job;
+  $('archive-run-btn').disabled = true;
+  $('archive-stop-btn').hidden = false;
+  $('archive-progress').hidden = false;
+  $('archive-to-cleanup-btn').hidden = true;
+  $('archive-progress-title').textContent = 'Archiving verified copies…';
+  $('archive-log-box').textContent = '';
+  $('archive-result').hidden = true;
+}
 
 $('archive-run-btn').addEventListener('click', async () => {
   if (!state.archivePreflight?.job_path) return;
@@ -2411,14 +2518,7 @@ $('archive-run-btn').addEventListener('click', async () => {
       job_id: state.archivePreflight.job_id,
       accept_uncertain_suitability: $('archive-accept-suitability').checked,
     });
-    state.archiveRunning = true;
-    $('archive-run-btn').disabled = true;
-    $('archive-stop-btn').hidden = false;
-    $('archive-progress').hidden = false;
-    $('archive-to-cleanup-btn').hidden = true;
-    $('archive-progress-title').textContent = 'Archiving verified copies…';
-    $('archive-log-box').textContent = '';
-    $('archive-result').hidden = true;
+    showRunning(state.archivePreflight.job_path);
   } catch (err) {
     setStatus(err.message, true);
     showToast(err.message);
@@ -2431,24 +2531,24 @@ $('archive-stop-btn').addEventListener('click', async () => {
 });
 
 // Cleanup sub-panel.
-$('cleanup-browse-btn').addEventListener('click', () =>
-  openFsDialog((picked) => {
-    $('cleanup-output-input').value = picked;
-    inspectCleanup();
-  }),
-);
 $('cleanup-inspect-btn').addEventListener('click', () => inspectCleanup());
 $('cleanup-preview-btn').addEventListener('click', () => previewCleanup());
 
 async function inspectCleanup() {
-  const outputRoot = $('cleanup-output-input').value.trim();
-  if (!outputRoot) return;
+  const outputRoot = state.cleanupRoot;
+  const note = $('cleanup-inspect-note');
+  $('cleanup-inspect-btn').disabled = true;
+  note.textContent = 'Reading every copy and its original…';
   try {
     const data = await apiPost('/api/cleanup/inspect', { output_root: outputRoot });
+    if (state.cleanupRoot !== outputRoot) return;
     renderCleanupState(data);
     $('cleanup-accept-card').hidden = !data.mapping.length;
+    note.textContent = '';
   } catch (err) {
-    showToast(err.message);
+    note.textContent = err.message;
+  } finally {
+    $('cleanup-inspect-btn').disabled = false;
   }
 }
 
@@ -2468,7 +2568,7 @@ function renderCleanupState(data) {
     const current = rec && rec.binding === data.binding;
     const [cls, text] = !current ? ['', '○ Not recorded'] : rec.decision === 'accept' ? ['ok', '✓ Accepted'] : ['danger', '✕ Rejected'];
     return `<div class="accept-tile">
-      <dt>${esc(kind)}</dt>
+      <dt>${esc(ACCEPTANCES[kind])}</dt>
       <dd><span class="chip ${cls}">${text}</span>${current && rec.reviewer ? `<span class="note" style="display:block;margin-top:8px">by ${esc(rec.reviewer)}</span>` : ''}</dd>
     </div>`;
   };
@@ -2480,13 +2580,18 @@ function renderCleanupState(data) {
       <div class="accept-tile count"><dt>Eligible for deletion</dt><dd>${data.eligible.length}</dd></div>
     </dl>
     <p class="note">${plural(data.mapping.length, 'verified archive copy').replace('copys', 'copies')}. ${esc(data.caveat || '')}</p>
+    ${data.client_rule ? `<div class="callout"><strong>These originals stay</strong><p>${esc(data.client_rule)}</p></div>` : ''}
     ${data.gaps.length ? `<div class="callout"><strong>Preservation gaps: keep the originals</strong>${data.gaps.map((gap) => `<p>${esc(gap)}</p>`).join('')}</div>` : ''}
   </div>`;
   syncCleanup();
 }
 
+const ACCEPTANCES = { visual: 'Looked at', editor: 'Tested in the editor', 'quality-tradeoff': 'Accepted without looking' };
+$('accept-kind').addEventListener('change', () => {
+  for (const field of document.querySelectorAll('#cleanup-accept-card [data-editor]')) field.hidden = $('accept-kind').value !== 'editor';
+});
 $('accept-submit-btn').addEventListener('click', async () => {
-  const outputRoot = $('cleanup-output-input').value.trim();
+  const outputRoot = state.cleanupRoot;
   try {
     const data = await apiPost('/api/cleanup/accept', {
       output_root: outputRoot,
@@ -2499,14 +2604,14 @@ $('accept-submit-btn').addEventListener('click', async () => {
     });
     renderCleanupState(data.inspection);
     showToast('Acceptance decision recorded.');
+    projects.changed();
   } catch (err) {
     showToast(err.message);
   }
 });
 
 async function previewCleanup() {
-  const outputRoot = $('cleanup-output-input').value.trim();
-  if (!outputRoot) return;
+  const outputRoot = state.cleanupRoot;
   try {
     const data = await apiPost('/api/cleanup/preview', { output_root: outputRoot });
     state.cleanupPreview = data;
@@ -2517,7 +2622,7 @@ async function previewCleanup() {
     $('cleanup-selected-note').textContent = 'Nothing selected.';
     syncCleanup();
     if (!data.eligible.length) {
-      $('cleanup-eligible-list').innerHTML = '<div class="empty">Nothing is eligible yet. Record the required acceptance above, then preview again.</div>';
+      $('cleanup-eligible-list').innerHTML = '<div class="empty">Nothing is eligible yet. Accept the copies in the Check step, then preview again.</div>';
       return;
     }
     $('cleanup-eligible-list').innerHTML = `<table>
@@ -2574,7 +2679,7 @@ $('confirm-delete-cancel').addEventListener('click', () => $('confirm-delete-dia
 $('confirm-delete-execute').addEventListener('click', async () => {
   try {
     const res = await apiPost('/api/cleanup/execute', {
-      output_root: $('cleanup-output-input').value.trim(),
+      output_root: state.cleanupRoot,
       binding: state.cleanupPreview.binding,
       selected_sources: [...state.cleanupSelected],
       reviewed: true,
@@ -2582,6 +2687,7 @@ $('confirm-delete-execute').addEventListener('click', async () => {
     });
     $('confirm-delete-dialog').close();
     showToast(`Deleted ${res.deleted.length} original(s).`);
+    projects.changed();
     await previewCleanup();
     renderCleanupState(res.inspection);
   } catch (err) {
@@ -2603,6 +2709,7 @@ function connectEvents() {
   source.onmessage = async (msg) => {
     try {
       const event = JSON.parse(msg.data);
+      projects.event(event);
       if (event.type === 'bench_started' || event.type === 'bench_event') {
         // A late subscriber can miss the start. Never mix another run's trials into this one.
         if (event.type === 'bench_started' || event.run_id !== state.activeRunId) {
@@ -2661,7 +2768,7 @@ function connectEvents() {
         $('bench-stop-btn').hidden = true;
         $('bench-progress').hidden = true;
         syncBench();
-        if (!$('panel-bench').hidden) setStatus(event.error || 'Benchmark failed', true);
+        setBenchStatus(event.error || 'Benchmark failed', true);
         showToast(event.error || 'Benchmark failed');
         await refreshRun(event.run_id, ticket);
       } else if (event.type === 'contents_progress') {
@@ -2674,12 +2781,12 @@ function connectEvents() {
         state.archiveRunning = false;
         $('archive-stop-btn').hidden = true;
         $('archive-run-btn').disabled = false;
+        $('archive-run-btn').hidden = event.status === 'completed';
         $('archive-progress-title').textContent = `Archive ${event.status}`;
         renderArchiveResult(event.records || []);
-        if (event.output_root) {
-          $('cleanup-output-input').value = event.output_root;
-          $('archive-to-cleanup-btn').hidden = false;
-        }
+        $('archive-to-cleanup-btn').hidden = !event.output_root;
+        // The copies changed, so an earlier inspection says nothing about them.
+        state.cleanupRoot = null;
         showToast(`Archive job ${event.status}.`);
       }
     } catch {
@@ -2704,6 +2811,8 @@ async function init() {
       : [gpuLabel, hw.cpu, plural(hw.configured?.length || 0, 'encoder')].filter(Boolean).join(' · ');
     $('hw-pill').textContent = hwText;
     $('hw-pill').title = hwText;
+    if (appState.archive_running) showRunning(appState.last_archive_status?.job_path);
+    stateLoaded.resolve();
     state.benchRunning = appState.bench_running;
     state.activeRunId = appState.active_run_id;
     state.activeRunDir = appState.active_run_dir;
@@ -2715,25 +2824,17 @@ async function init() {
       }
       renderResults();
     }
-    if (boot.initial_view === 'library') activateTab('library');
-    else if (boot.initial_view === 'archive') {
-      setArchiveSubmode('archive');
-      activateTab('archive');
-    } else if (boot.initial_view === 'cleanup') {
-      setArchiveSubmode('cleanup');
-      activateTab('archive');
-    }
-    if (boot.initial_paths?.length) {
-      if (boot.initial_view === 'archive') {
-        $('archive-source-input').value = boot.initial_paths[0];
-        scanArchive();
-      } else if (boot.initial_view === 'cleanup') {
-        $('cleanup-output-input').value = boot.initial_paths[0];
-        inspectCleanup();
-      } else {
-        $('bench-path-input').value = boot.initial_paths[0];
-        inspectFootage(false);
-      }
+    const [path] = boot.initial_paths ?? [];
+    const view = boot.initial_view;
+    const place = location.hash.slice(2);
+    if (path && view === 'bench' && ['', 'bench'].includes(place)) {
+      await projects.tab('bench');
+      $('bench-path-input').value = path;
+      inspectFootage(false);
+    } else if (!place) {
+      // A reload keeps its own place; only a fresh window follows the command line.
+      if (view === 'bench' || view === 'library') await projects.tab(view);
+      else if (path && !(await projects.open(path, view === 'cleanup' ? 'check' : view === 'archive' ? 'choose' : 'look', view === 'cleanup'))) openClip(path);
     }
   } catch (err) {
     setStatus(err.message, true);

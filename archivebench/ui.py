@@ -28,7 +28,7 @@ from typing import Any, NamedTuple
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
-from . import brand, core, optimization
+from . import brand, core, optimization, projects
 from .acceptance import inspect_acceptance, record_acceptance
 from .archive import EXTENSIONS, cleanup, read_manifest, safe
 from .blind import BlindComparison
@@ -68,6 +68,11 @@ from .telemetry import snapshot_sensors
 
 ASSETS_DIR = Path(__file__).with_name("assets")
 DEFAULT_PRESET_DIR = Path.home() / "Documents" / "ArchiveBench Presets"
+ASSET_TYPES = {
+    "/assets/app.js": "text/javascript; charset=utf-8",
+    "/assets/app.css": "text/css; charset=utf-8",
+}
+VIEWS = ("projects", "bench", "library", "archive", "cleanup")
 MAX_BODY_BYTES = 10 * 1024 * 1024
 CSP_HEADER = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -103,7 +108,7 @@ class SessionState:
         self,
         *,
         preset_directory: Path | None = None,
-        initial_view: str = "bench",
+        initial_view: str = "projects",
         initial_paths: list[Path] | None = None,
         initial_run: Path | None = None,
         runs_root: Path | None = None,
@@ -114,10 +119,11 @@ class SessionState:
         self.preset_dir = safe(preset_directory or DEFAULT_PRESET_DIR)
         self.preset_dir.mkdir(parents=True, exist_ok=True)
         self.runs_root = safe(runs_root or (self.preset_dir.parent / "ArchiveBench Runs"))
-        self.initial_view = (
-            initial_view if initial_view in ("bench", "library", "archive", "cleanup") else "bench"
-        )
+        self.initial_view = initial_view if initial_view in VIEWS else "projects"
         self.initial_paths = [str(safe(p)) for p in (initial_paths or []) if p.exists()]
+        clip = bool(self.initial_paths) and Path(self.initial_paths[0]).is_file()
+        if self.initial_view == "projects" and (initial_run or clip):
+            self.initial_view = "bench"  # A clip or a saved run is about finding a preset.
         self.subscribers: list[queue.Queue[dict[str, Any] | None]] = []
         self.runs: dict[str, Path] = {}
         self.active_run_id: str | None = None
@@ -145,6 +151,7 @@ class SessionState:
         self.contents_ticket = 0
         self.contents_source: Path | None = None
         self.contents_cache: dict[tuple, dict] = {}
+        self.work = projects.Work(self.broadcast)
 
     def subscribe(self) -> queue.Queue[dict[str, Any] | None]:
         sub: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=256)
@@ -165,6 +172,11 @@ class SessionState:
                 sub.put_nowait(event)
             except queue.Full:
                 pass
+
+    def require_no_project_work(self) -> None:
+        """Both would share the disk and the encoder, and spoil measured times."""
+        if self.work.running():
+            raise ValueError("Wait for the running project check to finish")
 
     def close_subscribers(self) -> None:
         with self.lock:
@@ -412,9 +424,7 @@ def _preview_project(
     """
     source = safe(Path(body["source"]))
     if missing := [name for name in body.get("files", {}) if not (source / name).is_file()]:
-        raise ValueError(
-            f"No longer in this folder: {', '.join(missing)}. Remove its exception in step 3."
-        )
+        raise ValueError(f"No longer in this folder: {', '.join(missing)}. Remove its exception.")
     smaller = json.loads(Path(body["preset_path"]).read_text(encoding="utf-8"))
     fewer = body["fewer_pixels"]
     if fewer not in RESOLUTIONS:
@@ -423,6 +433,27 @@ def _preview_project(
     # A job makes its own output folder, so its parent already shows the right drive.
     output = safe(Path(body["output_root"])) if body.get("output_root") else None
     destination = output.parent if output and not output.exists() else output
+    report = _contents(
+        state,
+        source,
+        recheck=recheck,
+        destination=destination,
+        use=body.get("use"),
+        device=body.get("device") or None,
+        playback_checks=body.get("playback_checks"),
+        playback_evidence=body.get("playback_evidence"),
+        prefer=body.get("project") or "keep",
+        group_choices=[f"{name}={value}" for name, value in body.get("groups", {}).items()],
+        file_choices=[f"{name}={value}" for name, value in body.get("files", {}).items()],
+        presets=presets,
+    )
+    return report, presets
+
+
+def _contents(
+    state: SessionState, source: Path, *, recheck: bool = False, **options: Any
+) -> dict[str, Any]:
+    """`preview_contents` with this session's memory; a newer request stops an older one."""
     with state.lock:
         state.contents_ticket += 1
         ticket = state.contents_ticket
@@ -443,21 +474,7 @@ def _preview_project(
             state.contents_source, state.contents_cache = source, {}
         if recheck:
             forget_replaced(state.contents_cache)
-        report = preview_contents(
-            source,
-            destination=destination,
-            use=body.get("use"),
-            device=body.get("device") or None,
-            playback_checks=body.get("playback_checks"),
-            playback_evidence=body.get("playback_evidence"),
-            prefer=body.get("project") or "keep",
-            group_choices=[f"{name}={value}" for name, value in body.get("groups", {}).items()],
-            file_choices=[f"{name}={value}" for name, value in body.get("files", {}).items()],
-            presets=presets,
-            cache=state.contents_cache,
-            progress=progress,
-        )
-    return report, presets
+        return preview_contents(source, cache=state.contents_cache, progress=progress, **options)
 
 
 def _slug_filename(name: str) -> str:
@@ -620,15 +637,10 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 html = self._index_html()
                 self._send_headers(HTTPStatus.OK, "text/html; charset=utf-8", len(html))
                 return
-            if path in ("/assets/app.js", "/assets/report.js"):
+            if path in ASSET_TYPES:
                 asset = ASSETS_DIR / path.rsplit("/", 1)[-1]
-                if asset.is_file():
-                    self._send_headers(
-                        HTTPStatus.OK,
-                        "text/javascript; charset=utf-8",
-                        asset.stat().st_size,
-                    )
-                    return
+                self._send_headers(HTTPStatus.OK, ASSET_TYPES[path], asset.stat().st_size)
+                return
             self._send_headers(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", 0)
 
         def do_GET(self) -> None:  # noqa: N802
@@ -642,10 +654,20 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     self.wfile.write(html)
                     return
 
-                if path == "/assets/app.js":
-                    script = (ASSETS_DIR / "app.js").read_bytes()
-                    self._send_headers(HTTPStatus.OK, "text/javascript; charset=utf-8", len(script))
-                    self.wfile.write(script)
+                if path in ASSET_TYPES:
+                    asset = (ASSETS_DIR / path.rsplit("/", 1)[-1]).read_bytes()
+                    self._send_headers(HTTPStatus.OK, ASSET_TYPES[path], len(asset))
+                    self.wfile.write(asset)
+                    return
+
+                if path == "/api/projects":
+                    self._send_json(HTTPStatus.OK, {"projects": projects.listing()})
+                    return
+
+                if path == "/api/project-image":
+                    data = state.work.image(query.get("name", [""])[0]).read_bytes()
+                    self._send_headers(HTTPStatus.OK, "image/png", len(data))
+                    self.wfile.write(data)
                     return
 
                 if path == "/api/state":
@@ -870,6 +892,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                             HTTPStatus.CONFLICT, {"error": "Benchmark is currently running"}
                         )
                         return
+                    state.require_no_project_work()
                     run_dir = self._run_dir(body)
                     state.bench_running = True
                 try:
@@ -1101,6 +1124,29 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 )
                 return
 
+            if path == "/api/project/look":
+                source = safe(Path(projects.find(body["id"])["source"]))
+                self._send_json(HTTPStatus.OK, _contents(state, source))
+                return
+
+            if path == "/api/project/job":
+                # Show the saved job again, for example after a restart or a stopped run.
+                output_root = safe(Path(projects.find(body["id"])["output"] or ""))
+                before = _saved_job(output_root)
+                if before.data is None:
+                    raise ValueError("This project has no saved job yet")
+                self._save_and_preflight(json.loads(before.data), output_root, before)
+                return
+
+            if path.startswith("/api/project/"):
+                action = path.removeprefix("/api/project/")
+                with state.lock:
+                    busy = state.archive_running or state.bench_running
+                self._send_json(
+                    HTTPStatus.OK, projects.respond(state.work, action, body, busy=busy)
+                )
+                return
+
             if path == "/api/archive/scan":
                 raw_paths = [Path(p) for p in body.get("paths", [])]
                 if not raw_paths:
@@ -1199,6 +1245,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                             HTTPStatus.CONFLICT, {"error": "Archive job is already running"}
                         )
                         return
+                    state.require_no_project_work()
                     job_path = (
                         Path(body["job_path"]) if body.get("job_path") else state.last_job_path
                     )
@@ -1393,6 +1440,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 raise ValueError("The saved job changed meanwhile. Create the job again.")
             report["job_path"] = str(job_path)
             report["job_id"] = job_id
+            report["project_id"] = projects.remember(Path(job["source_root"]), output_root)["id"]
             self._send_json(HTTPStatus.OK, report)
 
         def _start_bench(self, body: dict[str, Any], *, upgrade: bool) -> None:
@@ -1494,6 +1542,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
             self, cfg: dict[str, Any], run_dir: Path, *, checkpoint: str | None = None
         ) -> None:
             # The caller holds state.lock from the eligibility checks through worker startup.
+            state.require_no_project_work()
             run_id = state.register_run(run_dir)
             state.active_run_id = run_id
             state.active_run_dir = run_dir
@@ -1570,7 +1619,7 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     preset_directory: Path | None = None,
-    initial_view: str = "bench",
+    initial_view: str = "projects",
     initial_paths: list[Path] | None = None,
     initial_run: Path | None = None,
     runs_root: Path | None = None,
@@ -1600,7 +1649,7 @@ def serve_ui(
     host: str = "127.0.0.1",
     port: int = 8765,
     preset_directory: Path | None = None,
-    initial_view: str = "bench",
+    initial_view: str = "projects",
     initial_paths: list[Path] | None = None,
     initial_run: Path | None = None,
     open_browser: bool = True,
@@ -1639,6 +1688,7 @@ def serve_ui(
         state.bench_stop.set()
         state.archive_stop.set()
         state.close_subscribers()
+        state.work.close()
         server.server_close()
         # Exiting now would leave FFmpeg running and the folder locked.
         for thread in (state.bench_thread, state.archive_thread):
@@ -1655,9 +1705,7 @@ def main() -> None:
     parser.add_argument(
         "--run", type=Path, dest="run_dir", help="Preload an existing benchmark run"
     )
-    parser.add_argument(
-        "--view", choices=("bench", "library", "archive", "cleanup"), default="bench"
-    )
+    parser.add_argument("--view", choices=VIEWS, default="projects")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("paths", type=Path, nargs="*")
     args = parser.parse_args()

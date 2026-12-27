@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { checkProject } from './project-check.mjs';
+import { checkSteps } from './steps-check.mjs';
 
 const scratch = mkdtempSync(join(tmpdir(), 'archivebench-ui-check-'));
 const srcDir = join(scratch, 'footage');
@@ -96,14 +97,26 @@ try {
   await page.waitForSelector('#tab-bench');
   await page.waitForFunction(() => document.getElementById('hw-pill')?.textContent !== 'Inspecting hardware…');
 
+  const shot = async (name) => {
+    if (!shotDir) return;
+    await page.waitForTimeout(300); // let colour transitions settle
+    await page.screenshot({ path: join(shotDir, name), fullPage: false });
+  };
+
+  // A first start explains itself on the Projects page.
+  assert.equal(await page.locator('#tab-projects').getAttribute('aria-selected'), 'true');
+  await page.waitForSelector('#app-root :text("Open a finished project")');
+  await shot('desktop-dark-projects-empty.png');
+
   // Verify keyboard tab navigation (ArrowRight, End, Home).
-  await page.locator('#tab-bench').focus();
+  const selected = (name) => page.waitForSelector(`#tab-${name}[aria-selected="true"]:focus`);
+  await page.locator('#tab-projects').focus();
   await page.keyboard.press('ArrowRight');
-  assert.equal(await page.locator('#tab-library').getAttribute('aria-selected'), 'true');
+  await selected('bench');
   await page.keyboard.press('End');
-  assert.equal(await page.locator('#tab-archive').getAttribute('aria-selected'), 'true');
+  await selected('library');
   await page.keyboard.press('Home');
-  assert.equal(await page.locator('#tab-bench').getAttribute('aria-selected'), 'true');
+  await selected('projects');
 
   await page.click('#tab-library');
   const starter = page.locator('#starter-presets-grid [data-check-preset]').first();
@@ -140,11 +153,6 @@ try {
   assert.equal(await page.inputValue('#bench-scene-count'), '3');
   assert.match(await page.innerText('#bench-scenes'), /Fast <movement>/);
   assert.match(await page.innerText('#scene-coverage'), /1 group · 2 sources · Darkest section: Not measured: no usable images$/);
-  const shot = async (name) => {
-    if (!shotDir) return;
-    await page.waitForTimeout(300); // let colour transitions settle
-    await page.screenshot({ path: join(shotDir, name), fullPage: false });
-  };
   await page.evaluate(() => window.scrollTo(0, 0));
   await shot('desktop-dark-matrix.png');
 
@@ -508,11 +516,13 @@ try {
   await page.waitForFunction(() => document.getElementById('toast').hidden, null, { timeout: 10000 });
   await shot('desktop-dark-library.png');
   await page.locator('#user-presets-grid .preset-card button[data-use-preset]').first().click();
-  assert.equal(await page.locator('#tab-archive').getAttribute('aria-selected'), 'true');
+  await page.waitForSelector('#tab-projects[aria-selected="true"]');
 
-  // Workspace 3: Scan -> Preflight -> Run Archive -> Cleanup preview dialog.
+  // Projects: open a folder -> pick clips -> job -> run -> accept -> deletion dialog.
+  await page.click('#app-root :text("Archive single clips")');
   await page.fill('#archive-source-input', srcDir);
   await page.click('#archive-scan-btn');
+  await page.waitForURL(/#\/project\/\w+\/choose$/);
   await page.waitForSelector('#proj-list-btn');
   await page.click('#proj-list-btn');
   await page.waitForSelector('#archive-files-wrap table');
@@ -548,8 +558,11 @@ try {
   await page.locator('#archive-progress').scrollIntoViewIfNeeded();
   await shot('desktop-dark-archive-result.png');
 
-  // Separate Cleanup flow -> acceptance -> preview -> dialog Cancel focus safety.
-  await page.click('#mode-cleanup-btn');
+  // Free up space waits until the copies are accepted in the Check step.
+  await page.click('#app-root nav :text("Free up space")');
+  await page.waitForSelector('#app-root :text("Check the copies first")');
+  assert.equal(await page.isVisible('#cleanup-preview-btn'), false);
+  await page.click('#app-root nav :text("Check")');
   await page.waitForSelector('#cleanup-subpanel:not([hidden])');
   await page.click('#cleanup-inspect-btn');
   await page.waitForSelector('#cleanup-accept-card:not([hidden])');
@@ -559,6 +572,7 @@ try {
   await page.click('#accept-submit-btn');
   await page.waitForFunction(() => document.getElementById('toast')?.textContent.includes('Acceptance decision recorded'));
 
+  await page.click('#app-root nav :text("Free up space")');
   await page.click('#cleanup-preview-btn');
   await page.waitForSelector('#cleanup-eligible-list table');
   // Nothing starts selected.
@@ -572,6 +586,8 @@ try {
   assert.equal(await page.locator('#confirm-delete-execute').isDisabled(), true);
   await shot('desktop-dark-delete-dialog.png');
   await page.click('#confirm-delete-cancel');
+
+  await checkSteps(page, { scratch, outDir, shot });
 
   await checkProject(page, {
     scratch,
@@ -589,10 +605,10 @@ try {
   await page.click('#tab-bench');
   for (const width of [1440, 720, 390]) {
     await page.setViewportSize({ width, height: 900 });
-    const noOverflow = await page.evaluate(
-      () => document.documentElement.scrollWidth <= window.innerWidth + 1,
-    );
-    assert.equal(noOverflow, true, `Horizontal overflow detected at ${width}px`);
+    const wide = await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1 ? []
+      : [...document.querySelectorAll('body *')].filter((node) => node.getBoundingClientRect().right > innerWidth + 1)
+        .slice(0, 8).map((node) => `${node.tagName}#${node.id}.${node.className} ${node.innerText?.slice(0, 40)}`));
+    assert.deepEqual(wide, [], `Horizontal overflow detected at ${width}px`);
   }
   if (shotDir) {
     await page.setViewportSize({ width: 390, height: 844 });

@@ -29,8 +29,10 @@ export async function checkProject(page, { scratch, presetPath, cli, shot, expec
   };
   const pickOption = (option) => update(() => page.locator(`.proj-pick input[value="${option}"]`).check({ force: true }));
 
-  await page.click('#mode-archive-btn');
-  if (await page.isVisible('#proj-change-btn')) await page.click('#proj-change-btn');
+  const step = (name) => page.click(`#app-root nav :text("${name}")`);
+  // The fields of the clip list are the same ones that the project uses.
+  await page.goto(page.url().replace(/#.*/, '#/clips'));
+  await page.waitForSelector('#archive-policy-step:not([hidden])');
   await page.selectOption('#archive-container', 'mkv');
   await page.selectOption('#archive-preset-select', presetPath);
   await page.fill('#archive-source-input', project);
@@ -39,11 +41,22 @@ export async function checkProject(page, { scratch, presetPath, cli, shot, expec
   // Settings that cannot work together: the page says so and keeps the field that fixes it.
   await expectRefusal('/api/archive/contents', async () => {
     await page.click('#archive-scan-btn');
+    await page.waitForURL(/\/choose$/);
+    await page.waitForSelector('#proj-error:not([hidden])');
     await settled();
   });
   assert.match(await page.innerText('#proj-error-text'), /requires MOV/);
   assert.equal(await page.isVisible('#proj-create-btn'), false);
   await update(() => page.selectOption('#archive-data', 'drop'));
+  // The folder shows one video that nobody can classify, so the page asks about it.
+  assert.match(await page.innerText('#proj-unclear-text'), /1 video .*holiday\.mkv/);
+  const whole = await page.locator('.proj-card').first().innerText();
+  await update(() => page.locator('input[name="proj-unclear"][value="include"]').check());
+  assert.match(whole, /3 files, as they are/);
+  assert.match(await page.locator('.proj-card').first().innerText(), /4 files, as they are/);
+  assert.match(await page.innerText('#proj-exceptions'), /No exceptions/);
+  await update(() => page.locator('input[name="proj-unclear"][value="keep"]').check());
+  assert.equal(await page.locator('.proj-card').first().innerText(), whole);
   // Nothing is chosen for the user, and an unmeasured size is never a number.
   assert.equal(await page.locator('.proj-pick input:checked').inputValue(), 'keep');
   assert.equal(await page.isDisabled('#proj-create-btn'), true);
@@ -107,7 +120,9 @@ export async function checkProject(page, { scratch, presetPath, cli, shot, expec
   await shot('project-choices.png');
   assert.match(await page.innerText('.proj-final'), /No originals are deleted/);
   await page.click('#proj-create-btn');
-  await page.waitForSelector('#archive-preflight-card:not([hidden])', { timeout: 60000 });
+  await page.waitForURL(/\/archive$/, { timeout: 60000 });
+  await page.waitForSelector('#archive-preflight-card:not([hidden])');
+  assert.equal(await page.isVisible('#project-flow'), false);
   assert.match(await page.innerText('#archive-preflight-summary'), /2 to encode, 0 kept as original/);
   assert.match(await page.innerText('#archive-preflight-summary'), /tested one frame.*No copy/);
   const planned = await page.innerText('#archive-preflight-body');
@@ -118,10 +133,15 @@ export async function checkProject(page, { scratch, presetPath, cli, shot, expec
   const job = () => JSON.parse(readFileSync(`${output}.job.json`, 'utf8'));
   assert.deepEqual(job().choices.files, { 'DCIM/C0002.mov': 'fewer-pixels' });
   assert.equal(existsSync(join(output, 'archive-manifest.json')), false);
+  await step('Choose');
   await update(() => page.click('[data-remove="files"]'));
-  assert.equal(await page.isVisible('#archive-preflight-card'), false);
+  // The saved job still has the earlier choice, and the page says so.
+  await step('Archive');
+  await page.waitForSelector('#archive-stale:not([hidden])', { timeout: 60000 });
+  await step('Choose');
   await page.click('#proj-create-btn');
-  await page.waitForSelector('#archive-preflight-card:not([hidden])', { timeout: 60000 });
+  await page.waitForURL(/\/archive$/, { timeout: 60000 });
+  assert.equal(await page.isVisible('#archive-stale'), false);
   assert.deepEqual(job().choices.files, {});
   assert.deepEqual(readdirSync(project, { recursive: true }).sort(), before);
 
@@ -138,6 +158,7 @@ export async function checkProject(page, { scratch, presetPath, cli, shot, expec
   writeFileSync(`${output}.job.json`, own);
 
   // A file with an exception is renamed: the page names it, and its exception can be removed.
+  await step('Choose');
   await page.click('#proj-add-btn');
   await page.selectOption('#proj-pick-list [data-name="holiday.mkv"]', 'smaller');
   renameSync(join(project, 'holiday.mkv'), join(project, 'trip.mkv'));
@@ -145,7 +166,7 @@ export async function checkProject(page, { scratch, presetPath, cli, shot, expec
     await page.locator('#proj-pick-dialog button').click();
     await page.waitForSelector('#proj-error:not([hidden])');
   });
-  assert.match(await page.innerText('#proj-error-text'), /holiday\.mkv.*step 3/);
+  assert.match(await page.innerText('#proj-error-text'), /holiday\.mkv.*Remove its exception/);
   await update(() => page.click('[data-remove="files"][data-name="holiday.mkv"]'));
   await page.click('#proj-add-btn');
   assert.equal(await page.locator('#proj-pick-list [data-name="trip.mkv"]').count(), 1);

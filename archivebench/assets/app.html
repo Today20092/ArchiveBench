@@ -84,8 +84,10 @@ html.light {
   --series-av1: #8a4d12;
   --series-vp9: #62419a;
 }
-*, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
+/* The React pages in [data-app] have their own styles in web/app.css. */
+@scope (:root) to ([data-app]) {
+*, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--fg); overflow-x: clip; }
 body { min-height: 100vh; font-size: 14px; line-height: 24px; }
 h1, h2, h3, p, dl, dd, figure { margin: 0; }
@@ -340,6 +342,7 @@ progress { width: 100%; height: 8px; accent-color: var(--accent); }
 .pack-metrics dd.with-picture { flex-direction: row; align-items: center; gap: 12px; }
 .pack-metrics dd.with-picture > span:last-child { display: flex; flex-direction: column; }
 .pack-big { font-size: 28px; line-height: 32px; letter-spacing: -0.02em; }
+.pack-card .chip { white-space: normal; }
 .pack-card:not(:has(input:checked)) .pack-big { color: var(--muted); }
 /* Quality: a dot on a scale that ends at 100, with the floor as a tick. Speed: a bar, longer is faster. */
 .track { position: relative; display: block; height: 8px; margin-block: 4px; border-radius: 4px; background: var(--surface-2); }
@@ -390,10 +393,6 @@ progress { width: 100%; height: 8px; accent-color: var(--accent); }
 .starter-zone .preset-card { background: transparent; outline-style: dashed; outline-color: var(--line-strong); }
 
 /* Archive and cleanup */
-.mode-bar { padding-block: 24px 0; }
-.segmented { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 4px; border-radius: var(--radius); background: var(--surface-2); }
-.segmented button { border: 0; min-height: 32px; padding: 4px 16px; border-radius: var(--radius-chip); color: var(--muted); }
-.segmented button[aria-pressed="true"] { background: var(--bg); color: var(--fg); }
 .policy-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 24px 16px; }
 .gate {
   display: flex; flex-direction: column; gap: 16px; padding: 24px;
@@ -422,7 +421,6 @@ progress { width: 100%; height: 8px; accent-color: var(--accent); }
 #proj-steps.failed .proj-answer { display: none; }
 #proj-steps > .step { padding-block: 32px; }
 #arch-h-run:focus { outline: none; }
-.proj-num { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--surface-2); font-weight: 650; }
 .proj-set { border: 0; margin: 0; padding: 0; min-width: 0; }
 .proj-set legend { padding: 0; margin-bottom: 8px; font-weight: 600; }
 .proj-set p { margin-bottom: 8px; }
@@ -584,8 +582,6 @@ dialog::backdrop { background: var(--scrim); }
   .conn-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   button, input, select, .file-btn { min-height: 44px; }
   button.small { min-height: 40px; }
-  .segmented button { min-height: 40px; flex: 1 1 auto; }
-  .segmented { display: flex; }
 
   .lane-note { display: none; }
   dialog { padding: 24px 16px; }
@@ -598,7 +594,18 @@ __OPTIMIZATION_CSS__
 .opt-fields { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap:16px; margin-block:16px; }
 #opt-controls summary { cursor:pointer; padding:8px 0; }
 #opt-section :is(summary, button, select, input) { scroll-margin-block-start:112px; }
+/* A project step shows only its own part of the archive screens. */
+#panel-archive[data-step="choose"] #archive-preflight-card,
+#panel-archive[data-step="archive"] :is(#archive-scan-step, #project-flow, #archive-policy-step),
+#panel-archive[data-step="check"] #cleanup-delete-step,
+#panel-archive[data-step="free"] :is(#cleanup-accept-card, #cleanup-status-step),
+#panel-archive:not([data-step="clips"]) :is(#proj-name, #archive-run-step-num) { display: none; }
+#panel-archive .workspace > .step:first-child { padding-top: 40px; }
+#archive-wait { padding-block: 24px; }
+.proj-ask { display: flex; flex-direction: column; gap: 12px; padding: 16px 24px; border-radius: var(--radius); background: var(--warn-soft); }
+}
 </style>
+<link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
 <a class="skip-link" href="#main-content">Skip to workspace</a>
@@ -606,9 +613,9 @@ __OPTIMIZATION_CSS__
   <div class="topbar-inner">
     <h1 class="brand">__LOGO__</h1>
     <nav class="tabs" role="tablist" aria-label="ArchiveBench workspaces">
-      <button id="tab-bench" class="tab" type="button" role="tab" aria-selected="true" aria-controls="panel-bench" tabindex="0">Find Presets</button>
+      <button id="tab-projects" class="tab" type="button" role="tab" aria-selected="true" aria-controls="panel-projects" tabindex="0">Projects</button>
+      <button id="tab-bench" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-bench" tabindex="-1">Find Presets</button>
       <button id="tab-library" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-library" tabindex="-1">Preset Library</button>
-      <button id="tab-archive" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-archive" tabindex="-1">Archive &amp; Cleanup</button>
     </nav>
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
     <div class="topbar-meta">
@@ -624,7 +631,7 @@ __OPTIMIZATION_CSS__
     <div id="global-status" class="status-line" role="status" aria-live="polite"></div>
 
     <!-- Workspace 1: Find Presets -->
-    <section id="panel-bench" class="workspace" role="tabpanel" aria-labelledby="tab-bench">
+    <section id="panel-bench" class="workspace" role="tabpanel" aria-labelledby="tab-bench" hidden>
       <section class="step" aria-labelledby="bench-h-footage">
         <div class="rail">
           <span class="step-num">Step 1 of 4</span>
@@ -973,15 +980,12 @@ __OPTIMIZATION_CSS__
       </section>
     </section>
 
-    <!-- Workspace 3: Archive & Cleanup -->
-    <section id="panel-archive" class="workspace" role="tabpanel" aria-labelledby="tab-archive" hidden>
-      <div class="mode-bar">
-        <div class="segmented" role="group" aria-label="Archive or cleanup mode">
-          <button id="mode-archive-btn" type="button" aria-pressed="true">Archive footage</button>
-          <button id="mode-cleanup-btn" type="button" aria-pressed="false">Review originals for deletion</button>
-        </div>
-      </div>
-
+    <!-- The steps of a project that archive, check and delete; showArchive() picks the parts. -->
+    <!-- Projects: the React pages, then the archive screen of the current step -->
+    <section id="panel-projects" role="tabpanel" aria-labelledby="tab-projects">
+      <div id="app-root" data-app></div>
+      <div id="panel-archive" class="workspace" hidden>
+      <p id="archive-wait" role="status" hidden></p>
       <div id="archive-subpanel" class="workspace">
         <section id="archive-scan-step" class="step" aria-labelledby="arch-h-scan">
           <div class="rail">
@@ -1010,7 +1014,6 @@ __OPTIMIZATION_CSS__
           <div class="proj-line">
             <strong id="proj-name"></strong>
             <span id="proj-total" class="note tabular"></span>
-            <button id="proj-change-btn" type="button" class="quiet small">Change folder…</button>
             <button id="proj-list-btn" type="button" class="quiet small">Pick clips from a list instead</button>
           </div>
           <div id="proj-busy" class="proj-busy" hidden>
@@ -1025,7 +1028,6 @@ __OPTIMIZATION_CSS__
           <div id="proj-steps" class="workspace" hidden>
             <section class="step" aria-labelledby="proj-h-use">
               <div class="rail">
-                <span class="proj-num" aria-hidden="true">1</span>
                 <h2 id="proj-h-use">Where will you use the copies?</h2>
                 <p>This decides which warnings you see. “I don’t know yet” is fine.</p>
               </div>
@@ -1051,7 +1053,6 @@ __OPTIMIZATION_CSS__
             </section>
             <section class="step" aria-labelledby="proj-h-choose">
               <div class="rail">
-                <span class="proj-num" aria-hidden="true">2</span>
                 <h2 id="proj-h-choose">Choose for the whole project</h2>
                 <p>This covers camera clips and finished exports.</p>
               </div>
@@ -1061,6 +1062,14 @@ __OPTIMIZATION_CSS__
                   <label class="field">Fewer pixels means
                     <select id="proj-fewer-select"></select>
                   </label>
+                </div>
+                <div id="proj-unclear" class="proj-ask proj-answer" role="group" aria-labelledby="proj-unclear-text" hidden>
+                  <p id="proj-unclear-text"></p>
+                  <div class="row">
+                    <label class="proj-pill"><input type="radio" name="proj-unclear" value="include">Treat them like the rest</label>
+                    <label class="proj-pill"><input type="radio" name="proj-unclear" value="keep">Leave them unchanged</label>
+                    <button type="button" class="quiet small" data-review>Look at them…</button>
+                  </div>
                 </div>
                 <div id="proj-cards" class="proj-cards proj-answer" role="radiogroup" aria-labelledby="proj-h-choose"></div>
                 <p id="proj-basis" class="note proj-answer"></p>
@@ -1076,9 +1085,8 @@ __OPTIMIZATION_CSS__
             </section>
             <section class="step" aria-labelledby="proj-h-except">
               <div class="rail">
-                <span class="proj-num" aria-hidden="true">3</span>
                 <h2 id="proj-h-except">Make exceptions</h2>
-                <p>Everything follows step 2, except what you list here.</p>
+                <p>Everything follows the choice above, except what you list here.</p>
               </div>
               <div class="stack">
                 <div id="proj-exceptions"></div>
@@ -1091,7 +1099,6 @@ __OPTIMIZATION_CSS__
             </section>
             <section class="step proj-answer" aria-labelledby="proj-h-create">
               <div class="rail">
-                <span class="proj-num" aria-hidden="true">4</span>
                 <h2 id="proj-h-create">Create the job</h2>
                 <p>Check the result. You can still change everything above.</p>
               </div>
@@ -1165,7 +1172,7 @@ __OPTIMIZATION_CSS__
         <section id="archive-preflight-card" class="step" aria-labelledby="arch-h-run" hidden>
           <div class="rail">
             <span id="archive-run-step-num" class="step-num">Step 3 of 3</span>
-            <h2 id="arch-h-run" tabindex="-1">Preflight &amp; run</h2>
+            <h2 id="arch-h-run" tabindex="-1">Run the job</h2>
             <p id="archive-preflight-summary"></p>
             <p id="archive-preflight-job" class="note" style="overflow-wrap:anywhere"></p>
           </div>
@@ -1200,6 +1207,7 @@ __OPTIMIZATION_CSS__
                 <span>I accept uncertain preset suitability for this preflighted job. This does not approve deleting originals.</span>
               </label>
             </div>
+            <p id="archive-stale" class="callout" hidden>You changed a choice after this job was saved. Go back to Choose and create the job again to use it.</p>
             <div class="row">
               <button id="archive-run-btn" type="button" class="primary">Run verified archive</button>
               <button id="archive-stop-btn" type="button" hidden>Stop after current file</button>
@@ -1208,7 +1216,7 @@ __OPTIMIZATION_CSS__
             <div id="archive-progress" class="progress-strip" hidden>
               <div class="subhead">
                 <strong id="archive-progress-title" role="status">Archiving…</strong>
-                <button id="archive-to-cleanup-btn" type="button" class="tonal" hidden>Review originals for deletion →</button>
+                <button id="archive-to-cleanup-btn" type="button" class="tonal" hidden>Check the copies →</button>
               </div>
               <div id="archive-result" class="result-strip" hidden></div>
               <div id="archive-log-box" class="log-box"></div>
@@ -1218,21 +1226,16 @@ __OPTIMIZATION_CSS__
       </div>
 
       <div id="cleanup-subpanel" class="workspace" hidden>
-        <section class="step" aria-labelledby="clean-h-status">
+        <section id="cleanup-status-step" class="step" aria-labelledby="clean-h-status">
           <div class="rail">
-            <h2 id="clean-h-status">Acceptance status</h2>
-            <p>An original can be deleted only after its archive copy is verified and accepted: visual and editor acceptance together, or an explicit quality-tradeoff acceptance.</p>
+            <h2 id="clean-h-status">Accept the copies</h2>
+            <p>An original can go only after its copy is verified and you accepted it: either you looked at it and tested it in your editor, or you accept the quality without looking.</p>
           </div>
           <div class="stack">
             <div class="stack-tight">
-              <div class="row-end">
-                <label class="field grow">Archive output folder
-                  <input id="cleanup-output-input" type="text" placeholder="Folder containing archive-manifest.json">
-                </label>
-                <button id="cleanup-inspect-btn" type="button" class="primary">Inspect acceptance</button>
-              </div>
               <div class="row">
-                <button id="cleanup-browse-btn" type="button" class="quiet small">Browse output folder…</button>
+                <button id="cleanup-inspect-btn" type="button" class="primary">Check every copy</button>
+                <span id="cleanup-inspect-note" class="note">Reads each copy and its original once. Large projects take a while.</span>
               </div>
             </div>
             <div id="cleanup-state-box"></div>
@@ -1246,27 +1249,27 @@ __OPTIMIZATION_CSS__
           </div>
           <div class="stack">
             <div class="policy-grid">
-              <label class="field">Acceptance kind
+              <label class="field">What you did
                 <select id="accept-kind">
-                  <option value="visual">visual</option>
-                  <option value="editor">editor</option>
-                  <option value="quality-tradeoff">quality-tradeoff</option>
+                  <option value="visual">I looked at the copies</option>
+                  <option value="editor">I tested them in my editor</option>
+                  <option value="quality-tradeoff">I accept the quality without looking</option>
                 </select>
               </label>
               <label class="field">Decision
                 <select id="accept-decision">
-                  <option value="accept">accept</option>
-                  <option value="reject">reject</option>
+                  <option value="accept">Accept</option>
+                  <option value="reject">Reject</option>
                 </select>
               </label>
-              <label class="field">Reviewer
-                <input id="accept-reviewer" type="text" placeholder="Your name" autocomplete="name">
+              <label class="field">Your name
+                <input id="accept-reviewer" type="text" autocomplete="name">
               </label>
-              <label class="field">Editor (editor kind only)
+              <label class="field" data-editor hidden>Editor and version
                 <input id="accept-editor" type="text" placeholder="DaVinci Resolve 20">
               </label>
-              <label class="field">Project copy (editor kind only)
-                <input id="accept-project-copy" type="text" placeholder="Name of the reviewed copy">
+              <label class="field" data-editor hidden>Name of the test project
+                <input id="accept-project-copy" type="text" placeholder="A copy of your project, not the real one">
               </label>
             </div>
             <div class="row-end">
@@ -1278,7 +1281,7 @@ __OPTIMIZATION_CSS__
           </div>
         </section>
 
-        <section class="step" aria-labelledby="clean-h-delete">
+        <section id="cleanup-delete-step" class="step" aria-labelledby="clean-h-delete">
           <div class="rail">
             <h2 id="clean-h-delete">Delete originals</h2>
             <p>Preview what is eligible. Nothing is selected for you, and nothing is deleted until you type a confirmation.</p>
@@ -1297,6 +1300,7 @@ __OPTIMIZATION_CSS__
             </div>
           </div>
         </section>
+      </div>
       </div>
     </section>
   </main>

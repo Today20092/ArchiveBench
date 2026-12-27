@@ -8,7 +8,7 @@ Rejected preflights probe up to four bundled alternatives on the selected footag
 
 After approved cleanup of completed files, the same saved job can resume unfinished files. Deleted-original records remain in its immutable selection and history; preflight and execution recheck their replacement path, settings and hash before skipping them. Changed/missing replacements or other missing originals stop resume. Matching suitability consent for the remaining unchanged files survives approved cleanup.
 
-Use [the Web UI](web-ui.md) to select clips, choose a destination and preset, review output policies, and run or resume a job. [Windows Send to](windows-send-to.md) opens the same UI. The [legacy desktop workflow](archive-desktop.md) remains available with `--legacy`. Existing presets without a container still default to MKV; the text below describes those defaults.
+Use [the Web UI](web-ui.md#projects) to open a project, choose a preset and destination, review output policies, and run or resume a job. It then takes you through checking the copies and freeing up space. [Windows Send to](windows-send-to.md) opens the same UI. The [legacy desktop workflow](archive-desktop.md) remains available with `--legacy`. Existing presets without a container still default to MKV; the text below describes those defaults.
 
 For reusable folder jobs, follow [editor reopening and replacement acceptance](editor-acceptance.md). The job workflow requires an identity-bound replacement decision: actual visual/editor attestations or explicit quality-tradeoff acceptance without inspection, followed by separate cleanup approval after processing ends. Legacy manifests keep their existing documented handling.
 
@@ -163,7 +163,7 @@ Use forward slashes for paths relative to the asset root. Export verifies each s
 archivebench recovery check "E:\Recovery\Shoot-A" "E:\Archived\Shoot-A"
 ```
 
-To keep dated results of such checks, or to practise a restore, see [archive health checks](archive-health.md).
+To keep dated results of such checks, or to practise a restore, see [archive health checks](archive-health.md). The Web UI can also [make the recovery folder](web-ui.md#archive-health), without companion files.
 
 Read the JSON even when the command exits with code 1. Export and check report `ok: false` for missing or changed files or no matching archived output. Restore affected items from a trusted copy and recheck. A duplicate means two files in a group have the same content; files hashed with different algorithms are not compared. Keep both paths if the project uses them.
 

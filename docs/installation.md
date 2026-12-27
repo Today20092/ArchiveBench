@@ -98,13 +98,13 @@ uv run archivebench benchmark local-config.json --output runs/first-test
 
 Follow [AGENTS.md](../AGENTS.md) and the [agent workflow](agent-workflow.md) when adapting or operating the checkout. Developers rebuilding the report also need Node; see [development checks](development.md).
 
-If you already have presets, open the interactive archive workflow directly:
+If you already have presets, open a project folder in the Web UI:
 
 ```powershell
 uv run archivebench-ui --preset-directory "D:\Archive Presets" "D:\Project"
 ```
 
-Omit the source path to start with an empty selection. See [the Web UI guide](web-ui.md). To install persistent commands from this checkout, finish any running jobs, then run `uv tool install --python 3.15 --force .` and `uv tool update-shell`. Follow [Windows Send to](windows-send-to.md) to add or refresh the Explorer shortcuts.
+Omit the folder to start at the project list. See [the Web UI guide](web-ui.md). To install persistent commands from this checkout, finish any running jobs, then run `uv tool install --python 3.15 --force .` and `uv tool update-shell`. Follow [Windows Send to](windows-send-to.md) to add or refresh the Explorer shortcuts.
 
 ## Check the environment
 
