@@ -29,7 +29,7 @@ from .formats import VARIANT_PRESETS, format_variants, output_video
 from .hardware import availability, inventory, probe_encode
 from .hardware_limits import check_capability
 from .locks import locked
-from .optimization import matched_scoring, nondominated, storage_summary
+from .optimization import matched_scoring, nondominated, storage_summary, vmaf_backend
 from .presets import make_preset, resolve_settings
 from .scoring import (
     detect_scoring_backends,
@@ -730,6 +730,10 @@ def aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
     groups: dict[tuple[str, str, str, int], list[dict[str, Any]]] = {}
     for trial in result.get("trials", []):
         if type(trial.get("quality")) is int and trial.get("encoder") in SPECS:
+            if trial.get("scoring_backend") is None and (backend := vmaf_backend(trial)):
+                # Expose the same protocol to the pack, slider and blind test without
+                # changing canonical measurements in an older results.json.
+                trial = {**trial, "scoring_backend": backend}
             groups.setdefault(_config_key(trial), []).append(trial)
     rows: list[dict[str, Any]] = []
     for key, measurements in groups.items():
@@ -1005,7 +1009,9 @@ def _select_pack_slots(
     complete_rows = [r for r in rows if r["complete"]]
     pool = complete_rows if complete_rows else rows
     if complete_rows and not screening:
-        pool, _ = matched_scoring(complete_rows, result.get("config", {}))
+        pool, _ = matched_scoring(
+            complete_rows, result.get("config", {}), status=result.get("status")
+        )
     if not pool:
         return []
     slots: list[dict[str, Any]] = []
@@ -1139,7 +1145,7 @@ def build_preset_pack(
         for variant, vrows in by_variant.items()
     }
     slots = _select_pack_slots(result, rows, quality_floor=clamped_floor)
-    pareto_analysis = storage_summary(rows, config, clamped_floor)
+    pareto_analysis = storage_summary(rows, config, clamped_floor, status=result.get("status"))
     savings_vs_default_pct: float | None = None
     savings_vs_default_bps: float | None = None
     if clamped_floor is not None and rows:
@@ -1453,7 +1459,7 @@ def _measure_trial(
                 "subsample": cached.get("subsample", subsample),
                 "preview": cached.get("preview", ""),
                 "cache_hit": "cache",
-                "scoring_backend": cached.get("scoring_backend"),
+                "scoring_backend": vmaf_backend(cached),
                 "vmaf": cached["vmaf"],
                 "vmaf_p5": cached["vmaf_p5"],
                 "ssim": cached.get("ssim"),
@@ -2441,14 +2447,16 @@ def run_progressive(
 
             # Upgrades can retain an earlier target prediction that is no longer probed.
             # Re-score it before seeing any holdouts. A changed score can change the pack.
-            if depth["validate_holdouts"] and not config.get("goal"):
+            if not config.get("goal"):
                 attempted: set[tuple[str, str, str, int]] = set()
                 while not stopped() and time.monotonic() < work_end:
-                    sparse = {
-                        _config_key(t)
+                    sparse_trials = {
+                        (_config_key(t), t["sample"])
                         for t in result["trials"]
-                        if t.get("stage", "tuning") == "tuning" and t.get("subsample", 1) != 1
-                    } - attempted
+                        if t.get("stage", "tuning") == "tuning"
+                        and t.get("subsample", 1) > subsample
+                    }
+                    sparse = {key for key, _ in sparse_trials} - attempted
                     if not sparse:
                         break
                     # Old sparse scores may nominate an encode for rescoring. The
@@ -2472,7 +2480,8 @@ def run_progressive(
                         chosen_lane = next((v for v in variants if v["id"] == lane), None)
                         if chosen_lane is not None:
                             for sid in active_sample_ids:
-                                attempt_trial(sid, chosen_lane, enc, effort, q)
+                                if ((lane, enc, effort, q), sid) in sparse_trials:
+                                    attempt_trial(sid, chosen_lane, enc, effort, q)
 
             # Phase E: Fresh holdout validation (thorough tier only).
             tuning_exhausted = time.monotonic() >= work_end

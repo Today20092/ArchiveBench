@@ -192,7 +192,9 @@ def _slider_stops(result: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str
     variants = [row["variant"] for row in rows]
     variant = "match-source" if "match-source" in variants else statistics.mode(variants)
     matched, note = matched_scoring(
-        [r for r in rows if r["variant"] == variant], result.get("config", {})
+        [r for r in rows if r["variant"] == variant],
+        result.get("config", {}),
+        status=result.get("status"),
     )
     if not matched:
         raise ValueError(note)

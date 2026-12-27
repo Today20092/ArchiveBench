@@ -644,7 +644,7 @@ def test_payback_uses_readable_minutes_even_for_long_searches():
     result = fastest_run()
     result["session_timing"].update(search_finished_seconds=1890, pack_seconds=1942)
     text = describe(analyze(result))
-    assert "30 more min" in text and "240 min of footage" in text
+    assert "extra testing took 30 min" in text and "240 min of footage" in text
     assert "e+03" not in text
 
 

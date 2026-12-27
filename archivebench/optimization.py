@@ -120,7 +120,18 @@ def _floor(config: Row, requested: float | None) -> float:
     return max(required or 0, requested or 0)
 
 
-def matched_scoring(rows: list[Row], config: Row) -> tuple[list[Row], str]:
+def vmaf_backend(trial: Row) -> str | None:
+    """Older cache hits omitted the scorer. Only CPU libvmaf ever ran with SSIM."""
+    backend = trial.get("scoring_backend")
+    ssim = trial.get("ssim")
+    if backend is None and _finite(ssim) and -1 <= ssim <= 1:
+        return "libvmaf"
+    return backend
+
+
+def matched_scoring(
+    rows: list[Row], config: Row, *, status: str | None = None
+) -> tuple[list[Row], str]:
     """Pick a common VMAF measurement protocol before applying any quality or holdout gate."""
     # The original target-tuning runner used a fixed cadence without recording it per trial.
     legacy_quick = config.get("mode") == "quick" and config.get("strategy") not in (
@@ -135,7 +146,7 @@ def matched_scoring(rows: list[Row], config: Row) -> tuple[list[Row], str]:
         signature = None
         for trial in row.get("trials", [row]):
             step = trial.get("subsample", 2 if legacy_quick else 1)
-            backend = trial.get("scoring_backend")
+            backend = vmaf_backend(trial)
             if (
                 type(step) is not int
                 or step < 1
@@ -151,12 +162,23 @@ def matched_scoring(rows: list[Row], config: Row) -> tuple[list[Row], str]:
                 groups.setdefault(signature, []).append(row)
     if not groups:
         return [], "No complete setting has consistent VMAF scoring across tuning sections."
-    # Prefer the finest sampling, then the largest matching set. Never break ties by score.
-    selected = min(groups, key=lambda key: (key[0], -len(groups[key]), key[1]))
+    # One rescored anchor can otherwise displace the rest of an interrupted upgrade.
+    # Never use quality, the holdout outcome or a sparse group to supersede full scores.
+    partial = (
+        config.get("depth") == "standard"
+        and status in ("running", "interrupted", "budget_exhausted", "failed")
+        and all(step > 1 for step, _ in groups)
+    )
+    if partial:
+        selected = min(groups, key=lambda key: (-len(groups[key]), key[0], key[1]))
+    else:
+        selected = min(groups, key=lambda key: (key[0], -len(groups[key]), key[1]))
     matched = groups[selected]
     step, backend = selected
     frequency = "every frame" if step == 1 else f"one frame every {step} frames"
     note = f"VMAF on {frequency}. Scoring backend {backend}."
+    if partial and len(groups) > 1:
+        note += " Upgrade incomplete. Using the largest matching group until rescoring finishes."
     if omitted := len(complete) - len(matched):
         noun = "setting" if omitted == 1 else "settings"
         note += f" Excluded {omitted} complete {noun} with different or inconsistent scoring."
@@ -333,7 +355,11 @@ def _checked_curve(curve: Row) -> Row:
 
 
 def storage_summary(
-    rows: list[Row], config: Row | None = None, quality_floor: float | None = None
+    rows: list[Row],
+    config: Row | None = None,
+    quality_floor: float | None = None,
+    *,
+    status: str | None = None,
 ) -> Row:
     """Compact compatibility view for the Preset Pack and scoring callers."""
     config = config or {}
@@ -345,7 +371,7 @@ def storage_summary(
             "reason": "Mixed formats.",
             "summary": "Compare each format separately to find a storage bend.",
         }
-    matched, note = matched_scoring(rows, config)
+    matched, note = matched_scoring(rows, config, status=status)
     eligible = _eligible([{"variant": "legacy", "effort": "balanced", **r} for r in matched], floor)
     domain = "Measured tuning"
     if floor:
@@ -367,7 +393,7 @@ def nondominated(rows: list[Row]) -> list[Row]:
             other["variant"] == row["variant"]
             and other.get("sample") == row.get("sample")
             and other.get("subsample", 1) == row.get("subsample", 1)
-            and other.get("scoring_backend") == row.get("scoring_backend")
+            and vmaf_backend(other) == vmaf_backend(row)
             and other["bytes"] <= row["bytes"]
             and other["encode_seconds"] <= row["encode_seconds"]
             and other["vmaf"] >= row["vmaf"]
@@ -621,7 +647,7 @@ def analyze(
     for variant, rows in groups.items():
         if not isinstance(variant, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", variant):
             raise ValueError("Invalid format id")
-        matched, scoring_notes[variant] = matched_scoring(rows, config)
+        matched, scoring_notes[variant] = matched_scoring(rows, config, status=result.get("status"))
         candidates = _eligible(matched, floor)
         eligible = candidates
         reason = "No complete tuning measurements meet the quality floor."
@@ -673,6 +699,12 @@ def analyze(
     }
 
 
+def _minutes(seconds: float) -> str:
+    if 0 < seconds < 0.6:
+        return "under 0.01"
+    return f"{seconds / 60:.2f}".rstrip("0").rstrip(".")
+
+
 def describe(analysis: Row) -> str:
     lines = [analysis["basis"], f"Minimum VMAF {analysis['quality_floor']:g}."]
     if analysis["max_gib_hour"] is not None:
@@ -684,7 +716,7 @@ def describe(analysis: Row) -> str:
         inclusion = " including pack assembly" if payoff["includes_pack"] else ""
         lines.append(
             f"After the first tuning pass ({_name(first)}, VMAF {first['vmaf']:.3f}), "
-            f"testing took {payoff['extra_search_seconds']:.3g} more seconds{inclusion}, "
+            f"extra testing took {_minutes(payoff['extra_search_seconds'])} min{inclusion}, "
             f"excluding fresh checks. The validated choice was {_name(final)} "
             f"(tuning VMAF {final['vmaf']:.3f})."
         )
@@ -692,8 +724,8 @@ def describe(analysis: Row) -> str:
             lines.append("No measured encoding time gain over the first tuning pass.")
         else:
             lines.append(
-                f"Projected saving on similar footage is {payoff['seconds_saved_per_hour'] / 60:.3g} "
-                f"min per source hour. Break-even at {payoff['break_even_source_seconds'] / 60:.3g} "
+                f"Projected saving on similar footage is {_minutes(payoff['seconds_saved_per_hour'])} "
+                f"min per source hour. Break-even at {_minutes(payoff['break_even_source_seconds'])} "
                 "min of footage. The baseline is tuning only. One timing can be noisy."
             )
     for variant, domains in analysis["variants"].items():
