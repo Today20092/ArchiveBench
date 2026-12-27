@@ -456,7 +456,17 @@ dialog::backdrop { background: var(--scrim); }
 .eye-ends { display: flex; justify-content: space-between; font-size: 13px; line-height: 20px; color: var(--muted); }
 .eye-ok { width: 100%; font-size: 16px; }
 .eye-purposes { display: grid; gap: 8px; }
-#calibrate-dialog .subhead { flex-wrap: nowrap; align-items: flex-start; }
+:is(#calibrate-dialog, #blind-dialog) .subhead { flex-wrap: nowrap; align-items: flex-start; }
+#blind-dialog::backdrop { background: var(--bg); }
+#blind-dialog { overflow-wrap: anywhere; }
+#blind-dialog .subhead form { flex: none; }
+#blind-dialog button { white-space: normal; min-height: 44px; }
+#blind-dialog .row { gap: 8px; }
+#blind-dialog .row button { flex: 1 1 auto; }
+#blind-dialog [aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+#blind-dialog .eye-stage { flex: none; }
+#blind-dialog summary { cursor: pointer; padding-block: 8px; }
+#blind-status:empty { display: none; }
 @media (max-width: 480px) {
   .eye-tools { grid-template-columns: 1fr 1fr; }
   #eye-hold-btn { grid-column: 1 / -1; }
@@ -740,6 +750,7 @@ __OPTIMIZATION_CSS__
                       <option value="client">Client</option>
                     </select>
                   </label>
+                  <button type="button" id="open-blind-btn" class="tonal">Blind A/B test</button>
                   <button type="button" id="opt-save">Save preferences</button>
                   <button type="button" id="opt-load">Load preferences</button>
                 </div>
@@ -1132,6 +1143,21 @@ __OPTIMIZATION_CSS__
       <button id="review-close-btn" type="button" class="quiet">Close</button>
     </div>
     <div id="review-body" class="stack"></div>
+  </div>
+</dialog>
+
+<dialog id="blind-dialog" aria-labelledby="blind-title">
+  <div class="dialog-body">
+    <div class="subhead">
+      <div>
+        <h2 id="blind-title">Blind A/B test</h2>
+        <p id="blind-purpose"></p>
+      </div>
+      <form method="dialog"><button class="quiet">Close</button></form>
+    </div>
+    <div id="blind-body" class="stack-tight"></div>
+    <p id="blind-status" role="status"></p>
+    <p class="note">Converted 8-bit previews show up to the first six seconds. Check fine detail and colour in your editor. Votes stay on this computer and never validate a preset or approve replacement or deletion.</p>
   </div>
 </dialog>
 

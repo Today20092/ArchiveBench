@@ -183,7 +183,7 @@ def _slider_stops(result: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str
         if row["complete"]
         and row["video_bytes_per_second"]
         and (original_rate is None or row["video_bytes_per_second"] < original_rate)
-        and all(Path(t["output"]).is_file() for t in row["trials"])
+        and all(t.get("output") and Path(t["output"]).is_file() for t in row["trials"])
     ]
     if not rows:
         raise ValueError("No tested setting with intact files makes this footage smaller")
@@ -259,7 +259,8 @@ def _render_stops(
         args += ["-i", str(clip)]
     args += ["-filter_complex", ";".join(graph)]
     for view, (name, _) in views.items():
-        args += ["-map", f"[{name}]", "-r", str(fps / step), "-t", str(CLIP_SECONDS)]
+        args += ["-map", f"[{name}]", "-map_metadata", "-1"]
+        args += ["-r", str(fps / step), "-t", str(CLIP_SECONDS)]
         args += ["-c:v", "libx264", "-preset", "fast", "-crf", "14", "-pix_fmt", "yuv420p"]
         args += ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709"]
         args += ["-color_trc", "bt709", "-movflags", "+faststart", str(partial[view])]

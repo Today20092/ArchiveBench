@@ -17,6 +17,7 @@ import { portal } from '@tanstack/charts/tooltip/portal';
 import { scaleLinear } from '@tanstack/charts/scales/linear';
 import { pareto } from '../report/math.js';
 import { esc, renderOptimization, searchTrace } from '../report/optimization.js';
+import { openBlind } from './blind.js';
 
 const $ = (id) => document.getElementById(id);
 const csrfToken = document.querySelector('meta[name="archivebench-csrf"]')?.getAttribute('content') ?? '';
@@ -785,9 +786,9 @@ async function startBenchmark(depthOverride = null, upgrade = false) {
     body.scoring = goal ? 'vmaf' : $('bench-scoring')?.value || 'auto';
     if (!preset && state.selectedEncoders.size) body.encoders = [...state.selectedEncoders];
   }
+  const ticket = clearOptimization();
   try {
     const endpoint = upgrade ? '/api/bench/upgrade' : '/api/bench/start';
-    clearOptimization();
     const data = await apiPost(endpoint, body);
     state.activeRunId = data.run_id;
     state.activeRunDir = data.run_dir;
@@ -806,6 +807,7 @@ async function startBenchmark(depthOverride = null, upgrade = false) {
     $('bench-progress-meta').textContent = '';
     setStatus(`Benchmark (${depth}) started with a ${body.budget_minutes} min budget.`);
   } catch (err) {
+    restoreOptimization(ticket);
     setStatus(err.message, true);
     showToast(err.message);
   }
@@ -1311,11 +1313,21 @@ const optForm = $('opt-form');
 const output = $('optimization');
 let optRequest = 0;
 let optRun;
+let previousTolerance;
 
 function clearOptimization() {
   ++optRequest;
+  $('blind-dialog').close();
   output.replaceChildren();
   $('opt-section').hidden = true;
+  return optRequest;
+}
+
+function restoreOptimization(ticket) {
+  if (ticket !== optRequest || state.benchRunning || !optRun || optRun !== state.activeRunId ||
+      !state.result || state.result.status === 'running') return;
+  $('opt-section').hidden = false;
+  optimize();
 }
 
 async function optimize(action = 'analyze', selection = {}) {
@@ -1352,6 +1364,7 @@ async function optimize(action = 'analyze', selection = {}) {
     } else {
       const {analysis} = reply;
       if (action === 'load') {
+        previousTolerance = undefined;
         for (const field of optForm.elements) {
           field.setCustomValidity('');
           field.value = analysis.preferences[field.name] ?? '';
@@ -1378,7 +1391,23 @@ optForm.addEventListener('submit', event => {event.preventDefault(); optimize();
 $('opt-save').onclick = () => optimize('save');
 $('opt-load').onclick = () => optimize('load');
 $('opt-retry').onclick = () => optimize();
-$('opt-purpose').onchange = () => optimize();
+optForm.elements.tolerance.oninput = () => { previousTolerance = undefined; };
+$('opt-purpose').onchange = () => {
+  if (previousTolerance !== undefined) optForm.elements.tolerance.value = previousTolerance;
+  previousTolerance = undefined;
+  optimize();
+};
+$('open-blind-btn').onclick = () => {
+  const run_id = state.activeRunId;
+  const purpose = $('opt-purpose').value;
+  openBlind({run_id, purpose}, apiPost, tolerance => {
+    if (state.benchRunning || run_id !== state.activeRunId || purpose !== $('opt-purpose').value) return;
+    previousTolerance ??= optForm.elements.tolerance.value;
+    optForm.elements.tolerance.value = tolerance;
+    optForm.elements.tolerance.focus();
+    optimize();
+  });
+};
 
 function renderResults() {
   const result = state.result;
@@ -1426,6 +1455,8 @@ function renderResults() {
   if (!runId || state.benchRunning || result.status === 'running') clearOptimization();
   else {
     if (runId !== optRun) {
+      $('blind-dialog').close();
+      previousTolerance = undefined;
       optForm.reset();
       optRun = runId;
       $('opt-purpose').value = result.config.purpose ?? 'keep';
@@ -1510,7 +1541,7 @@ $('refine-btn').addEventListener('click', async () => {
   const target = Number($('refine-target').value) || 94;
   if (!variant || !encoder) return;
   setStatus(`Refining ${encoder} (${effort})…`);
-  clearOptimization();
+  const ticket = clearOptimization();
   try {
     const res = await apiPost('/api/bench/refine', {
       run_dir: state.activeRunDir,
@@ -1526,6 +1557,7 @@ $('refine-btn').addEventListener('click', async () => {
     renderResults();
     showToast(res.note || `Added Q${res.quality} measurement.`);
   } catch (err) {
+    restoreOptimization(ticket);
     showToast(err.message);
   }
 });
@@ -1590,7 +1622,7 @@ $('quality-floor-range').addEventListener('input', (e) => {
 });
 
 async function applyFloorValue(floor, saveProfile = false) {
-  clearOptimization();
+  const ticket = clearOptimization();
   try {
     const res = await apiPost('/api/bench/pack-floor', {
       run_dir: state.activeRunDir,
@@ -1607,6 +1639,7 @@ async function applyFloorValue(floor, saveProfile = false) {
         : `Updated Preset Pack for personal floor VMAF ${Number(floor).toFixed(1)}.`,
     );
   } catch (err) {
+    restoreOptimization(ticket);
     showToast(err.message);
   }
 }
@@ -1783,7 +1816,7 @@ async function saveEyeChoice(btn, stop) {
   const done = $('eye-done-btn');
   buttons.forEach((b) => { b.disabled = true; });
   status.textContent = 'Saving…';
-  clearOptimization();
+  const ticket = clearOptimization();
   try {
     const res = await apiPost('/api/bench/calibrate-submit', {
       run_dir: state.activeRunDir,
@@ -1803,6 +1836,7 @@ async function saveEyeChoice(btn, stop) {
     done.hidden = false;
     done.focus();
   } catch (err) {
+    restoreOptimization(ticket);
     status.textContent = err.message;
   } finally {
     buttons.forEach((b) => { b.disabled = b.dataset.saved === 'true'; });
@@ -2384,8 +2418,9 @@ function connectEvents() {
         renderResults();
         showToast(`Benchmark ${event.status}.`);
       } else if (event.type === 'bench_error') {
-        clearOptimization();
+        const ticket = clearOptimization();
         state.benchRunning = false;
+        if (event.run_id === state.activeRunId) restoreOptimization(ticket);
         $('bench-start-btn').disabled = false;
         $('bench-stop-btn').hidden = true;
         $('bench-progress').hidden = true;

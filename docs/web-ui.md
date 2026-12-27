@@ -56,13 +56,23 @@ Open **Project storage** after preflight for [project totals and unknown costs](
 3. Compare the saved setting with each attempt. Read the weakest scene, scenes below the floor, tuning coverage and fresh checks. Expand **Encoder options** when available. The nearest alternative shows a byte difference only for comparable coverage. A partial measurement cannot tell you the full size difference.
 4. Check that the selected setting is validated at your floor. Save a tested alternative separately. The original library entry stays unchanged. Use a separate job exception for any [stronger per-file setting](archiving.md#reusable-project-jobs).
 
+## Compare two encodes blind
+
+In Step 4, open **Find your balance → Priorities and limits**. Choose Keep, Edit or Client, then **Blind A/B test → Start round**. Play both A and B. Switch between them at the same moment, pause or zoom, then choose the picture you prefer or **Can’t tell**. The order is random. Voting reveals both settings and the VMAF gap for that tuning scene.
+
+The test uses matching, verified encodes in one format. Converted 8-bit previews show the first six seconds at most. Scores cover the whole scene and may use sampled frames. Check grading and detail in your editor. A vote never validates a setting or approves replacement or deletion.
+
+**Next round** lets you repeat the test. A tentative tolerance needs two different pairs with positive gaps and at least two **Can’t tell** votes apiece. Replaying a single pair cannot establish whether your judgment holds for other settings. ArchiveBench uses the smallest qualifying gap. Preferring the lower score, choosing between equal scores or preferring a picture at or below a gap you tied rules out an estimate.
+
+**Use tolerance** fills in **Tolerance below best VMAF** and recalculates your choice across the run's formats. It leaves the floor, preset pack, slider profile and saved preferences alone. Only counts for this run, scene, set of measured encodes and purpose stay on this computer. Reports omit them. **Reset these results** clears just those counts.
+
 ## Manage local preferences
 
 Only a choice on the **Choose with my eyes** moving-picture slider can teach ArchiveBench a starting setting. Choose a purpose after accepting the clip. A complete tuning result with enough recording details can save a separate preference for Keep, Edit or Client. A numeric floor or a benchmark win alone cannot teach that preference.
 
 In a later size or speed search, matching the purpose, recording modes and output format lets ArchiveBench try that encoder, effort and quality first if available. Camera model helps when present. Similar cameras can share a mode. A starting preset takes precedence. The new footage still needs its own measurements.
 
-**Reset** beside the pack floor restores that run's default targets. To inspect the local profile use `archivebench calibrate profile`. To forget **all** saved preferences and the personal floor use `archivebench calibrate profile --clear`. Saved presets and run files remain.
+**Reset** beside the pack floor restores that run's default targets. To inspect the local profile use `archivebench calibrate profile`. To forget slider preferences and the personal floor use `archivebench calibrate profile --clear`. Saved presets, run files, optimization preferences and blind test counts remain.
 
 ## Safety and recovery
 

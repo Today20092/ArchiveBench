@@ -539,6 +539,22 @@ def test_single_goal_uses_library_settings_and_explicit_limits(live_server, monk
         assert cfg["goal"] == goal and "purpose" not in cfg and "seed_quality" not in cfg
 
 
+def test_blind_test_rejects_stale_or_running_projects(live_server):
+    base, state, root = live_server
+    state.active_run_dir = root
+    state.active_run_id = state.register_run(root)
+    url = f"{base}/api/bench/blind"
+    body = {"run_id": "stale", "action": "summary", "purpose": "keep"}
+    assert _req(url, method="POST", body=body)[0] == 403
+    status, data = _req(url, method="POST", body=body, token=state.csrf_token)
+    assert status == 400 and "active run changed" in data["error"]
+    body["run_id"] = state.active_run_id
+    state.bench_running = True
+    status, data = _req(url, method="POST", body=body, token=state.csrf_token)
+    assert status == 400 and "finish" in data["error"]
+    assert _req(f"{url}-clip?run={state.active_run_id}&session=bad&view=normal")[0] == 400
+
+
 def test_optimization_active_run_profiles_and_exact_preset(live_server, monkeypatch):
     from archivebench.report import public_result
 

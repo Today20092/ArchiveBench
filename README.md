@@ -72,7 +72,7 @@ This opens a page in your browser that runs on your own computer. No footage is 
 
 1. **Choose footage.** Pick a clip you would normally archive. Motion, fine detail and dark scenes make the best test.
 2. **Run a Scout.** Start with a three-minute allowance for two settings per encoder on a five-second section. If you already have a preset, choose **Check on footage** in the Preset Library instead.
-3. **Review the presets.** Compare the charts and stills, choose with your eyes on the slider, then save the presets you want.
+3. **Review the presets.** Compare charts and stills, try the slider or the optional [blind A/B test](docs/web-ui.md#compare-two-encodes-blind), then save the presets you want.
 4. **Archive a project.** Open **Archive & Cleanup**, choose a folder and a saved preset, and run the preflight before you encode.
 
 Scout gives you starting settings. For a validated choice, check that the same setting passed your target on every tuning and fresh section. Check new recording modes separately. See the [Web UI guide](docs/web-ui.md).

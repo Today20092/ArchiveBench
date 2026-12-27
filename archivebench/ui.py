@@ -31,6 +31,7 @@ from uuid import uuid4
 from . import brand, core, optimization
 from .acceptance import inspect_acceptance, record_acceptance
 from .archive import EXTENSIONS, cleanup, read_manifest, safe
+from .blind import BlindComparison
 from .calibration import (
     apply_quality_floor,
     load_eye_profile,
@@ -104,6 +105,7 @@ class SessionState:
         runs_root: Path | None = None,
     ) -> None:
         self.lock = threading.RLock()
+        self.blind = BlindComparison()
         self.csrf_token = secrets.token_urlsafe(24)
         self.preset_dir = safe(preset_directory or DEFAULT_PRESET_DIR)
         self.preset_dir.mkdir(parents=True, exist_ok=True)
@@ -192,6 +194,14 @@ class SessionState:
             run_id = uuid4().hex[:12]
             self.runs[run_id] = resolved
             return run_id
+
+    def completed_run(self, run_id: str) -> Path:
+        with self.lock:
+            if self.bench_running:
+                raise ValueError("Wait for the benchmark to finish")
+            if not self.active_run_dir or not run_id or run_id != self.active_run_id:
+                raise ValueError("The active run changed. Reload the results.")
+            return self.active_run_dir
 
 
 def _preset_entry(path: Path, source: str) -> dict[str, Any] | None:
@@ -334,15 +344,8 @@ def _optimize(state: SessionState, body: dict[str, Any]) -> dict[str, Any]:
     if action not in fields or body.keys() - {"action", "run_id"} - fields[action]:
         raise ValueError("Unknown optimization action or field")
     with state.lock:
-        if state.bench_running:
-            raise ValueError("Wait for the benchmark to finish")
-        if (
-            not state.active_run_dir
-            or not state.active_run_id
-            or body["run_id"] != state.active_run_id
-        ):
-            raise ValueError("The active run changed. Reload the results.")
-        result = json.loads((state.active_run_dir / "results.json").read_text(encoding="utf-8"))
+        root = state.completed_run(body["run_id"])
+        result = json.loads((root / "results.json").read_text(encoding="utf-8"))
         if result.get("status") == "running":
             raise ValueError("Wait for the benchmark to finish")
         values = (
@@ -541,6 +544,16 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     self._send_json(HTTPStatus.OK, _list_fs(raw_path))
                     return
 
+                if path == "/api/bench/blind-clip":
+                    run_id = query.get("run", [""])[0]
+                    state.completed_run(run_id)
+                    data = state.blind.clip(
+                        query.get("session", [""])[0], run_id, query.get("view", [""])[0]
+                    )
+                    self._send_headers(HTTPStatus.OK, "video/mp4", len(data))
+                    self.wfile.write(data)
+                    return
+
                 if path == "/api/run-asset":
                     run_id = query.get("run", [""])[0]
                     rel = query.get("path", [""])[0]
@@ -670,6 +683,11 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
 
             if path == "/api/bench/optimize":
                 self._send_json(HTTPStatus.OK, _optimize(state, body))
+                return
+
+            if path == "/api/bench/blind":
+                root = state.completed_run(body["run_id"])
+                self._send_json(HTTPStatus.OK, state.blind.request(root, body))
                 return
 
             if path == "/api/bench/upgrade":

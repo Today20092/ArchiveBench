@@ -1,7 +1,7 @@
 import { chromium } from '@playwright/test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -240,7 +240,138 @@ try {
     await page.evaluate(() => window.scrollBy(0,-112));
     await shot('optimization.png');
   }
+
+  // A failed refinement keeps the current personal limits and rechecks the active run.
+  await page.selectOption('#opt-form [name=priority]', 'time');
+  await page.route('**/api/bench/refine', route => route.fulfill({body:'invalid'}), {times:1});
+  await page.click('#refine-btn');
+  await page.waitForSelector('#optimization [data-choice]');
+  assert.equal(await page.inputValue('#opt-form [name=priority]'), 'time');
+  assert.equal(await floor.inputValue(), '75');
+  await page.route('**/api/bench/pack-floor', route => route.fulfill({body:'invalid'}), {times:1});
+  await page.click('#quality-floor-apply-btn');
+  await page.waitForSelector('#optimization [data-choice]');
+  assert.equal(await page.inputValue('#opt-form [name=priority]'), 'time');
+  assert.equal(await floor.inputValue(), '75');
+
+  const blind = page.locator('#blind-dialog');
+  const tolerance = page.locator('#opt-form [name=tolerance]');
+  const before = readFileSync(join(upgrade.run_dir, 'results.json'));
+  const prefs = join(scratch, 'ArchiveBench', 'optimization-edit.json');
+  const saved = readFileSync(prefs);
+  const openBlind = async () => {
+    await page.locator('#open-blind-btn').press('Enter');
+    await page.waitForSelector('#blind-start');
+  };
+  const answer = async (choice, zoom = false) => {
+    const preparing = page.waitForResponse(res => res.url().endsWith('/api/bench/blind') &&
+      res.request().postDataJSON().action === 'start');
+    await page.locator('#blind-start').press('Enter');
+    const prep = await (await preparing).json();
+    assert.deepEqual(Object.keys(prep).sort(), ['session','views'],JSON.stringify(prep));
+    await page.waitForSelector('#blind-play:enabled');
+    assert.doesNotMatch(await blind.innerText(), /VMAF|x264|GiB|Q\d|prefer (?:higher|lower)|balanced|sample-\d/i);
+    assert.equal(await blind.evaluate(el => el.scrollWidth <= el.clientWidth + 1),true);
+    assert.equal(await blind.getByRole('button', {name:'Close'}).evaluate(el => el.clientHeight <= 44),true);
+    assert.equal(await blind.locator('[data-vote]:disabled').count(),3);
+    const video = page.locator('#blind-video');
+    if (await video.evaluate(v => v.paused)) await page.locator('#blind-play').press('Space');
+    await page.waitForFunction(() => document.querySelector('#blind-status').textContent.includes('Play B'));
+    assert.equal(await blind.locator('[data-vote]:disabled').count(),3);
+    if (zoom) {
+      await shot('blind-narrow.png');
+      await page.locator('#blind-zoom').press('Enter');
+      await page.waitForSelector('#blind-zoom[aria-pressed=true]:enabled');
+      await page.locator('#blind-play').press('Enter');
+      const pausedAt = await video.evaluate(v => v.currentTime);
+      await page.locator('[data-show=B]').press('Space');
+      assert.equal(await video.evaluate(v => v.currentTime),pausedAt);
+      assert.equal(await blind.locator('[data-vote]:disabled').count(),3);
+      await page.locator('#blind-play').press('Space');
+    } else await page.locator('[data-show=B]').press('Space');
+    await page.waitForSelector('[data-vote=tie]:enabled');
+    assert.equal(await page.innerText('#blind-tag'), 'B');
+    assert.equal(await video.evaluate(v => v.style.transform),'translateX(-50%)');
+    await page.locator('[data-show=A]').press('Enter');
+    assert.equal(await page.innerText('#blind-tag'), 'A');
+    assert.equal(await video.evaluate(v => v.style.transform),'');
+    const voting = page.waitForResponse(res => res.url().endsWith('/api/bench/blind') &&
+      res.request().postDataJSON().action === 'vote');
+    await page.locator(`[data-vote="${choice}"]`).press('Enter');
+    const reply = await (await voting).json();
+    await page.waitForSelector('#blind-reveal');
+    assert.match(await blind.innerText(), /libx264.*VMAF/);
+    assert.match(await blind.innerText(), /Gap .* VMAF/);
+    assert.equal(await blind.evaluate(el => el.scrollWidth <= el.clientWidth + 1),true);
+    return reply;
+  };
+  await openBlind();
+  assert.match(await blind.innerText(), /No reliable tolerance/);
+  for (let round = 1; round <= 4; round++) {
+    const reply = await answer('tie', round === 1);
+    assert.equal(reply.rounds, round);
+    assert.equal(reply.ties, round);
+    assert.equal(await page.isVisible('#blind-apply'), round === 4);
+    if (round === 1) {
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('#blind-dialog', {state:'hidden'});
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'open-blind-btn');
+      await openBlind();
+      assert.match(await blind.innerText(), /1 round · 1 distinct pair · 1 tie/);
+    }
+  }
+  assert.match(await blind.innerText(), /Tentative tolerance/);
+  assert.equal(await tolerance.inputValue(),'0.5');
+  const recalculated = page.waitForRequest('**/api/bench/optimize');
+  await page.locator('#blind-apply').press('Enter');
+  const applied = (await recalculated).postDataJSON();
+  assert.equal(applied.action,'analyze');
+  assert.equal(applied.preferences.tolerance, Number(await tolerance.inputValue()));
+  assert.notEqual(applied.preferences.tolerance, 0.5);
+  assert.equal(applied.preferences.quality_floor,75);
+  assert.equal(applied.preferences.priority,'time');
+  assert.deepEqual(readFileSync(prefs),saved);
+  assert.equal(existsSync(join(scratch, 'eye-profile.json')),false);
+  await page.selectOption('#opt-purpose','client');
+  assert.equal(await tolerance.inputValue(),'0.5');
+  await openBlind();
+  assert.match(await blind.innerText(), /0 rounds/);
+  await page.keyboard.press('Escape');
+  await page.selectOption('#opt-purpose','edit');
   await page.setViewportSize({width:1440,height:960});
+  await openBlind();
+  assert.match(await blind.innerText(), /4 rounds/);
+  await shot('blind-results.png');
+  await page.click('#blind-reset');
+  await page.getByRole('button',{name:'Confirm reset'}).click();
+  await page.waitForFunction(() => document.querySelector('#blind-body').textContent.includes('0 rounds'));
+  await answer('A');
+  assert.match(await blind.innerText(), /You chose A/);
+  await answer('B');
+  assert.match(await blind.innerText(), /You chose B/);
+  assert.equal((await answer('tie')).status, 'conflict');
+  assert.match(await blind.innerText(), /choices conflict/);
+  assert.equal(await page.isVisible('#blind-apply'), false);
+  await page.keyboard.press('Escape');
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.click('#theme-toggle');
+  await openBlind();
+  await page.locator('#blind-start').press('Enter');
+  await page.waitForFunction(() => document.querySelector('#blind-video')?.readyState >= 2);
+  assert.equal(await page.locator('#blind-video').evaluate(video => video.paused),true);
+  await page.locator('[data-show=B]').press('Enter');
+  assert.equal(await blind.locator('[data-vote]:disabled').count(),3);
+  await blind.evaluate(el => el.style.fontSize = '200%');
+  assert.equal(await blind.evaluate(el => el.scrollWidth <= el.clientWidth + 1),true);
+  await shot('blind-light.png');
+  await blind.evaluate(el => el.style.fontSize = '');
+  const cancelled = page.waitForRequest(req => req.url().endsWith('/api/bench/blind') &&
+    req.postDataJSON().action === 'cancel');
+  await page.keyboard.press('Escape');
+  await cancelled;
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  await page.click('#theme-toggle');
+  assert.deepEqual(readFileSync(join(upgrade.run_dir, 'results.json')),before);
   await page.locator('#opt-controls > summary').press('Enter');
 
   // TanStack Table: the filter narrows the trials and a heading click sorts them.
