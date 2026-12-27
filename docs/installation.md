@@ -6,10 +6,10 @@
 
 - Windows is the tested platform. macOS/Linux and their hardware encoders remain experimental.
 - Install [uv](https://docs.astral.sh/uv/getting-started/installation/). ArchiveBench needs Python 3.15 or newer; uv can install the requested interpreter.
-- Install FFmpeg and ffprobe on PATH. Choose a full build with `libvmaf` and the software encoders you want to test. The [FFmpeg download page](https://ffmpeg.org/download.html) links to platform builds. Windows full builds are available from [Gyan](https://www.gyan.dev/ffmpeg/builds/).
+- Install FFmpeg and ffprobe on PATH; the [Linux installer](#ffmpeg-on-linux) can add its own copy. Choose a full build with `libvmaf` and the software encoders you want to test. The [FFmpeg download page](https://ffmpeg.org/download.html) links to platform builds. Windows full builds are available from [Gyan](https://www.gyan.dev/ffmpeg/builds/).
 - Allow scratch space for lossless sample references, candidate clips and optional review assets. The source files remain in place.
 
-ArchiveBench has zero Python runtime dependencies (it uses the standard library HTTP/SSE server for its local Web UI). Node is not needed to run ArchiveBench, open the Web UI, or view reports. Git is needed only for the source-checkout route below. FFmpeg is installed separately and is not bundled with ArchiveBench.
+ArchiveBench has zero Python runtime dependencies (it uses the standard library HTTP/SSE server for its local Web UI). Node is not needed to run ArchiveBench, open the Web UI, or view reports. Git is needed only for the source-checkout route below. FFmpeg is not bundled with ArchiveBench; you install it, or the installer downloads it from its publisher.
 
 ## One-line installer (recommended)
 
@@ -41,6 +41,21 @@ curl -fsSL https://raw.githubusercontent.com/Today20092/ArchiveBench/main/script
 | `-Workspace <folder>` | `--workspace <folder>` | Also create an ArchiveBench workspace folder. |
 | `-WithSkill` | `--with-skill` | Also install the bundled agent skill. |
 | `-NoSendTo` | not applicable | Skip the Explorer **Send to** shortcuts. |
+
+### FFmpeg on Linux
+
+ArchiveBench needs FFmpeg with `libvmaf`, and most starter presets need `libx264` or `libx265`. The FFmpeg packages of Ubuntu 24.04, Ubuntu 26.04 and Debian 13 have no `libvmaf`. Fedora's `ffmpeg-free` has it, but not `libx264` or `libx265`.
+
+If the FFmpeg on your PATH has all three, the installer keeps using it. Otherwise it downloads one, without root:
+
+1. It prints the address, the folder and the licence, then downloads about 120 MB from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds). This is a GPL build of FFmpeg 8.1.2, for x86_64 or ARM64, and needs glibc 2.28 or newer.
+2. It checks the SHA-256 hash and that the build runs, then puts it in `~/.local/share/archivebench/ffmpeg`.
+
+Only ArchiveBench uses that folder. Your own `ffmpeg` command does not change. ArchiveBench prefers this copy while the folder exists. To use another FFmpeg with `libvmaf`, put it on PATH and delete the folder. The installer downloads the copy again if you run it while your FFmpeg lacks one of the three. The folder also stays after `uv tool uninstall archivebench`, so delete it yourself.
+
+If the download fails, does not match its hash or does not run, or your processor is not supported, the installer says so and stops before it installs ArchiveBench. Put an FFmpeg with all three on PATH and run it again. BtbN keeps this build until about August 2028; the installer needs a newer build before then.
+
+**What was tested:** GitHub CI runs the installer as a user without root in new Ubuntu 24.04 (x86_64 and ARM64), Debian stable (x86_64) and Fedora (x86_64) containers. It then runs `doctor`, a small CPU benchmark of generated footage and an archive job, and checks the archive. Other distributions, a Linux desktop, the Web UI on Linux and GPU encoders are not covered by that check.
 
 ## Install the command
 

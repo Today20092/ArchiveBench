@@ -14,4 +14,6 @@ TanStack Table and TanStack Store: Copyright TanStack contributors, MIT license.
 
 The report uses system fonts and includes no downloaded font assets. FFmpeg, its codec implementations and VMAF are installed separately; their licenses and codec patent obligations are independent of this project's source license. This repository does not bundle FFmpeg or camera footage.
 
+On Linux, when no FFmpeg with `libvmaf`, `libx264` and `libx265` is on PATH, `scripts/install.sh` downloads a GPL build of FFmpeg to the user's own computer, directly from its publisher, [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds). The build's license file stays beside it in `~/.local/share/archivebench/ffmpeg`. ArchiveBench runs it as a separate program and does not redistribute it.
+
 Optional native review invokes an independently installed [video-compare](https://github.com/pixop/video-compare), licensed GPL-2.0. No executable or source from it is bundled. Redistributing its binaries requires a separate licensing review and compliance with its license.

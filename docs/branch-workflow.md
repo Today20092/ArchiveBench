@@ -26,6 +26,8 @@ Releases are separate; see [release notes](release-notes.md).
 
 `main` requires a pull request, the `ci-ok` check (it passes when `source` and the six `tests` jobs, three on Windows and three on Linux, pass, or are skipped because a PR touched only docs) and resolved conversations; rules apply to administrators, and force pushes and deletion are blocked. It does not require branches to be up to date, so rebase before merging when `main` has moved: the one-line installers install `main`. Auto-merge is allowed and merged branches are deleted automatically.
 
+`ci-ok` also waits for the `linux-install` jobs, which run the one-line installer in clean Linux containers.
+
 ## Cleanup
 
 GitHub deletes a merged PR's branch. Remove the task's worktree through the host (or `git worktree remove`) once it has no uncommitted or unmerged work.
