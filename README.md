@@ -169,6 +169,7 @@ These commands only read your files. They change nothing.
 | Does this plan fit my client's rules? | [`archivebench client check`](docs/client-rules.md), or make them binding with `job create --client-rules` |
 | Which setting should I test first for this client? | [`archivebench suggest`](docs/suggestions.md) |
 | Would that order have worked on my earlier projects? | [`archivebench replay`](docs/replay.md) |
+| How good were the time estimates so far? | [`archivebench timing`](docs/timing.md) |
 | Would another computer finish sooner? | [`archivebench offload`](docs/offload.md) |
 | What can I give my client as a report? | [`archivebench overview --redact`](docs/overview.md#a-report-for-a-client) |
 
