@@ -191,6 +191,45 @@ def _summary(
     return {**result, "status": "measured"}
 
 
+def _black_and_frozen(
+    sides: dict[str, list[dict[str, float]]], seconds_of: list[float], video: dict[str, Any]
+) -> dict[str, Any]:
+    """Frames that are black, or repeat the one before, and which are so only in the encode.
+
+    A fade or a damaged source shows on both sides. Values, not verdicts: strong compression
+    of a still scene can repeat a frame too.
+    """
+    code = 2 ** (int(re.search(r"p(10|12)?", video["pix_fmt"])[1] or 8) - 8)  # ty: ignore
+    darkest = (0 if video["color_range"] == "pc" else 16) * code
+
+    def black(frame: dict[str, float]) -> bool:
+        return frame.get("lavfi.signalstats.YMAX", math.inf) <= darkest + 8 * code
+
+    def change(frame: dict[str, float]) -> float | None:
+        return frame.get("lavfi.signalstats.YDIF")
+
+    rows: dict[str, dict[str, Any]] = {}
+    for name, held in (("black", black), ("frozen", lambda frame: change(frame) == 0)):
+        found = {}
+        for side, frames in sides.items():
+            # The first frame has none before it to repeat.
+            first = 1 if name == "frozen" else 0
+            found[side] = {i for i, frame in enumerate(frames) if i >= first and held(frame)}
+        new = sorted(found["e"] - found["s"])
+        if name == "frozen":
+            # Less change than one code value is noise that an encode may drop.
+            new = [i for i in new if (change(sides["s"][i]) or 0) >= code]
+        rows[name] = {
+            "source_frames": len(found["s"]),
+            "encode_frames": len(found["e"]),
+            "only_in_encode": len(new),
+            "first_only_in_encode": [
+                {"frame": i, "source_seconds": round(seconds_of[i], 3)} for i in new[:3]
+            ],
+        }
+    return rows
+
+
 def check_new(*paths: Path | None) -> None:
     """Refuse before a long measurement rather than after it."""
     for path in paths:
@@ -474,6 +513,7 @@ def compare(
         # A source time, counted from the start of the file.
         seconds_of = [start + frame["pts_time"] for frame in sides["s"]]
 
+        result["black_and_frozen"] = _black_and_frozen(sides, seconds_of, streams[0])
         for name, (key, reads, harm) in SIGNALS.items():
             if name in unsupported:
                 continue
