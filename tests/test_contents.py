@@ -15,6 +15,7 @@ EDITOR = {"tags": {"encoder": "Blackmagic Design DaVinci Resolve Studio"}}
 
 def video(form=None, codec="hevc", pixel="yuv420p10le"):
     stream = {"codec_type": "video", "codec_name": codec, "pix_fmt": pixel}
+    stream |= {"width": 3840, "height": 2160}
     return {"streams": [stream], "format": form or {}}
 
 
@@ -267,7 +268,7 @@ def test_empty_changing_and_vanishing_files_do_not_crash(project, monkeypatch):
 def test_playback_claims_need_a_device_and_evidence(wedding):
     formats = preview_contents(wedding.root, device="Living-room TV")["playback"]["formats"]
     assert {f["result"] for f in formats} == {"unknown"}
-    check = ["hevc/yuv420p10le/mp4=fails"]
+    check = ["hevc/yuv420p10le/mp4/3840x2160=fails"]
     report = preview_contents(
         wedding.root,
         device="Living-room TV",
@@ -277,7 +278,7 @@ def test_playback_claims_need_a_device_and_evidence(wedding):
     results = {f["container"]: (f["result"], f["evidence"]) for f in report["playback"]["formats"]}
     assert results["mp4"] == ("fails", "Black screen, C0001.MP4, 2026-12-26")
     assert results["mov"] == ("unknown", None)
-    assert "hevc/yuv420p10le/mp4: 2 files, fails" in contents_text(report)
+    assert "hevc/yuv420p10le/mp4/3840x2160: 2 files, fails" in contents_text(report)
     with pytest.raises(ValueError, match="--device"):
         preview_contents(wedding.root, playback_checks=check)
     with pytest.raises(ValueError, match="must be"):

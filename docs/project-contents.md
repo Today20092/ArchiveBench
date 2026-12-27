@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md) · [Terminal workflow](terminal-workflow.md) · [Archive guide](archiving.md)
 
-`archivebench contents` looks through a finished project folder. It shows what is there and what a smaller copy would really free. It writes nothing to the folder, starts no job and approves no deletion. The Web UI does not have this preview yet.
+`archivebench contents` looks through a finished project folder. It shows what is there and what a smaller copy would really free. It writes nothing to the folder, saves no choice, starts no job and approves no deletion. The Web UI does not have this preview yet.
 
 ```powershell
 archivebench contents PROJECT
@@ -38,6 +38,68 @@ Replacing originals needs verified copies, [replacement acceptance](editor-accep
 
 Free space is shown for the project's drive and the drive that holds `--destination`. That folder must exist. If the drive is offline, its free space is `unknown`. Sizes are file sizes, not disk allocation.
 
+## Choose what changes
+
+There are three options for each file:
+
+| Option | Name in commands | Result |
+| --- | --- | --- |
+| Keep unchanged | `keep` | The file stays as it is |
+| Smaller file, same size in pixels | `smaller` | Uses the preset from `--preset` |
+| Smaller file, fewer pixels | `fewer-pixels` | Uses the preset from `--fewer-pixels`, or limits `--preset` to a size such as `1080p` |
+
+Look at both kinds of smaller file first:
+
+```powershell
+archivebench contents PROJECT --preset PRESET.json --fewer-pixels 1080p
+```
+
+The output shows each option separately: which files would change, how many would lose pixels, the size, and why some files would stay unchanged. A size comes only from the preset's own measurements. If the preset has none, the size is `unknown`. A size such as `1080p` makes a new, unmeasured setting, so its size is always `unknown`. A preset you measured at fewer pixels can show one.
+
+With a preset, ArchiveBench also checks the format and frame timing of each video. This adds a few minutes for 500 videos.
+
+Then choose for the whole project, and add exceptions:
+
+```powershell
+archivebench contents PROJECT --preset PRESET.json --fewer-pixels 1080p `
+    --prefer smaller --group finished_exports=keep --pick "Day 2/C0007.MP4=fewer-pixels"
+```
+
+- `--prefer` covers camera clips and finished exports. Without it, they stay unchanged.
+- `--group` changes one group, and `--pick` changes one file. A file choice wins over a group choice.
+- Unknown files stay unchanged until you pick the file, or the `unknown` group.
+- Each kind of smaller file needs its preset: `--preset` for `smaller`, `--fewer-pixels` for `fewer-pixels`.
+- If a file name starts with a dash, write the option with `=`: `"--pick=-take.mov=smaller"`.
+- Proxies, audio, captions, project files, LUTs and camera raw files always stay unchanged.
+
+A chosen file still stays unchanged when the copy would break a rule. For example, a clip with timecode stays unchanged unless you add `--timecode preserve` or `--timecode drop`. The output gives the reason and the option that fixes it.
+
+Each option also lists what the copy keeps: audio, captions, color, orientation, timing, timecode, camera data and file details. For a preset with settings of version 1, file details such as the camera name are copied but not checked. Change these with `--container`, `--timecode`, `--data`, `--audio` and `--drop-audio-track`, as for [archive jobs](archiving.md).
+
+## Create the job
+
+Your choices are not saved while you look. To save them, copy the `job create` command that the preview prints, and replace `JOB.json` and `ARCHIVE`. On Windows it is written for PowerShell. It has the same options and a preview ID:
+
+```powershell
+archivebench job create PROJECT.json --source PROJECT --output E:/Archive `
+    --preset PRESET.json --fewer-pixels 1080p --prefer smaller --group finished_exports=keep --preview-id 0123456789abcdef
+archivebench job inspect PROJECT.json
+```
+
+If the chosen files or their settings changed since the preview, `--preview-id` stops the command. Examples are a new clip in a chosen group, an edited preset file or another `--audio` option. Look at the preview again and use its new command.
+
+The job stores the choices, the exact files and each preset it uses. It encodes nothing and approves no deletion. `job inspect` then tests one frame of each file, so it can keep more files unchanged than the preview.
+
+The job also stores a short fingerprint of each file: its size and the first, middle and last 1 MiB. If a file no longer matches, the job stops before encoding it. The fingerprint cannot detect a change elsewhere in a file larger than 3 MiB when the size stays the same. Jobs from older versions have no fingerprints and work as before.
+
+File names must match exactly, including upper and lower case. If you rename `Take.mov` to `take.mov`, the job stops and names the file.
+
+A new job with chosen files does not reuse an output folder whose saved job has other choices or no fixed file list. Resume that job file, or use a new output folder.
+
+Until the job runs, you can create another job file with other choices. After it has run, its output folder keeps the first choices; use a new output folder for different ones.
+
+A job that uses both kinds of smaller file needs this version or a newer one. An older ArchiveBench stops with `Unknown exception action` and changes nothing.
+
 ## Incomplete results
 
 The total becomes `unknown`, and the output shows only what was "seen during the scan", when the preview:
@@ -56,11 +118,21 @@ If you set FFmpeg's own `FFREPORT` variable, ffprobe writes the log file you ask
 
 ## Playback
 
-Every format starts as `unknown`. After you play a file on a device, record what you saw:
+Say once what the copies are for and where they must play, with `--use watch`, `edit`, `store` or `unknown`, and `--device`. You can leave both out.
+
+Every format starts as `unknown`. The output suggests a short check for each format a copy would have. Play the file yourself, then record what you saw:
 
 ```powershell
 archivebench contents PROJECT --device "Living-room TV" `
-    --playback-check hevc/yuv420p10le/mov=fails --playback-evidence "Black screen, tried C0001.MOV"
+    --playback-check hevc/yuv420p10le/mov/3840x2160=fails --playback-evidence "Black screen, tried C0001.MOV"
 ```
 
-Use the `CODEC/PIXEL_FORMAT/CONTAINER` names from the output, with `=plays` or `=fails`. The result covers only that device and format, and is not saved. A different resolution, frame rate or bitrate may behave differently.
+Use the `CODEC/PIXEL_FORMAT/CONTAINER/WIDTHxHEIGHT` names from the output, with `=plays` or `=fails`. The result covers only that device, format and size. For the same format at another size, the output says what you saw and that this size is not checked. A job you create with choices stores it as your report, not as a test by ArchiveBench.
+
+If you report that a format fails, files that would get this format stay unchanged, and the output says why. With `--use store` they can still be archived.
+
+On Windows, do not use a double quote (`"`) in the device name or the note. Windows PowerShell 5.1 drops it from the printed command, so `contents` refuses it.
+
+With `--use edit` or `unknown`, the output also shows known limits of video editors.
+
+A result does not cover other settings: a different frame rate or bitrate may behave differently.

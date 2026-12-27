@@ -1101,6 +1101,7 @@ def run_rows(folder, record, reviews=()):
     [
         (None, 24),
         ({"path": "c0.MOV", "action": "stronger-setting", "preset": "stronger"}, 20),
+        ({"path": "c0.MOV", "action": "other-resolution", "preset": "smaller"}, 20),
         ({"path": "C0.mov", "action": "keep-original"}, None),
         ({"path": "C0.mov", "action": "stronger-setting"}, None),
         ({"path": "C0.mov", "action": "future-action"}, None),

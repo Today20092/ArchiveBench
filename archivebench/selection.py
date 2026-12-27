@@ -1,12 +1,12 @@
 """Shared archive source selection and immutable job construction."""
 
-import copy
 import os
 from pathlib import Path
+from typing import Any
 
 from .archive import candidates, safe
-from .jobs import create_job, resume_destination, validate_job
-from .presets import make_preset, resolve_settings
+from .jobs import create_job, refuse_changed, resume_destination, validate_job
+from .presets import with_policies
 
 
 def selection_defaults(paths: list[Path]) -> tuple[Path, Path, list[tuple[Path, bool]]]:
@@ -54,25 +54,36 @@ def project_defaults(root: Path) -> tuple[Path, list[tuple[Path, bool]]]:
 def selected_job(
     source: Path,
     output: Path,
-    preset: Path,
+    preset: Path | dict[str, Any],
     selected: list[str],
     policies: dict,
     exceptions: list[dict] | None = None,
+    choices: dict[str, Any] | None = None,
+    identities: dict[str, str] | None = None,
 ) -> dict:
+    """A job for exactly these files. `identities` are the ones a preview showed, if any."""
+    from .progressive import fast_source_fingerprint
+
     job = create_job(source, output, preset, exceptions)
-    settings = resolve_settings(job["preset"])
-    settings.update(policies)
-    document = make_preset(settings, job["preset"]["name"], job["preset"]["description"])
-    document["scope"] = copy.deepcopy(job["preset"]["scope"])
-    document["evidence"]["estimates"] = copy.deepcopy(job["preset"]["evidence"]["estimates"])
-    document["evidence"]["packaging_status"] = (
-        "Job-specific container/retention policy; compatibility preflight required"
-    )
     job.update(
-        preset=document, selected_files=sorted(set(selected)), continue_on_error=True, progress=True
+        preset=with_policies(job["preset"], policies),
+        selected_files=sorted(set(selected)),
+        continue_on_error=True,
+        progress=True,
     )
+    if choices is not None:
+        job["choices"] = choices
     validate_job(job)
     available = {p.relative_to(source.resolve()).as_posix() for p in candidates(source.resolve())}
     if not set(selected).issubset(available):
         raise ValueError("Selection contains missing or excluded files")
+    root = Path(job["source_root"])
+    job["source_identities"] = {
+        name: fast_source_fingerprint(root / name) for name in job["selected_files"]
+    }
+    if identities is not None:
+        refuse_changed(
+            [n for n, seen in job["source_identities"].items() if identities.get(n) != seen],
+            "the preview",
+        )
     return resume_destination(job)
