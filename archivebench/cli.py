@@ -33,7 +33,7 @@ from .contents import contents_text, preview_contents, shorten
 from .copies import copies_text, find_copies
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
-from . import problems
+from . import health, problems
 from . import recovery as archive_recovery
 from .hardware_limits import check_capability, LAYOUTS
 from . import optimization, worth
@@ -934,6 +934,27 @@ def build_parser() -> argparse.ArgumentParser:
     check = actions.add_parser("check", help="Check inventoried files on this or another drive")
     check.add_argument("bundle", type=Path, help="Existing recovery folder")
     check.add_argument("archive", type=Path, help="Current root of the archived files")
+    state = actions.add_parser(
+        "health", help="Show what is verified now and earlier; writes only with --record"
+    )
+    state.add_argument("bundle", type=Path, help="Existing recovery folder")
+    state.add_argument("archive", type=Path, help="Current root of the archived files")
+    state.add_argument(
+        "--record", action="store_true", help="Add a dated record to the recovery folder"
+    )
+    state.add_argument("--next-review", metavar="YYYY-MM-DD", help="With --record: check again by")
+    rehearsal = actions.add_parser(
+        "rehearse", help="Copy chosen files to a new folder and check their hashes there"
+    )
+    rehearsal.add_argument("bundle", type=Path, help="Existing recovery folder")
+    rehearsal.add_argument("archive", type=Path, help="Current root of the archived files")
+    rehearsal.add_argument("target", type=Path, help="New or empty folder")
+    rehearsal.add_argument(
+        "--file",
+        action="append",
+        required=True,
+        help="Original's name as inventoried, or companions/NAME; repeatable",
+    )
     history = actions.add_parser(
         "history", help="Search recovery folders directly under a directory"
     )
@@ -1459,6 +1480,10 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 )
             elif args.operation == "check":
                 result = archive_recovery.recheck(args.bundle, args.archive)
+            elif args.operation == "health":
+                result = health.check(args.bundle, args.archive, args.record, args.next_review)
+            elif args.operation == "rehearse":
+                result = health.rehearse(args.bundle, args.archive, args.target, args.file)
             else:
                 result = archive_recovery.history(args.directory, args.search)
             emit(result)

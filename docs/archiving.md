@@ -140,6 +140,8 @@ Use forward slashes for paths relative to the asset root. Export verifies each s
 archivebench recovery check "E:\Recovery\Shoot-A" "E:\Archived\Shoot-A"
 ```
 
+To keep dated results of such checks, or to practise a restore, see [archive health checks](archive-health.md).
+
 Read the JSON even when the command exits with code 1. Export and check report `ok: false` for missing or changed files or no matching archived output. Restore affected items from a trusted copy and recheck. A duplicate means two files in a group have the same content; files hashed with different algorithms are not compared. Keep both paths if the project uses them.
 
 An archive made on Windows can be checked on Linux, and the other way round. Copying can change a file name's letter case, or how its accents are stored. If exactly one file differs only in that way and its hash matches, the check reports `match` and gives the present name in `found_as`. Use that name when you relink, or restore the original name.
