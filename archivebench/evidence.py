@@ -492,7 +492,7 @@ def _planned(job: Row, path: PureWindowsPath, base: tuple) -> tuple[str | None, 
             return action, base
         if action == "keep-original":
             return action, (None, None)
-        if action == "stronger-setting":
+        if action in ("stronger-setting", "other-resolution"):
             return action, _resolved(found[0].get("preset"))
     return None, (None, None)
 
