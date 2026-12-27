@@ -586,7 +586,9 @@ def synthetic_thorough(tmp_path, monkeypatch):
         monkeypatch.setattr(progressive, name, lambda *a, **kw: {})
     for name in ("toolchain", "machine", "preview"):
         monkeypatch.setattr(progressive.core, name, lambda *a: "fixture")
-    monkeypatch.setattr(progressive.core, "sample_reference_with_sha", lambda *a: ("fixture", "sha"))
+    monkeypatch.setattr(
+        progressive.core, "sample_reference_with_sha", lambda *a: ("fixture", "sha")
+    )
     monkeypatch.setattr(progressive.core, "probe", lambda *a: {"format": {"duration": 30}})
     monkeypatch.setattr(
         progressive.core, "inspect_source", lambda *a: {"duration": 30, "frames": 120, "fps": "24"}
@@ -753,7 +755,9 @@ def test_thorough_resume_rechecks_each_target(tmp_path, monkeypatch, synthetic_t
 
     def prepare(directory, source, start, video, ffmpeg, timeout):
         fmt = dict(index=0, width=32, height=32, pix_fmt="yuv420p")
-        return sample_reference_with_sha(directory, source, start, {**video, **fmt}, ffmpeg, timeout)
+        return sample_reference_with_sha(
+            directory, source, start, {**video, **fmt}, ffmpeg, timeout
+        )
 
     def encode_reference(args, _timeout):
         assert Path(args[-1]).name == "reference.partial.mkv"
