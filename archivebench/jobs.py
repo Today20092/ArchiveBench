@@ -201,6 +201,10 @@ def validate_job(job: dict[str, Any]) -> None:
     for key in ("continue_on_error", "progress"):
         if key in job and type(job[key]) is not bool:
             raise ValueError(f"{key} must be boolean")
+    if "choices" in job:
+        from .choices import validate_choices
+
+        validate_choices(job["choices"])
     seen = set()
     for item in job.get("exceptions", []):
         if (
@@ -213,7 +217,23 @@ def validate_job(job: dict[str, Any]) -> None:
         if key.casefold() in seen:
             raise ValueError("Duplicate exception path")
         seen.add(key.casefold())
-        if item["action"] == "stronger-setting":
+        if item["action"] == "other-resolution":
+            if not isinstance(item.get("preset"), dict):
+                raise ValueError("Other-resolution exceptions require a preset snapshot")
+            base, override = resolve_settings(job["preset"]), resolve_settings(item["preset"])
+            if any(
+                base.get(k, default) != override.get(k, default)
+                for k, default in (
+                    ("minimum_saving", MINIMUM_SAVING),
+                    ("container", "mkv"),
+                    ("data_mode", "reject"),
+                    ("timecode_mode", "reject"),
+                )
+            ) or retention(base) != retention(override):
+                raise ValueError("Other-resolution exceptions must keep the job's file policy")
+            if base.get("resolution", "original") == override.get("resolution", "original"):
+                raise ValueError("Other-resolution exceptions must change the resolution")
+        elif item["action"] == "stronger-setting":
             if not isinstance(item.get("preset"), dict):
                 raise ValueError("Stronger-setting exceptions require a preset snapshot")
             base, override = resolve_settings(job["preset"]), resolve_settings(item["preset"])
@@ -246,7 +266,10 @@ def validate_job(job: dict[str, Any]) -> None:
 
 
 def create_job(
-    source: Path, output: Path, preset: Path, exceptions: list[dict[str, Any]] | None = None
+    source: Path,
+    output: Path,
+    preset: Path | dict[str, Any],
+    exceptions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     # Validate paths before reading external documents, including malformed exception paths.
     if exceptions is not None and not isinstance(exceptions, list):
@@ -255,14 +278,16 @@ def create_job(
         if (
             not isinstance(item, dict)
             or not isinstance(item.get("path"), str)
-            or item.get("action") not in ("keep-original", "stronger-setting")
+            or item.get("action") not in ("keep-original", "stronger-setting", "other-resolution")
         ):
             raise ValueError("Exceptions require a relative path and supported action")
         relative_path(item["path"])
     source, output = safe(source), safe(output)
     if not source.is_dir() or source == output or source.is_relative_to(output):
         raise ValueError("Choose distinct source/output folders; output cannot contain source")
-    document = json.loads(preset.read_text(encoding="utf-8"))
+    document = (
+        preset if isinstance(preset, dict) else json.loads(preset.read_text(encoding="utf-8"))
+    )
     snapshot = (
         document
         if document.get("type") == "archive-preset"
@@ -271,9 +296,9 @@ def create_job(
     resolved = []
     for item in exceptions or []:
         entry = {"path": relative_path(item["path"]), "action": item["action"]}
-        if entry["action"] == "stronger-setting":
+        if entry["action"] != "keep-original":
             if not isinstance(item.get("preset"), (str, dict)):
-                raise ValueError("Stronger-setting exceptions require a preset")
+                raise ValueError(f"{entry['action']} exceptions require a preset")
             value = item["preset"]
             override = (
                 json.loads(Path(value).read_text(encoding="utf-8"))
@@ -329,6 +354,9 @@ KEEP_REASONS = (
     ),
     ("rotation mismatch", "rotation", None),
     ("crop box", "crop_box", "--container mov"),
+    # Preview only: the choices report uses these before a job exists.
+    ("does not play", "playback", "choose another preset or --container"),
+    ("save less than", "minimum_saving", None),
     ("moov atom not found", "unreadable", None),
     ("Invalid data found", "unreadable", None),
 )
@@ -464,6 +492,7 @@ def plan_report(job: dict[str, Any], plan: dict[str, Any], files: bool = False) 
     report: dict[str, Any] = {
         "summary": summary,
         "settings": settings,
+        **({"choices": job["choices"]} if "choices" in job else {}),
         "advisories": advisories,
         **{k: v for k, v in plan.items() if k not in ("files", "summary", "alternatives")},
     }
@@ -488,6 +517,24 @@ def plan_report(job: dict[str, Any], plan: dict[str, Any], files: bool = False) 
             for row in plan["files"]
         ]
     return report
+
+
+def footage_facts(video: dict[str, Any]) -> dict[str, Any]:
+    """The facts a preset's historical footage scope is matched against."""
+    facts = {
+        key: video[key]
+        for key in (
+            "width",
+            "height",
+            "pix_fmt",
+            "fps",
+            "color_space",
+            "color_transfer",
+            "color_primaries",
+        )
+        if key in video
+    }
+    return {**facts, "fps": str(Fraction(video["avg_frame_rate"]))}
 
 
 def inspect_job(
@@ -578,20 +625,7 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
                     raise ValueError("Multiple video streams require a tested preservation path")
                 row["clip"] = clip_summary(path, primary(info), info)
                 video = inspect_source(path, 0, min(1, float(info["format"]["duration"])), ffprobe)
-                characteristics = {
-                    key: video[key]
-                    for key in (
-                        "width",
-                        "height",
-                        "pix_fmt",
-                        "fps",
-                        "color_space",
-                        "color_transfer",
-                        "color_primaries",
-                    )
-                    if key in video
-                }
-                characteristics["fps"] = str(Fraction(video["avg_frame_rate"]))
+                characteristics = footage_facts(video)
                 scope = inspect_preset(
                     item.get("preset", job["preset"]), {"footage": [characteristics]}
                 )

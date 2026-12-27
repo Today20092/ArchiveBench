@@ -1,5 +1,6 @@
 """Portable settings and historical evidence; project paths belong to jobs."""
 
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -71,6 +72,18 @@ def make_preset(settings: dict[str, Any], name: str = "", description: str = "")
             },
         },
     }
+
+
+def with_policies(preset: dict[str, Any], policies: dict[str, Any]) -> dict[str, Any]:
+    """The preset with one job's container and retention policy; its measurements still apply."""
+    settings = {**resolve_settings(preset), **policies}
+    document = make_preset(settings, preset["name"], preset["description"])
+    document["scope"] = copy.deepcopy(preset["scope"])
+    document["evidence"]["estimates"] = copy.deepcopy(preset["evidence"]["estimates"])
+    document["evidence"]["packaging_status"] = (
+        "Job-specific container/retention policy; compatibility preflight required"
+    )
+    return document
 
 
 def resolve_settings(document: dict[str, Any]) -> dict[str, Any]:
