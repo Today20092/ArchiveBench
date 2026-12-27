@@ -304,7 +304,12 @@ def _lookup_cache(
                 and entry.get("base_key") == base_key
                 and entry.get("subsample") == cached_sub
                 and entry.get("include_ssim") is cached_ssim
+                and isinstance(entry.get("output"), str)
                 and entry.get("output")
+                and type(entry.get("bytes")) is int
+                and entry["bytes"] > 0
+                and type(entry.get("encode_seconds")) in (int, float)
+                and 0 < entry["encode_seconds"] < math.inf
             ):
                 exact = cached_sub == subsample and (cached_ssim or not include_ssim)
                 matches.append((int(not exact), cached_sub, entry))
@@ -312,8 +317,15 @@ def _lookup_cache(
             continue
     for _, _, entry in sorted(matches, key=lambda item: item[:2]):
         encoded = Path(entry["output"])
-        if encoded.is_file() and core.digest(encoded) == entry.get("sha256"):
-            return entry
+        try:
+            if (
+                encoded.is_file()
+                and encoded.stat().st_size == entry["bytes"]
+                and core.digest(encoded) == entry.get("sha256")
+            ):
+                return entry
+        except OSError, ValueError:
+            continue
     return None
 
 
@@ -673,6 +685,21 @@ def _frontier_keys(rows: list[dict[str, Any]]) -> set[tuple[str, str, str, int]]
 def _scored(trial: dict[str, Any]) -> bool:
     score = trial.get("vmaf")
     return score is not None and type(score) in (int, float) and math.isfinite(score)
+
+
+def _cpu_vmaf(config: dict[str, Any], trials: list[dict[str, Any]]) -> bool:
+    """CPU scoring is the common fallback when CUDA cannot score every setting."""
+    return bool(
+        config.get("include_ssim")
+        or config.get("scoring") == "vmaf"
+        or any(
+            t.get("stage", "tuning") == "tuning"
+            and t.get("subsample") == config.get("subsample")
+            and _scored(t)
+            and vmaf_backend(t) == "libvmaf"
+            for t in trials
+        )
+    )
 
 
 def _matches_plan(
@@ -1422,8 +1449,8 @@ def _measure_trial(
                 "preview": cached.get("preview", ""),
                 "cache_hit": "cache",
                 "scoring_backend": vmaf_backend(cached),
-                "vmaf": cached["vmaf"],
-                "vmaf_p5": cached["vmaf_p5"],
+                "vmaf": cached.get("vmaf"),
+                "vmaf_p5": cached.get("vmaf_p5"),
                 "ssim": cached.get("ssim"),
                 "vmaf_frames": cached.get("vmaf_frames", []),
             }
@@ -1435,7 +1462,7 @@ def _measure_trial(
         compatible = (
             _scored(existing)
             and backend in ("libvmaf", "libvmaf_cuda")
-            and (backend == "libvmaf" or scoring_mode != "vmaf")
+            and (backend == "libvmaf" or (scoring_mode != "vmaf" and not include_ssim))
             and (not include_ssim or existing.get("ssim") is not None)
         )
         screened = scoring_mode == "fast" and existing.get("xpsnr_y") is not None
@@ -1677,6 +1704,32 @@ def prior_suggestion(path: Path, config: dict[str, Any]) -> dict[str, Any]:
     _, _, low, high, _ = SPECS[encoder]
     q = predict_quality_curve(points, floor, low, high, inverted=encoder.endswith("_videotoolbox"))
     return {"scope": scope, "encoder": encoder, "effort": effort, "quality": q or best["quality"]}
+
+
+def _checked_inputs(
+    result: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, str]]:
+    """Resume and point refinement must measure the same sources on the same setup."""
+    config = result["config"]
+    ffmpeg = config.get("ffmpeg", "ffmpeg")
+    ffprobe = config.get("ffprobe", "ffprobe")
+    versions = core.toolchain(ffmpeg, ffprobe)
+    if result.get("tools") and result["tools"] != versions:
+        raise ValueError("Toolchain changed since prior run. Choose a new output folder.")
+    prior_sources = result.get("source_fingerprints", {})
+    source_fps: dict[str, str] = {}
+    for sample in config["samples"]:
+        path = Path(sample["path"]).resolve()
+        key = str(path)
+        if key not in source_fps:
+            source_fps[key] = fast_source_fingerprint(path)
+            if key in prior_sources and prior_sources[key] != source_fps[key]:
+                raise ValueError("Source footage changed since prior run. Choose a new output folder.")
+    hardware = inventory(ffmpeg, ffprobe)
+    environment = core.machine(hardware)
+    if result.get("environment") and result["environment"] != environment:
+        raise ValueError("Machine/hardware changed since prior run. Choose a new output folder.")
+    return hardware, environment, versions, source_fps
 
 
 def run_progressive(
@@ -1987,27 +2040,7 @@ def run_progressive(
 
         token = deadline.set(work_end)
         try:
-            versions = core.toolchain(ffmpeg, ffprobe)
-            source_fps: dict[str, str] = {}
-            for sample in sources_cfg:
-                src_path = Path(sample["path"]).resolve()
-                if str(src_path) not in source_fps:
-                    source_fps[str(src_path)] = fast_source_fingerprint(src_path)
-
-            hardware = inventory(ffmpeg, ffprobe)
-            environment = core.machine(hardware)
-            if result.get("tools") and result["tools"] != versions:
-                raise ValueError("Toolchain changed since prior run; choose a new output folder")
-            if result.get("environment") and result["environment"] != environment:
-                raise ValueError(
-                    "Machine/hardware changed since prior run; choose a new output folder"
-                )
-            prior_sources = result.get("source_fingerprints", {})
-            for src_key, fp in source_fps.items():
-                if src_key in prior_sources and prior_sources[src_key] != fp:
-                    raise ValueError(
-                        "Source footage changed since prior run; choose a new output folder"
-                    )
+            hardware, environment, versions, source_fps = _checked_inputs(result)
 
             identity = core.fingerprint(
                 {
@@ -2027,7 +2060,7 @@ def run_progressive(
                 identity=identity,
                 tools=versions,
                 environment=environment,
-                source_fingerprints={**prior_sources, **source_fps},
+                source_fingerprints={**result.get("source_fingerprints", {}), **source_fps},
             )
             if aliases := core.source_aliases(result["source_fingerprints"]):
                 result["source_aliases"] = aliases
@@ -2146,6 +2179,19 @@ def run_progressive(
             active_sample_ids = list(contexts.keys())
             first_sample = active_sample_ids[0] if active_sample_ids else None
             blocked: set[tuple[str, str]] = set(unsupported_pairs)
+            active_lanes = {v["id"]: v for v in variants}
+
+            def active_trials() -> list[dict[str, Any]]:
+                # Keep history in the report, but never let an inactive encoder
+                # eliminate a requested setting before the next phase.
+                return [
+                    t
+                    for t in result["trials"]
+                    if t.get("stage", "tuning") == "tuning"
+                    and t["variant"] in active_lanes
+                    and t["encoder"] in encoders
+                    and (t["variant"], t["encoder"]) not in blocked
+                ]
 
             for variant, encoder in ((v["id"], e) for v in variants for e in encoders):
                 if (variant, encoder) in unsupported_pairs:
@@ -2174,6 +2220,8 @@ def run_progressive(
                         result["skipped"].append(entry)
                         emit({"type": "skipped", **entry})
 
+            cpu_vmaf = _cpu_vmaf(normalized_config, active_trials())
+
             def attempt_trial(
                 sample_id: str,
                 variant: dict[str, Any],
@@ -2183,6 +2231,7 @@ def run_progressive(
                 stage: str = "tuning",
                 scoring_mode: str | None = None,
             ) -> dict[str, Any] | None:
+                nonlocal cpu_vmaf
                 if stopped() or time.monotonic() >= work_end:
                     return None
                 if (variant["id"], encoder) in blocked and stage == "tuning":
@@ -2190,11 +2239,7 @@ def run_progressive(
                 video = contexts[sample_id]
                 sample = sources_cfg[int(sample_id.split("-")[-1]) - 1]
                 ref_path, ref_sha = references[sample_id]
-                effective_mode = (
-                    scoring_mode
-                    if scoring_mode is not None
-                    else ("auto" if scoring_pref == "fast" else scoring_pref)
-                )
+                effective_mode = scoring_mode or ("vmaf" if cpu_vmaf else "auto")
                 try:
                     target = output_video(video, {**variant, "encoder": encoder})
                     transition("trial lookup")
@@ -2221,6 +2266,8 @@ def run_progressive(
                         emit=emit,
                         scoring_mode=effective_mode,
                     )
+                    if vmaf_backend(measured_trial) == "libvmaf":
+                        cpu_vmaf = True
                     if (
                         measured_trial.get("vmaf") is not None
                         and timing["first_score_seconds"] is None
@@ -2256,6 +2303,20 @@ def run_progressive(
                     if "preserve requested" in str(error) or "No capable devices" in str(error):
                         blocked.add((variant["id"], encoder))
                     return None
+
+            def align_scorers() -> None:
+                # A cached CPU score or CUDA fallback may arrive after a successful
+                # GPU trial. Reuse that trial's video and give it the same scorer.
+                if not cpu_vmaf:
+                    return
+                for t in active_trials():
+                    if (
+                        t["sample"] in contexts
+                        and t.get("subsample") == subsample
+                        and vmaf_backend(t) == "libvmaf_cuda"
+                    ):
+                        lane, enc, effort, q = _config_key(t)
+                        attempt_trial(t["sample"], active_lanes[lane], enc, effort, q)
 
             def promote_xpsnr_candidates(per_encoder_limit: int) -> None:
                 if not use_fast_prescreen or first_sample is None:
@@ -2384,6 +2445,8 @@ def run_progressive(
             targets = normalized_config["predict_targets"]
             if use_fast_prescreen and first_sample is not None:
                 promote_xpsnr_candidates(per_encoder_limit=2 if targets else 1)
+            if not config.get("goal"):
+                align_scorers()
             if (
                 first_sample is not None
                 and targets
@@ -2430,19 +2493,13 @@ def run_progressive(
                 and time.monotonic() < work_end
             ):
                 publish("efforts")
-                first_trials = [
-                    t
-                    for t in result["trials"]
-                    if t.get("stage", "tuning") == "tuning" and t["sample"] == first_sample
-                ]
+                first_trials = [t for t in active_trials() if t["sample"] == first_sample]
                 frontier = _frontier_keys(first_trials)
                 winning_pairs = list(dict.fromkeys((v, e) for v, e, _, _ in frontier))
                 for variant_id, encoder in winning_pairs:
                     if stopped() or time.monotonic() >= work_end:
                         break
-                    variant = next((v for v in variants if v["id"] == variant_id), None)
-                    if variant is None or encoder not in encoders:
-                        continue
+                    variant = active_lanes[variant_id]
                     allowed = available_efforts(encoder)
                     for effort in extra_efforts:
                         if stopped() or time.monotonic() >= work_end:
@@ -2491,30 +2548,25 @@ def run_progressive(
             # Phase D: Additional scenes check scene-1 frontier configs.
             if len(active_sample_ids) > 1 and not stopped() and time.monotonic() < work_end:
                 publish("multi_scene")
-                first_trials = [
-                    t
-                    for t in result["trials"]
-                    if t.get("stage", "tuning") == "tuning" and t["sample"] == first_sample
-                ]
+                first_trials = [t for t in active_trials() if t["sample"] == first_sample]
                 frontier = _frontier_keys(first_trials)
                 for sample_id in active_sample_ids[1:]:
                     for variant_id, encoder, effort, quality in sorted(frontier):
                         if stopped() or time.monotonic() >= work_end:
                             break
-                        variant = next((v for v in variants if v["id"] == variant_id), None)
-                        if variant is not None and encoder in encoders:
-                            attempt_trial(sample_id, variant, encoder, effort, quality)
+                        attempt_trial(sample_id, active_lanes[variant_id], encoder, effort, quality)
 
             # Upgrades can retain an earlier target prediction that is no longer probed.
             # Re-score it before seeing any holdouts. A changed score can change the pack.
             if not config.get("goal"):
+                align_scorers()
                 attempted: set[tuple[str, str, str, int]] = set()
                 while not stopped() and time.monotonic() < work_end:
+                    active = active_trials()
                     sparse_trials = {
                         (_config_key(t), t["sample"])
-                        for t in result["trials"]
-                        if t.get("stage", "tuning") == "tuning"
-                        and t.get("subsample", 1) > subsample
+                        for t in active
+                        if t.get("subsample", 1) > subsample
                     }
                     sparse = {key for key, _ in sparse_trials} - attempted
                     if not sparse:
@@ -2522,7 +2574,7 @@ def run_progressive(
                     # Old sparse scores may nominate an encode for rescoring. The
                     # public pack only compares settings with matched scoring.
                     groups: dict[str, list[dict[str, Any]]] = {}
-                    tuning_view = _tuning_view(result)
+                    tuning_view = _tuning_view({**result, "trials": active})
                     for row in aggregate_configs(tuning_view):
                         groups.setdefault(row["variant"], []).append(row)
                     screening = {
@@ -2538,11 +2590,9 @@ def run_progressive(
                         break
                     attempted.update(needed)
                     for lane, enc, effort, q in sorted(needed):
-                        chosen_lane = next((v for v in variants if v["id"] == lane), None)
-                        if chosen_lane is not None and enc in encoders:
-                            for sid in active_sample_ids:
-                                if ((lane, enc, effort, q), sid) in sparse_trials:
-                                    attempt_trial(sid, chosen_lane, enc, effort, q)
+                        for sid in active_sample_ids:
+                            if ((lane, enc, effort, q), sid) in sparse_trials:
+                                attempt_trial(sid, active_lanes[lane], enc, effort, q)
 
             # Phase E: Fresh holdout validation (thorough tier only).
             tuning_exhausted = time.monotonic() >= work_end
@@ -2567,24 +2617,18 @@ def run_progressive(
                 else:
                     # Freeze the candidates from tuning scores alone. A previous
                     # fresh failure must never send the search to a different setting.
-                    selection = _tuning_view(result)
+                    selection = _tuning_view({**result, "trials": active_trials()})
                     selection["status"] = "selecting"
-                    active_lanes = {v["id"] for v in variants}
-                    selection["trials"] = [
-                        t
-                        for t in selection["trials"]
-                        if t["variant"] in active_lanes
-                        and t["encoder"] in encoders
-                        and (t["variant"], t["encoder"]) not in blocked
-                    ]
                     tentative_pack = build_preset_pack(selection, quality_floor=saved_floor(result))
                     shortlist = _validation_candidates(tentative_pack)
                     if shortlist:
                         timing.setdefault("first_provisional_seconds", time.monotonic() - started)
-                    result["config"]["validation_samples"] = proposals
-                    result["validation_required"] = len(proposals)
+                        result["config"]["validation_samples"] = proposals
+                        result["validation_required"] = len(proposals)
+                    elif not result["validation_shortlist"]:
+                        result["validation_status"] = "no tier-meeting candidates to validate"
                     val_refs: dict[str, tuple[Path, str, dict[str, Any], dict[str, Any]]] = {}
-                    for vidx, section in enumerate(proposals, 1):
+                    for vidx, section in enumerate(proposals if shortlist else [], 1):
                         vid = f"validation-{vidx}"
                         if stopped() or time.monotonic() >= work_end:
                             break
@@ -2729,8 +2773,6 @@ def run_progressive(
                                 emit({"type": "skipped", **failure})
                             _refresh_validation(result)
                             core.save(result_path, result)
-                    if not result["validation_shortlist"] and not tentative_pack["slots"]:
-                        result["validation_status"] = "no tier-meeting candidates to validate"
 
                 timing["validation_seconds"] = time.monotonic() - validation_start
 
@@ -2926,7 +2968,7 @@ def refine_progressive(
         if not low <= int(chosen_q) <= high:
             raise ValueError(f"Quality {chosen_q} outside {encoder} range {low}..{high}")
 
-        hardware = inventory(config.get("ffmpeg", "ffmpeg"), config.get("ffprobe", "ffprobe"))
+        hardware, _, _, _ = _checked_inputs(result)
         subsample = int(config.get("subsample", 4))
         include_ssim = bool(config.get("include_ssim", False))
         count_frames = bool(config.get("count_frames", False))
@@ -2963,6 +3005,7 @@ def refine_progressive(
                 hardware=hardware,
                 work_end=work_end,
                 emit=lambda _event: None,
+                scoring_mode="vmaf" if _cpu_vmaf(config, result["trials"]) else "auto",
             )
             added.append(trial)
         _refresh_validation(result)

@@ -185,10 +185,9 @@ def matched_scoring(
     # One rescored anchor can otherwise displace the rest of an interrupted upgrade.
     # Once the fresh plan is frozen, a sparse group cannot supersede its full scores.
     partial = (
-        config.get("depth") in ("standard", "thorough")
+        config.get("strategy") == "progressive"
         and not config.get("validation_samples")
         and status in ("running", "interrupted", "budget_exhausted", "failed")
-        and (config.get("depth") == "thorough" or all(step > 1 for step, _ in groups))
     )
     if partial:
         selected = min(groups, key=lambda key: (-len(groups[key]), key[0], key[1]))
