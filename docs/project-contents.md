@@ -48,7 +48,9 @@ The total becomes `unknown`, and the output shows only what was "seen during the
 - sees a file change during the scan
 - is stopped with Ctrl+C; it prints what it saw and exits with code 130
 
-A video that ffprobe cannot read still counts in the total, but it goes to the review list and is never part of the copy.
+A video that ffprobe cannot read still counts in the total, but it goes to the review list and is never part of the copy. ffprobe reads only the details of a video, so a damaged file can still look readable here.
+
+Two names for the same data (hard links) count once.
 
 If you set FFmpeg's own `FFREPORT` variable, ffprobe writes the log file you asked for.
 

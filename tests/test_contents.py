@@ -483,3 +483,33 @@ def test_vanished_files_are_not_a_minimum(project, monkeypatch):
     monkeypatch.setattr(contents, "probe", probe)
     text = contents_text(preview_contents(project.root))
     assert "5.00 GB in 1 files seen during the scan" in text and "at least" not in text
+
+
+def test_linked_clip_keeps_its_group_when_an_unclear_name_is_listed_first(project):
+    unclear = project.add("a-copy.mp4", 5 * GB)
+    clip = project.root / "Footage" / "C0001.MP4"
+    clip.parent.mkdir()
+    clip.hardlink_to(unclear)
+    project.sizes[clip] = 5 * GB
+    project.probes[clip] = video(CAMERA)
+    report = preview_contents(project.root, copy_gb=1)
+    assert report["project_bytes"] == 5 * GB
+    assert report["groups"]["camera_clips"] == {"files": 1, "bytes": 5 * GB}
+    assert report["groups"]["unknown"] == {"files": 1, "bytes": 0}
+    assert report["storage"]["copied_files"] == 1
+    assert "share data" in report["storage"]["replacement"]["unavailable_because"]
+    assert "same data as Footage/C0001.MP4" in contents_text(report)
+
+
+def test_same_name_in_another_folder_and_non_english_names_stay_separate(project):
+    project.add("DCIM/C0002.MP4", 5)
+    project.add("Other/C0002.MP4", 3)
+    project.add("مقابلة 日本.mp4", 2)
+    report = preview_contents(project.root)
+    assert report["project_bytes"] == 10
+    assert groups(report) == {
+        "DCIM/C0002.MP4": "camera_clips",
+        "Other/C0002.MP4": "unknown",
+        "مقابلة 日本.mp4": "unknown",
+    }
+    assert "مقابلة 日本.mp4 (2 B)" in contents_text(report)

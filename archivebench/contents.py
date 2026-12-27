@@ -264,6 +264,15 @@ def _classify(root: Path, rows: list[dict], ffprobe: str, problems: list[dict]) 
                 reason=f"Companion of {Path(clip['path']).name}",
                 review=clip["review"],
             )
+    # Linked names share one size. Count it under a name with a group, whichever was listed first.
+    names: dict[str, list[dict]] = {}
+    for row in rows:
+        names.setdefault(row.pop("same_data_as", row["path"]), []).append(row)
+    for same in names.values():
+        counted = next((row for row in same if row["group"] != "unknown"), same[0])
+        for row in same:
+            if row is not counted:
+                row["same_data_as"] = counted["path"]
 
 
 def _recheck(root: Path, rows: list[dict], problems: list[dict]) -> None:
@@ -623,7 +632,10 @@ def contents_text(report: dict[str, Any]) -> str:
     if "files" in report:
         lines.append("\nFiles:")
         lines += [
-            _line(f"  {r['path']} | {r['bytes']} B | {GROUPS[r['group']]} | {r['reason']}")
+            _line(
+                f"  {r['path']} | {r['bytes']} B | {GROUPS[r['group']]} | {r['reason']}"
+                + (f" | same data as {r['same_data_as']}" if "same_data_as" in r else "")
+            )
             for r in report["files"]
         ]
     return "\n".join(lines)
