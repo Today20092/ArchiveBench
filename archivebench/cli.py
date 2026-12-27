@@ -35,7 +35,7 @@ from .acceptance import inspect_acceptance, record_acceptance
 from . import problems
 from . import recovery as archive_recovery
 from .hardware_limits import check_capability, LAYOUTS
-from . import optimization
+from . import optimization, worth
 from .calibration import PURPOSES
 
 
@@ -2103,6 +2103,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         print(
                             f"  {stop['encoder']} {stop['effort']} — {stop['reason']}, {stop['untested']} settings untested"
                         )
+                        if advice := stop.get("worth"):
+                            print(f"    {worth.describe(advice)}")
                     if winner := discovery.get("winner"):
                         print(
                             f"Tuning choice — {winner['encoder']} {winner['effort']} q{winner['quality']}"
@@ -2131,6 +2133,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                                 f"evaluation {optimization.duration_text(prediction['evaluation_seconds']['mean'])} "
                                 f"(measured {optimization.duration_text(attempt['evaluation_seconds'])})"
                             )
+                            if advice := attempt.get("worth"):
+                                print(f"    {worth.describe(advice)}")
                         elif attempt.get("reason"):
                             print(f"    Starting point or fallback — {attempt['reason']}")
                 print(args.output / "report.html")
