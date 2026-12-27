@@ -1,7 +1,9 @@
 param([string]$Root, [switch]$Cleanup, [string]$PresetDirectory)
 $ErrorActionPreference = 'Stop'
 try {
-    Start-Transcript -Path (Join-Path $PSScriptRoot 'desktop-last-launch.log') -Force -ErrorAction SilentlyContinue | Out-Null
+    # The log is optional: another open launch may hold it, and -ErrorAction cannot silence that.
+    $logging = $false
+    try { Start-Transcript -Path (Join-Path $PSScriptRoot 'desktop-last-launch.log') -Force | Out-Null; $logging = $true } catch { }
     if (-not $Root) { throw 'Choose at least one folder or video file (cleanup requires exactly one folder).' }
     $command = Get-Command archivebench-desktop -CommandType Application -ErrorAction Stop | Select-Object -First 1
     $arguments = @('--root', $Root) + $args
@@ -14,5 +16,5 @@ try {
     # Keep the -NoExit Explorer console open so the error remains readable.
     $global:LASTEXITCODE = 1
 } finally {
-    Stop-Transcript -ErrorAction SilentlyContinue | Out-Null
+    if ($logging) { Stop-Transcript | Out-Null }
 }
