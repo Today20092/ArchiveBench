@@ -2435,6 +2435,7 @@ def run_progressive(
                         lambda: stopped() or time.monotonic() >= work_end,
                         preferred=preferred,
                         first_pass=first_pass,
+                        seconds_left=lambda: work_end - time.monotonic(),
                     )
                     timing["search_finished_seconds"] = time.monotonic() - started
                 # Single-goal search replaces the four-goal exploration phases only.
