@@ -629,6 +629,41 @@ try {
   assert.equal(await page.locator('#optimization [data-choice]').count(),0);
   assert.match(await page.innerText('#optimization'),/No validated recommendation/);
   assert.match(await page.innerText('#optimization'),/Scored every <fourth> frame & omitted 2 settings\./);
+  assert.equal(await page.locator('#payback-hours').count(),0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+
+  // Project length is a local estimate, independent of saved limits and the run.
+  const first = {encoder:'libx265',effort:'<compact>',quality:23,vmaf:96,bytes:2048,sample_seconds:8,encode_seconds:3};
+  const winner = {...first,effort:'fast',quality:25,vmaf:94,encode_seconds:2,coverage:1,expected:1,
+    validation_coverage:1,validation_expected:1,evidence_status:'validated'};
+  const domain = {choices:{personal:winner},time:{frontier:[]},storage:{frontier:[]}};
+  await page.route('**/api/state', async route => {
+    const data = await (await route.fetch()).json();
+    data.last_result = {
+      status:'completed',config:{goal:'fastest',quality_floor:93,samples:[{}],variants:[{id:'source'}]},
+      samples:[{id:'fresh',label:'Fresh scene'}],
+      trials:[{...winner,id:'fresh',variant:'source',sample:'fresh',stage:'validation'}],
+      preset_pack:{quality_floor:93,slots:[{...winner,id:'fastest',label:'Fastest'}]},
+      discovery:{winner,search_complete:true},
+    };
+    await route.fulfill({json:data});
+  });
+  await page.route('**/api/bench/optimize', route => route.fulfill({json:{analysis:{
+    quality_floor:93,frozen:true,preferences:{priority:'time',tolerance:0},uncertainty:{},
+    variants:{source:{exploration:domain,validated:domain}},
+    search_payback:{first,winner,extra_search_seconds:300,seconds_saved_per_hour:450,break_even_source_seconds:2400,includes_pack:false},
+  }}}));
+  await page.reload();
+  const hours = page.getByRole('spinbutton',{name:/Project length in hours/});
+  const estimate = page.locator('#optimization output');
+  assert.equal(await hours.inputValue(),'4');
+  assert.match(await page.innerText('#optimization'),/Break-even at 40 min[\s\S]*<compact>/);
+  assert.match(await estimate.innerText(),/30 min saved on encoding.*25 min saved overall/);
+  await hours.fill('0.5');
+  assert.match(await estimate.innerText(),/1.25 min lost overall/);
+  await hours.fill('8');
+  assert.match(await estimate.innerText(),/55 min saved overall/);
+  assert.equal(await floor.inputValue(),'93');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
 
   assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`);

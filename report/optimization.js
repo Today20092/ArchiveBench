@@ -111,6 +111,42 @@ function domainView(analysis, domain, key, action) {
   return `${decision}${details('Fastest, smallest and quality curves', `<p>${band}</p>${extremes}${personal && reason ? `<p>${esc(reason)}</p>` : ''}${curves}`)}${explanation}`;
 }
 
+const minutes = seconds => `${num(seconds / 60)} min`;
+
+function paybackView(payback) {
+  if (!payback) return '';
+  const {first, winner, extra_search_seconds: cost, seconds_saved_per_hour: rate,
+    break_even_source_seconds: threshold, includes_pack} = payback;
+  if (![first, winner].every(row => typeof row?.encoder === 'string' && Number.isFinite(row.quality) && Number.isFinite(row.vmaf)) ||
+      !Number.isFinite(cost) || cost < 0 || !Number.isFinite(rate) ||
+      (rate > 0 && !(Number.isFinite(threshold) && threshold >= 0))) return '';
+  const same = first.encoder === winner.encoder && first.effort === winner.effort && first.quality === winner.quality;
+  const estimate = rate > 0
+    ? `Estimated encoding savings of ${minutes(rate)} per source hour. Break-even at ${minutes(threshold)} of footage.`
+    : `${same ? 'The first setting won. ' : ''}No measured encoding gain. No break-even point.`;
+  return `<p><strong>Does extra testing save time?</strong></p>
+    <div class="opt-decision"><div>
+      <label>Project length in hours (example)
+        <input id="payback-hours" type="number" inputmode="decimal" min="0" step="any" value="4">
+      </label>
+      <p><strong><output for="payback-hours"></output></strong></p>
+      <p>${estimate}</p>
+    </div><div>
+      <p>Extra testing took ${minutes(cost)} after the first complete tuning pass${includes_pack ? ', including pack assembly' : ''}. This excludes the fresh check.</p>
+      <p>Tuning baseline · ${setting(first)} · ${num(first.vmaf)} VMAF<br>
+        Winner · ${setting(winner)} · ${num(winner.vmaf)} VMAF</p>
+      <p>Only the winner passed fresh validation. Both scores are from tuning. With one timing per setting, small differences may be noise.</p>
+    </div></div>`;
+}
+
+function paybackResult(payback, hours) {
+  const saved = hours * payback.seconds_saved_per_hour;
+  const net = saved - payback.extra_search_seconds;
+  if (!(hours > 0) || !Number.isFinite(net)) return 'Enter a positive project length in hours.';
+  const encoding = saved < 0 ? `${minutes(-saved)} more encoding` : `${minutes(saved)} saved on encoding`;
+  return `${encoding} · ${net === 0 ? 'Break-even' : minutes(Math.abs(net)) + (net > 0 ? ' saved overall' : ' lost overall')}`;
+}
+
 export function renderOptimization(root, analysis, config, action, choose) {
   const variants = Object.keys(analysis.variants);
   const previous = root.querySelector('select')?.value;
@@ -128,13 +164,21 @@ export function renderOptimization(root, analysis, config, action, choose) {
     const hasPick = Boolean(validated.choices.personal);
     const tuning = domainView(analysis, exploration, 'exploration', analysis.frozen ? '' : action);
     const floor = analysis.quality_floor;
+    const payback = config.goal === 'fastest' && variants.length === 1 && analysis.search_payback;
     content.innerHTML = `<p>${variants.length === 1 ? esc(selector.options[0].text) + ' · ' : ''}All tuning sections · ${floor ? 'minimum VMAF ' + esc(floor) : 'no minimum VMAF'}${analysis.max_gib_hour == null ? '' : ' · up to ' + num(analysis.max_gib_hour) + ' GiB/input h'} · ${esc(analysis.preferences.priority)} priority</p>
       ${scoringNote ? `<p>${esc(scoringNote)}</p>` : ''}
+      ${paybackView(payback)}
       ${hasPick ? domainView(analysis, validated, 'validated', action) :
         '<p><strong>No validated recommendation.</strong></p>'}
       ${hasPick ? details('Explore tuning measurements separately', tuning) : tuning}
       ${!hasPick && (validated.choices.fastest || validated.choices.smallest || validated.time.knee || validated.storage.knee)
         ? details('Other fresh checks', domainView(analysis, validated, 'validated', '')) : ''}`;
+    const hours = content.querySelector('#payback-hours');
+    if (hours) {
+      const result = content.querySelector('output');
+      hours.oninput = () => { result.textContent = paybackResult(payback, hours.valueAsNumber); };
+      hours.oninput();
+    }
     for (const button of content.querySelectorAll('[data-choice]')) {
       const key = button.dataset.choice;
       button.onclick = () => choose(analysis.variants[selector.value][key].choices, key);

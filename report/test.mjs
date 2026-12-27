@@ -1,7 +1,53 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {project,smallest,durationText,pareto,archiveSettings,archivePreset,configurations,eligible,tradeoff,recommendations} from './math.js';
-import {searchTrace} from './optimization.js';
+import {renderOptimization,searchTrace} from './optimization.js';
+
+test('Fastest search compares tuning settings and recovers the extra test time only once', t => {
+  const first = {encoder:'<x265>',effort:'fast & "compact"',quality:24,vmaf:95.8};
+  const winner = {encoder:'hevc_nvenc',effort:'fast',quality:27,vmaf:94.3};
+  const payback = Object.freeze({first,winner,extra_search_seconds:300,seconds_saved_per_hour:450,
+    break_even_source_seconds:2400,includes_pack:false});
+  const domain = {choices:{personal:winner},time:{frontier:[]},storage:{frontier:[]}};
+  const analysis = {preferences:{},uncertainty:{},variants:{source:{exploration:domain,validated:domain}}};
+  globalThis.Option = class { constructor(text) { this.text = text; } };
+  t.after(() => { delete globalThis.Option; });
+  function render(search_payback, goal = 'fastest') {
+    const select = {parentElement:{},value:'source',options:[],add(option){ this.options.push(option); }};
+    const input = {valueAsNumber:4}, output = {};
+    const content = {
+      querySelectorAll:() => [],
+      querySelector(key) {
+        if (key === 'output') return output;
+        return this.innerHTML.includes('id="payback-hours"') ? input : null;
+      },
+    };
+    renderOptimization({querySelector:() => select,lastElementChild:content}, {...analysis,search_payback}, {goal});
+    return {html:content.innerHTML,input,output};
+  }
+  for (const missing of [undefined,null,{}, {...payback,extra_search_seconds:null}, {...payback,break_even_source_seconds:null}]) {
+    assert.doesNotMatch(render(missing).html,/payback-hours/);
+  }
+  for (const goal of [null,'smallest','check']) assert.doesNotMatch(render(payback,goal).html,/payback-hours/);
+
+  const {html,input,output} = render(payback);
+  assert.match(html,/Tuning baseline · &lt;x265&gt; · CRF 24 · fast &amp; &quot;compact&quot; · 95.8 VMAF/);
+  assert.match(html,/Winner · hevc_nvenc · CQ 27 · fast · 94.3 VMAF/);
+  assert.doesNotMatch(html,/<x265>|pack assembly/);
+  assert.match(html,/7.5 min per source hour.*Break-even at 40 min/);
+  assert.match(html,/5 min after the first complete tuning pass.*excludes the fresh check/);
+  assert.equal(output.textContent,'30 min saved on encoding · 25 min saved overall');
+  for (const [hours,expected] of [[0.5,/1.25 min lost overall/],[2/3,/Break-even/],[NaN,/Enter a positive/],[-1,/Enter a positive/]]) {
+    input.valueAsNumber = hours;
+    input.oninput();
+    assert.match(output.textContent,expected);
+  }
+  const unchanged = render({...payback,first:winner,seconds_saved_per_hour:0,break_even_source_seconds:null,includes_pack:true});
+  assert.match(unchanged.html,/The first setting won.*No break-even point/);
+  assert.match(unchanged.html,/including pack assembly/);
+  assert.equal(unchanged.output.textContent,'0 min saved on encoding · 5 min lost overall');
+});
+
 test('fixed comparison exports starting presets without invented validation',()=>{
  const result=collection(); result.config.strategy='fixed';
  const row=configurations(result,1)[0];
