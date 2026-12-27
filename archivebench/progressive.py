@@ -678,6 +678,9 @@ def suggest_scenes(
         "uncovered": sampling.uncovered(picks),
         "files_without_a_section": {"count": len(missed), "first": missed[:20]},
     }
+    thumbnails = sampling.together(
+        _thumbnail_data_url, [(ffmpeg, Path(p["path"]), p["start"]) for p in picks]
+    )
     scenes = [
         {
             **scene,
@@ -688,9 +691,9 @@ def suggest_scenes(
             "darkest": darkest,
             "grainiest": grainiest,
             "scan": scan,
-            "thumbnail": _thumbnail_data_url(ffmpeg, Path(scene["path"]), scene["start"]),
+            "thumbnail": thumbnail,
         }
-        for number, scene in enumerate(picks, 1)
+        for number, (scene, thumbnail) in enumerate(zip(picks, thumbnails), 1)
     ]
     scan["seconds"] = round(time.monotonic() - started, 2)
     return scenes

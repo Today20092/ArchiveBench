@@ -18,7 +18,7 @@ from .validation import validation_sections
 MAX_SCENES = 6
 # A sixth of a Scout run's three minutes. Past it, no further window is opened.
 SCAN_LIMIT_SECONDS = 30.0
-# One look at a 4K clip takes about 2 seconds, mostly to start and open the file.
+# Opening a 4K camera clip takes 1 to 2 seconds, so a scan opens a few at once.
 LOOKS_AT_ONCE = 4
 LATE: Any = object()
 # Smallest difference from the group's middle worth naming, in 8-bit luma steps.
@@ -31,10 +31,21 @@ OUTLIER_SIGNALS = {
 }
 
 
+def together(read: Callable[..., Any], jobs: list[tuple]) -> list[Any]:
+    """`read` each job, a few at once; results keep the order of the jobs."""
+    with ThreadPoolExecutor(LOOKS_AT_ONCE) as pool:
+        # A thread starts without the caller's benchmark deadline, so pass it on.
+        waiting = [pool.submit(copy_context().run, read, *job) for job in jobs]
+        try:
+            return [item.result() for item in waiting]
+        except BaseException:
+            pool.shutdown(cancel_futures=True)
+            raise
+
+
 def source_groups(sources: list[Path], ffprobe: str) -> dict[str, list[dict[str, Any]]]:
     groups: dict[str, list[dict[str, Any]]] = {}
-    for path in sources:
-        info = core.probe(path, ffprobe)
+    for path, info in zip(sources, together(core.probe, [(path, ffprobe) for path in sources])):
         video = core.primary(info)
         fmt = info.get("format", {})
         duration = float(fmt.get("duration") or video.get("duration") or 0)
@@ -154,17 +165,14 @@ def grain(ffmpeg: str, path: Path, start: float) -> float | None:
 
 
 def look(started: float, read: Callable[..., Any], jobs: list[tuple]) -> list[Any]:
-    """`read` each job, a few at once and in order; `LATE` where the scan's time ran out."""
+    """`read` each job `together`; `LATE` where the scan's time ran out."""
 
-    def one(job: tuple) -> Any:
+    def one(*job: Any) -> Any:
         if time.monotonic() - started > SCAN_LIMIT_SECONDS:
             return LATE
         return read(*job)
 
-    with ThreadPoolExecutor(LOOKS_AT_ONCE) as pool:
-        # A thread starts without the caller's benchmark deadline, so pass it on.
-        waiting = [pool.submit(copy_context().run, one, job) for job in jobs]
-        return [item.result() for item in waiting]
+    return together(one, jobs)
 
 
 def rank_windows(
