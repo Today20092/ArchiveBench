@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from . import core
+from .locks import locked
 from .progressive import (
     aggregate_configs,
     build_preset_pack,
@@ -279,7 +280,7 @@ def submit_eye_calibration(
     if stop is None:
         raise ValueError("Choose one of the tested settings")
 
-    with core.locked(root):
+    with locked(root):
         result = json.loads(result_path.read_text(encoding="utf-8"))
         keys = ("variant", "encoder", "effort", "quality")
         row = next(
@@ -332,7 +333,7 @@ def apply_quality_floor(
         if quality_floor is not None
         else None
     )
-    with core.locked(root):
+    with locked(root):
         result = json.loads(result_path.read_text(encoding="utf-8"))
         pack = build_preset_pack(result, quality_floor=clamped)
         result["preset_pack"] = pack

@@ -22,6 +22,7 @@ import webbrowser
 from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -1249,6 +1250,7 @@ def serve_ui(
     initial_paths: list[Path] | None = None,
     initial_run: Path | None = None,
     open_browser: bool = True,
+    on_ready: Callable[[str], None] | None = None,
 ) -> None:
     server, state = create_server(
         host=host,
@@ -1271,6 +1273,8 @@ def serve_ui(
             f"Use --host {ts_ip or 'YOUR_TAILSCALE_IP'} to allow only your Tailscale devices.",
             flush=True,
         )
+    if on_ready is not None:
+        on_ready(url)
     if open_browser:
         threading.Timer(0.3, lambda: webbrowser.open(url)).start()
     try:

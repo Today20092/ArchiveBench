@@ -6,9 +6,10 @@ from pathlib import Path
 from typing import Any
 
 from .archive import manifest_owned, read_manifest, safe, verify_archive
-from .core import digest, fingerprint, locked, probe, save
+from .core import digest, fingerprint, probe, save
 from .presets import resolve_settings
 from .formats import retention
+from .locks import locked
 from .mux import suffix
 
 

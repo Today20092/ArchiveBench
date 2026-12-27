@@ -78,6 +78,6 @@ Each job is one request typed to a fresh agent with only the tool and its packag
 
 Leave alone (no `archivebench` call): "Export a small copy of this video for social media." and "ZIP this folder to email it."
 
-**Owed:** three fresh sessions per job and per leave-alone request beside a baseline without this revision, recording tool calls, tokens, errors and whether the job finished correctly. Not yet run for the revision that added JSON usage errors, warnings and `bench` skip reporting.
+**Owed:** three fresh sessions per job and per leave-alone request beside a baseline without this revision, recording tool calls, tokens, errors and whether the job finished correctly. Not yet run for the revision that added JSON usage errors, warnings, `next_commands`, cleanup preview IDs and crash recovery.
 
 Public client behavior references: [Codex skills](https://learn.chatgpt.com/docs/build-skills), [non-interactive execution](https://learn.chatgpt.com/docs/non-interactive-mode), and the [Agent Skills format](https://agentskills.io/specification). Local CLI help was also checked rather than assuming historical flags.

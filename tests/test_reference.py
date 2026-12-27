@@ -86,6 +86,7 @@ def test_cli_json_failure_names_reason_and_next_commands(tmp_path, monkeypatch, 
     assert value["reason"] == "file_error" and value["message"]
     # Retrying cannot fix a missing job: the hint names `job create` and `next` is omitted.
     assert "job create" in value["hint"] and "next" not in value
+    assert value["next_commands"][0]["ready"] is False
 
 
 def test_cli_failure_reasons_cover_lock_and_tool_errors():

@@ -9,14 +9,17 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-from .archive import archive, candidates, cleanup, read_manifest
+from .archive import DetailedError, archive, candidates, cleanup, read_manifest
 from .core import benchmark, primary, probe, run, save, validate_config
 from .encoders import discover
 from .hardware import DEFAULT_ENCODERS, availability, inventory, suggested_encoders
 from .report import comparison_summary, write_report
-from .formats import VARIANT_PRESETS, output_video
+from .formats import VARIANT_PRESETS, format_variants, output_video
+from .locks import lock_owner, recoverable
 from .validation import quality_targets, validation_sections
 from .presets import inspect_preset, make_preset, resolve_settings, starter_paths
 from .experiments import experiment_plan
@@ -259,19 +262,46 @@ EXAMPLES = {
 }
 
 
-class BadArgument(ValueError):
+class BadArgument(DetailedError):
     """An argument outside its known values; carries them so the caller need not parse the message."""
 
     def __init__(self, field: str, value: str, valid: list[str]) -> None:
         close = difflib.get_close_matches(value, valid, 1)
-        self.details = {
-            "field": field,
-            "value": value,
-            "valid": valid,
-            "closest": close[0] if close else None,
-        }
         hint = f" Did you mean {close[0]}?" if close else ""
-        super().__init__(f"Unknown {field}: {value}.{hint} Valid: {', '.join(valid)}")
+        super().__init__(
+            f"Unknown {field}: {value}.{hint} Valid: {', '.join(valid)}",
+            cause="unknown_value",
+            field=field,
+            value=value,
+            valid=valid,
+            closest=close[0] if close else None,
+        )
+
+
+def with_commands(value: dict[str, Any]) -> dict[str, Any]:
+    """Pair each `next` string with whether it runs as printed or which placeholders it needs."""
+    placeholders = value.get("next_needs_values", [])
+    commands = []
+    for command in value.get("next", []):
+        needs = [word for word in placeholders if word in command.split()]
+        commands.append({"run": command, "ready": not needs, "needs": needs})
+    commands += value.get("next_commands", [])
+    return {**value, "next_commands": commands} if commands else value
+
+
+def record_outcomes(output_root: Path, every: bool = False) -> dict[str, Any]:
+    """What an archive run did to each file, from its saved manifest."""
+    manifest = read_manifest(output_root)
+    records = manifest["records"] if manifest else []
+    statuses: dict[str, int] = {}
+    for record in records:
+        statuses[record["status"]] = statuses.get(record["status"], 0) + 1
+    failed = [
+        {"source": r["source"], "error": r.get("error", "")}
+        for r in records
+        if r["status"] == "failed"
+    ]
+    return {"statuses": statuses, "failed": failed, **({"all": records} if every else {})}
 
 
 def require_sources(sources: list[Path]) -> None:
@@ -290,6 +320,20 @@ def closest_path(path: Path) -> str | None:
     return str(path.parent / close[0]) if close else None
 
 
+def skipped_work(result: dict[str, Any]) -> dict[str, Any]:
+    """What was asked for and did not run; long FFmpeg reasons stay in results.json."""
+    skipped = result.get("skipped", [])
+    return {
+        "skipped_count": len(skipped),
+        "skipped": [
+            {**item, "reason": str(item.get("reason", ""))[-300:]} for item in skipped[:20]
+        ],
+        "skipped_truncated": len(skipped) > 20,
+        # FFmpeg reasons can quote footage metadata, which anyone could have written.
+        "untrusted_fields": ["skipped[].reason"],
+    }
+
+
 class Parser(argparse.ArgumentParser):
     """With --json, a usage error is one JSON document too; the exit code stays 2."""
 
@@ -304,11 +348,11 @@ class Parser(argparse.ArgumentParser):
             "usage": " ".join(self.format_usage().split()),
             "next": [f"{command} --help"],
         }
-        print(json.dumps(document), file=sys.stderr)
+        print(json.dumps(with_commands(document)), file=sys.stderr)
         raise SystemExit(2)
 
 
-def failure(error: BaseException, argv: list[str]) -> dict[str, object]:
+def failure(error: BaseException, argv: list[str]) -> dict[str, Any]:
     """Machine-readable failure for agents: a stable reason, the message, and commands to run next."""
     if isinstance(error, KeyboardInterrupt):
         reason = "interrupted"
@@ -331,7 +375,9 @@ def failure(error: BaseException, argv: list[str]) -> dict[str, object]:
     if reason == "folder_locked":
         hint = (
             "Another ArchiveBench run holds this folder; wait for it to exit, then retry. "
-            "After a crash, delete .lock once the process ID inside it is no longer running."
+            "A run that crashed on this computer is cleared automatically. When `running` is null, "
+            "an older version or another computer wrote the lock: delete it only after checking "
+            "that no run uses this folder."
         )
         next_steps = ["archivebench " + shlex.join(retry)]
     elif reason in ("interrupted", "timeout"):
@@ -359,9 +405,8 @@ def failure(error: BaseException, argv: list[str]) -> dict[str, object]:
             + " --help` lists the options."
         )
     message = str(error) or "Stopped before completion"
-    details: dict[str, object] = {}
+    details: dict[str, Any] = dict(error.details) if isinstance(error, DetailedError) else {}
     if isinstance(error, BadArgument):
-        details = dict(error.details)
         closest, value = details["closest"], details["value"]
         hint = "Pass one of the values in `valid`."
         if closest and value in retry:
@@ -371,11 +416,8 @@ def failure(error: BaseException, argv: list[str]) -> dict[str, object]:
             ]
     elif reason == "folder_locked" and isinstance(error, OSError):
         lock = Path(str(error.filename))
-        try:
-            pid = int(lock.read_text(encoding="utf-8"))
-        except OSError, ValueError:
-            pid = None
-        details = {"lock": str(lock), "pid": pid}
+        pid, running = lock_owner(lock.parent)
+        details = {"lock": str(lock), "pid": pid, "running": running}
     elif isinstance(error, FileNotFoundError) and error.filename:
         missing = Path(str(error.filename))
         details = {"path": str(missing), "closest": closest_path(missing)}
@@ -387,8 +429,24 @@ def failure(error: BaseException, argv: list[str]) -> dict[str, object]:
             details = {"missing_tools": tools}
             hint = "Install FFmpeg (with libvmaf) and put it on PATH, then check with doctor."
             next_steps = ["archivebench doctor"]
-    result: dict[str, object] = {"reason": reason, "message": message, "hint": hint, **details}
-    return {**result, "next": next_steps} if next_steps else result
+    elif command == "cleanup" and "--output" in retry:
+        hint = "Originals not listed in `deleted` are still there. Preview again before deleting."
+        folder = retry[retry.index("--output") + 1 :][:1]
+        next_steps = [shlex.join(["archivebench", "--json", "cleanup", "--output", *folder])]
+    if command == "job" and operation != "create" and details.get("path") in retry:
+        details["next_commands"] = [
+            {
+                "run": "archivebench --json job create JOB --source SOURCE --output ARCHIVE "
+                "--preset PRESET",
+                "ready": False,
+                "needs": ["JOB", "SOURCE", "ARCHIVE", "PRESET"],
+            }
+        ]
+    if reason == "tool_failed":
+        # FFmpeg quotes footage metadata, which anyone could have written.
+        details["untrusted_fields"] = ["message"]
+    result: dict[str, Any] = {"reason": reason, "message": message, "hint": hint, **details}
+    return with_commands({**result, "next": next_steps} if next_steps else result)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -401,16 +459,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Machine output: results as one JSON document on stdout (benchmark, report, "
-        "archive, cleanup, preset export and setup still print text); on failure one JSON "
-        'document on stderr: {"reason", "message", "hint", "next" (only when a command fixes it)}',
+        help="Machine output: results as one JSON document on stdout, progress on "
+        'stderr; on failure the last line of stderr is one JSON document: {"reason", "message", "hint", "next", '
+        '"next_commands": [{"run", "ready", "needs"}]}. Without it, some commands print text',
     )
     commands = parser.add_subparsers(dest="command", required=True)
     setup = commands.add_parser(
         "setup", help="Guided clip selection and saved experiment configuration"
     )
-    setup.add_argument("--config", type=Path, default=Path("local-config.json"))
-    setup.add_argument("--comparison", choices=("initial", "comprehensive"), default="initial")
+    setup.add_argument(
+        "--config",
+        type=Path,
+        default=Path("local-config.json"),
+        help="New configuration file to write",
+    )
+    setup.add_argument(
+        "--comparison",
+        choices=("initial", "comprehensive"),
+        default="initial",
+        help="initial: at most two clips; comprehensive: wider coverage",
+    )
     setup.add_argument(
         "--strategy",
         choices=("fixed", "tune"),
@@ -429,31 +497,40 @@ def build_parser() -> argparse.ArgumentParser:
     scan = commands.add_parser(
         "scan", help="List eligible clips; proxies/generated archives excluded"
     )
-    scan.add_argument("source", type=Path)
+    scan.add_argument("source", type=Path, help="Folder to search")
+    scan.add_argument(
+        "--limit",
+        type=int,
+        help="List at most N clips, as {clips, count, truncated, next} instead of a bare array",
+    )
     bench = commands.add_parser("benchmark", help="Run or resume a saved experiment")
-    bench.add_argument("config", type=Path)
-    bench.add_argument("--output", type=Path, required=True)
+    bench.add_argument("config", type=Path, help="Saved configuration from setup")
+    bench.add_argument("--output", type=Path, required=True, help="Run folder; reuse it to resume")
     plan = commands.add_parser(
         "plan", help="Show saved experiment choices and bounds without encoding"
     )
-    plan.add_argument("config", type=Path)
+    plan.add_argument("config", type=Path, help="Saved configuration from setup")
     status = commands.add_parser("status", help="Show progress and completed measurements")
-    status.add_argument("output", type=Path)
+    status.add_argument("output", type=Path, help="Run folder")
     report = commands.add_parser(
         "report", help="Regenerate HTML/CSV/Markdown from existing results"
     )
-    report.add_argument("results", type=Path)
+    report.add_argument("results", type=Path, help="results.json of a run")
     batch = commands.add_parser("archive", help="Review or execute optional archive starter runner")
-    batch.add_argument("--source", type=Path, required=True)
-    batch.add_argument("--output", type=Path, required=True)
-    batch.add_argument("--settings", type=Path, required=True)
+    batch.add_argument("--source", type=Path, required=True, help="Folder of originals (read only)")
+    batch.add_argument(
+        "--output", type=Path, required=True, help="Archive folder; must not contain --source"
+    )
+    batch.add_argument(
+        "--settings", type=Path, required=True, help="Preset or exported settings JSON"
+    )
     batch.add_argument(
         "--execute", action="store_true", help="Encode; without it only the review list prints"
     )
     clean = commands.add_parser(
         "cleanup", help="Separate verified-original cleanup; dry-run by default"
     )
-    clean.add_argument("--output", type=Path, required=True)
+    clean.add_argument("--output", type=Path, required=True, help="Finished archive folder")
     clean.add_argument(
         "--execute",
         action="store_true",
@@ -464,14 +541,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Approve permanent deletion of the listed originals; job acceptance is separate",
     )
+    clean.add_argument(
+        "--preview-id",
+        help="The preview's preview_id; refuses to delete if the files changed since that preview",
+    )
     preset = commands.add_parser(
         "preset", help="Import, inspect or export portable archive presets"
     )
-    preset.add_argument("operation", choices=("list", "import", "inspect", "export"))
-    preset.add_argument("document", type=Path, nargs="?")
-    preset.add_argument("--output", type=Path)
-    preset.add_argument("--name", default="")
-    preset.add_argument("--description", default="")
+    preset.add_argument(
+        "operation",
+        choices=("list", "import", "inspect", "export"),
+        help="list: built-in starters; inspect: check one; import/export: write one to --output",
+    )
+    preset.add_argument(
+        "document", type=Path, nargs="?", help="Preset or settings JSON; not used by list"
+    )
+    preset.add_argument("--output", type=Path, help="import/export: new file to write")
+    preset.add_argument("--name", default="", help="import: preset name")
+    preset.add_argument("--description", default="", help="import: why these settings")
     preset.add_argument(
         "--context", type=Path, help="Optional actual compatibility and footage observations"
     )
@@ -547,38 +634,70 @@ def build_parser() -> argparse.ArgumentParser:
     review = commands.add_parser(
         "review", help="Launch exact native comparison or save user visual decisions"
     )
-    review.add_argument("operation", choices=("inspect", "launch", "record", "prepare"))
+    review.add_argument(
+        "operation",
+        choices=("inspect", "launch", "record", "prepare"),
+        help="inspect: list trials or one pair; launch: open the viewer; prepare: make browser stills and previews; record: save the user's decision",
+    )
     review.add_argument(
         "--seconds", type=float, default=120, help="Selected review preparation allowance"
     )
-    review.add_argument("--results", type=Path, required=True)
-    review.add_argument("--trial")
-    review.add_argument("--viewer", default="video-compare")
-    review.add_argument("--display-bits", type=int, choices=(8, 10), default=8)
-    review.add_argument("--decision", choices=("accept", "reject"))
-    review.add_argument("--reviewer", default="")
-    review.add_argument("--method", choices=("native", "browser", "editor"), default="native")
+    review.add_argument("--results", type=Path, required=True, help="results.json of a run")
+    review.add_argument("--trial", help="Trial id from results.json")
+    review.add_argument("--viewer", default="video-compare", help="launch: viewer program")
+    review.add_argument(
+        "--display-bits", type=int, choices=(8, 10), default=8, help="launch: display bit depth"
+    )
+    review.add_argument(
+        "--decision", choices=("accept", "reject"), help="record: what the user decided"
+    )
+    review.add_argument("--reviewer", default="", help="record: who looked")
+    review.add_argument(
+        "--method",
+        choices=("native", "browser", "editor"),
+        default="native",
+        help="record: how they looked",
+    )
     review.add_argument("--objections", default="", help="Comma-separated sample-relative seconds")
-    review.add_argument("--note", default="")
+    review.add_argument("--note", default="", help="record: the user's reason")
     acceptance = commands.add_parser(
         "acceptance", help="Inspect job mapping or record review/quality-tradeoff acceptance"
     )
-    acceptance.add_argument("operation", choices=("inspect", "record"))
-    acceptance.add_argument("--output", type=Path, required=True)
-    acceptance.add_argument("--kind", choices=("visual", "editor", "quality-tradeoff"))
-    acceptance.add_argument("--decision", choices=("accept", "reject"))
-    acceptance.add_argument("--reviewer", default="")
+    acceptance.add_argument(
+        "operation",
+        choices=("inspect", "record"),
+        help="inspect: map originals to replacements and list gaps; record: save the user's decision",
+    )
+    acceptance.add_argument("--output", type=Path, required=True, help="Finished archive folder")
+    acceptance.add_argument(
+        "--kind",
+        choices=("visual", "editor", "quality-tradeoff"),
+        help="record: looked at it, reopened it in an editor, or accepted the tradeoff without inspection",
+    )
+    acceptance.add_argument(
+        "--decision", choices=("accept", "reject"), help="record: what the user decided"
+    )
+    acceptance.add_argument("--reviewer", default="", help="record: who decided")
     acceptance.add_argument("--editor", default="", help="Editor name and version")
     acceptance.add_argument("--project-copy", default="", help="Reviewed separate project copy")
-    acceptance.add_argument("--note", default="")
-    acceptance.add_argument("--unmet-requirement", action="append", default=[])
+    acceptance.add_argument("--note", default="", help="record: the user's reason (required)")
+    acceptance.add_argument(
+        "--unmet-requirement",
+        action="append",
+        default=[],
+        help="record: something the replacement lost; repeatable; blocks acceptance",
+    )
     matrix = commands.add_parser(
         "matrix",
         help="Inspect Hardware x Format compatibility matrix for footage",
     )
-    matrix.add_argument("sources", type=Path, nargs="+")
-    matrix.add_argument("--refresh", action="store_true")
-    matrix.add_argument("--probe", action="store_true")
+    matrix.add_argument("sources", type=Path, nargs="+", help="Clips or folders")
+    matrix.add_argument("--refresh", action="store_true", help="Ignore cached probe results")
+    matrix.add_argument(
+        "--probe",
+        action="store_true",
+        help="Try each format with synthetic frames (30 seconds total)",
+    )
     matrix.add_argument(
         "--all",
         action="store_true",
@@ -589,9 +708,11 @@ def build_parser() -> argparse.ArgumentParser:
         "scenes",
         help="Auto-suggest non-overlapping sample scenes from footage",
     )
-    scenes_cmd.add_argument("sources", type=Path, nargs="+")
-    scenes_cmd.add_argument("--count", type=int, default=3)
-    scenes_cmd.add_argument("--sample-seconds", type=float, default=5.0)
+    scenes_cmd.add_argument("sources", type=Path, nargs="+", help="Clips or folders")
+    scenes_cmd.add_argument("--count", type=int, default=3, help="Number of scenes")
+    scenes_cmd.add_argument(
+        "--sample-seconds", type=float, default=5.0, help="Length of each scene"
+    )
     scenes_cmd.add_argument(
         "--thumbnails",
         action="store_true",
@@ -601,7 +722,9 @@ def build_parser() -> argparse.ArgumentParser:
         "bench",
         help="Run, upgrade, or refine a progressive benchmark and build a Preset Pack",
     )
-    pbench.add_argument("sources", type=Path, nargs="*")
+    pbench.add_argument(
+        "sources", type=Path, nargs="*", help="Clips or folders; not used with --refine"
+    )
     pbench.add_argument(
         "--output",
         type=Path,
@@ -609,7 +732,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run folder; reuse it to upgrade depth from cached encodes",
     )
     pbench.add_argument(
-        "--depth", choices=("scout", "quick", "standard", "thorough"), default="quick"
+        "--depth",
+        choices=("scout", "quick", "standard", "thorough"),
+        default="quick",
+        help="How much to test; start with scout and go deeper in the same --output",
     )
     pbench.add_argument("--budget", type=float, help="Wall-clock allowance in minutes")
     pbench.add_argument(
@@ -630,15 +756,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sweep every installed encoder instead of the smart hardware-first default set",
     )
     pbench.add_argument(
-        "--effort", action="append", dest="efforts", choices=("fast", "balanced", "compact")
+        "--effort",
+        action="append",
+        dest="efforts",
+        choices=("fast", "balanced", "compact"),
+        help="Encoder speed profile, repeatable",
     )
-    pbench.add_argument("--sample-seconds", type=float, default=5.0)
-    pbench.add_argument("--scenes", type=int, default=1)
+    pbench.add_argument("--sample-seconds", type=float, default=5.0, help="Length of each scene")
+    pbench.add_argument("--scenes", type=int, default=1, help="Number of scenes")
     pbench.add_argument(
         "--scoring",
         choices=("auto", "vmaf", "fast"),
         default="auto",
         help="Scoring backend: auto (GPU VMAF if available), vmaf (CPU), or fast (XPSNR pre-screen then VMAF finalists)",
+    )
+    pbench.add_argument(
+        "--full",
+        action="store_true",
+        help="With --json, keep the parts of preset_pack that repeat other fields",
     )
     pbench.add_argument(
         "--refine",
@@ -648,7 +783,7 @@ def build_parser() -> argparse.ArgumentParser:
         "pack",
         help="Build or save a 4-slot Preset Pack from progressive benchmark results.json",
     )
-    pack.add_argument("results", type=Path)
+    pack.add_argument("results", type=Path, help="results.json of a bench run")
     pack.add_argument("--save", type=Path, dest="save_dir", help="Preset library directory")
     pack.add_argument(
         "--slots", help="Comma-separated slot ids (max_quality,balanced,smallest,fastest)"
@@ -660,13 +795,21 @@ def build_parser() -> argparse.ArgumentParser:
         dest="quality_floor",
         help="Optional personal VMAF floor (75-99) to re-target Preset Pack slots",
     )
-    pack.add_argument("--overwrite", action="store_true")
+    pack.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace a preset file of the same name (no undo) instead of numbering the new one",
+    )
     cal = commands.add_parser(
         "calibrate",
         help="Prepare the quality slider's moving clips or apply a personal VMAF floor",
     )
-    cal.add_argument("operation", choices=("prepare", "apply", "profile"))
-    cal.add_argument("results", type=Path, nargs="?")
+    cal.add_argument(
+        "operation",
+        choices=("prepare", "apply", "profile"),
+        help="prepare: make the clips; apply: set --floor on a run; profile: show or --clear the saved floor",
+    )
+    cal.add_argument("results", type=Path, nargs="?", help="results.json of a bench run")
     cal.add_argument("--floor", type=float, help="Personal VMAF floor (75-99) for apply")
     cal.add_argument("--save-profile", action="store_true", help="Save floor to user eye profile")
     cal.add_argument("--clear", action="store_true", help="Clear saved profile (operation=profile)")
@@ -674,9 +817,13 @@ def build_parser() -> argparse.ArgumentParser:
         "workspace",
         help="Create, inspect, sync, or record into an ICM ArchiveBench workspace folder",
     )
-    ws.add_argument("operation", choices=("init", "status", "sync", "record-bench", "record-job"))
-    ws.add_argument("folder", type=Path)
-    ws.add_argument("--name", default="ArchiveBench Workspace")
+    ws.add_argument(
+        "operation",
+        choices=("init", "status", "sync", "record-bench", "record-job"),
+        help="init: create; status: inspect; sync: rebuild indexes; record-*: add a run or job",
+    )
+    ws.add_argument("folder", type=Path, help="Workspace folder")
+    ws.add_argument("--name", default="ArchiveBench Workspace", help="init: workspace name")
     ws.add_argument("--results", type=Path, help="results.json for record-bench")
     ws.add_argument("--camera", help="Camera profile slug for record-bench")
     ws.add_argument("--no-presets", action="store_true", help="Skip saving presets on record-bench")
@@ -686,13 +833,24 @@ def build_parser() -> argparse.ArgumentParser:
         "ui",
         help="Launch the local ArchiveBench Web UI",
     )
-    ui.add_argument("--host", default="127.0.0.1")
-    ui.add_argument("--port", type=int, default=8765)
-    ui.add_argument("--preset-directory", type=Path)
+    ui.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Address to listen on; others can reach any other value than the default",
+    )
+    ui.add_argument(
+        "--port", type=int, default=8765, help="Port; a free one is used when it is taken"
+    )
+    ui.add_argument("--preset-directory", type=Path, help="Preset library folder")
     ui.add_argument("--run", type=Path, dest="run_dir", help="Preload an existing benchmark run")
-    ui.add_argument("--view", choices=("bench", "library", "archive", "cleanup"), default="bench")
-    ui.add_argument("--no-browser", action="store_true")
-    ui.add_argument("paths", type=Path, nargs="*")
+    ui.add_argument(
+        "--view",
+        choices=("bench", "library", "archive", "cleanup"),
+        default="bench",
+        help="First screen",
+    )
+    ui.add_argument("--no-browser", action="store_true", help="Do not open a browser")
+    ui.add_argument("paths", type=Path, nargs="*", help="Clips or folders to preload")
     for name, command in commands.choices.items():
         summary = command.description or next(
             action.help for action in commands._choices_actions if action.dest == name
@@ -708,6 +866,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
+    stdout = sys.stdout
+
+    def emit(value: Any) -> None:
+        """Print the command's one result document."""
+        document = with_commands(value) if isinstance(value, dict) else value
+        print(json.dumps(document, indent=2), file=stdout, flush=True)
+
+    # With --json, stdout carries only what `emit` prints; prose and progress go to stderr.
+    with contextlib.redirect_stdout(sys.stderr if args.json else stdout):
+        run_command(args, emit)
+
+
+def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
     try:
         if args.command == "acceptance":
             value = (
@@ -724,11 +895,11 @@ def main() -> None:
                     unmet_requirements=args.unmet_requirement,
                 )
             )
-            print(json.dumps(value, indent=2))
+            emit(value)
         elif args.command == "plan":
             config = json.loads(args.config.read_text(encoding="utf-8"))
             validate_config(config)
-            print(json.dumps(experiment_plan(config), indent=2))
+            emit(experiment_plan(config))
         elif args.command == "status":
             progress = args.output / "progress.json"
             if progress.exists():
@@ -763,7 +934,7 @@ def main() -> None:
                 "with the same saved configuration and output folder; completed measurements "
                 "are checked before reuse. Interrupted trials restart from the beginning."
             )
-            print(json.dumps(value, indent=2))
+            emit(value)
         elif args.command == "job":
             create_flags = ("source", "output", "preset", "exceptions", "container")
             create_flags += ("timecode", "data", "audio", "drop_audio_track")
@@ -825,40 +996,26 @@ def main() -> None:
                 if args.json:
                     inspect = ["archivebench", "--json", "job", "inspect", str(args.config)]
                     created = {"job": str(args.config), "resumed": resumed, "warnings": ignored}
-                    print(json.dumps({**created, "next": [shlex.join(inspect)]}, indent=2))
+                    emit({**created, "next": [shlex.join(inspect)]})
                 else:
                     print(args.config)
             else:
                 execute = args.execute if args.operation == "run" else False
-                # With --json, stdout carries one JSON document; prose and progress go to stderr.
-                with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
-                    plan = run_job(
-                        args.config,
-                        execute,
-                        accept_uncertain_suitability=args.accept_uncertain_suitability,
-                    )
+                plan = run_job(
+                    args.config,
+                    execute,
+                    accept_uncertain_suitability=args.accept_uncertain_suitability,
+                )
                 job_value = json.loads(args.config.read_text(encoding="utf-8"))
                 report = plan_report(job_value, plan, args.files)
                 if execute:
-                    manifest = read_manifest(Path(job_value["output_root"]))
-                    records = manifest["records"] if manifest else []
-                    statuses: dict[str, int] = {}
-                    for record in records:
-                        statuses[record["status"]] = statuses.get(record["status"], 0) + 1
-                    report["records"] = {
-                        "statuses": statuses,
-                        "failed": [
-                            {"source": r["source"], "error": r.get("error", "")}
-                            for r in records
-                            if r["status"] == "failed"
-                        ],
-                        **({"all": records} if args.files else {}),
-                    }
+                    report["records"] = record_outcomes(Path(job_value["output_root"]), args.files)
+                    report["untrusted_fields"] = ["records.failed[].error"]
                 report["warnings"] = [*report.get("warnings", []), *ignored]
                 if args.json:
-                    print(json.dumps(report, indent=2))
+                    emit(report)
                 elif args.files:
-                    print(json.dumps(report["files"], indent=2))
+                    emit(report["files"])
         elif args.command == "review":
             directory = args.results.resolve().parent
             if args.results.name != "results.json":
@@ -886,17 +1043,14 @@ def main() -> None:
                     args.method,
                 )
                 write_report(json.loads(args.results.read_text(encoding="utf-8")), directory)
-            print(json.dumps(value, indent=2))
+            emit(value)
         elif args.command == "preset":
             if args.operation == "list":
-                print(
-                    json.dumps(
-                        [
-                            {"path": str(path), **json.loads(path.read_text(encoding="utf-8"))}
-                            for path in starter_paths()
-                        ],
-                        indent=2,
-                    )
+                emit(
+                    [
+                        {"path": str(path), **json.loads(path.read_text(encoding="utf-8"))}
+                        for path in starter_paths()
+                    ]
                 )
                 return
             if args.document is None:
@@ -909,7 +1063,7 @@ def main() -> None:
                 context = (
                     json.loads(args.context.read_text(encoding="utf-8")) if args.context else None
                 )
-                print(json.dumps(inspect_preset(document, context), indent=2))
+                emit(inspect_preset(document, context))
             else:
                 if args.output is None or args.output.exists():
                     raise ValueError("Choose a new --output path")
@@ -919,15 +1073,31 @@ def main() -> None:
                     else make_preset(settings, args.name, args.description)
                 )
                 save(args.output, value)
-                print(args.output)
+                if args.json:
+                    emit({"preset": str(args.output), "name": value["name"]})
+                else:
+                    print(args.output)
         elif args.command == "setup":
             try:
                 wizard(args.config, args.comparison, args.strategy)
             except EOFError:
-                raise ValueError(
+                bench = "archivebench --json bench SOURCE --output RUN --depth scout"
+                raise DetailedError(
                     "setup asks questions and got no input. Run it in a terminal, or compare "
-                    "without questions: archivebench --json bench SOURCE --output RUN --depth scout"
+                    f"without questions: {bench}",
+                    cause="needs_terminal",
+                    next_commands=[{"run": bench, "ready": False, "needs": ["SOURCE", "RUN"]}],
                 ) from None
+            if args.json:
+                config = json.loads(args.config.read_text(encoding="utf-8"))
+                command = ["archivebench", "--json", "benchmark", str(args.config)]
+                emit(
+                    {
+                        "config": str(args.config),
+                        "plan": experiment_plan(config),
+                        "next": [shlex.join([*command, "--output", "runs/my-test"])],
+                    }
+                )
         elif args.command == "doctor":
             if args.config:
                 config = json.loads(args.config.read_text(encoding="utf-8"))
@@ -952,43 +1122,133 @@ def main() -> None:
             value["scoring_backends"] = detect_scoring_backends()
             value["eye_profile"] = load_eye_profile()
             value["advisories"] = collect_advisories(telemetry=value["telemetry"])
-            print(json.dumps(value, indent=2))
+            emit(value)
         elif args.command == "scan":
             if not args.source.is_dir():
                 print(
                     f"Warning: {args.source} is not a folder, so no clips are listed.",
                     file=sys.stderr,
                 )
-            print(json.dumps([str(path) for path in candidates(args.source.resolve())], indent=2))
-        elif args.command == "benchmark":
-            result = benchmark(args.config, args.output)
-            print(comparison_summary(result))
-            print(
-                json.dumps(
+            clips = [str(path) for path in candidates(args.source.resolve())]
+            if args.limit is None:
+                emit(clips)
+                if len(clips) > 200:
+                    print(
+                        f"Warning: {len(clips)} clips listed; --limit N caps it.", file=sys.stderr
+                    )
+            else:
+                if args.limit < 1:
+                    raise ValueError("--limit must be at least 1")
+                every = ["archivebench", "--json", "scan", str(args.source)]
+                every += ["--limit", str(len(clips))]
+                cut = len(clips) > args.limit
+                emit(
                     {
-                        "status": result.get("status"),
-                        "comparison_limit_reached": result.get("comparison_limit_reached", False),
-                        "completed_trials": len(result.get("trials", [])),
-                        "validation_status": result.get("validation_status", "unavailable"),
-                        "note": "Completed processing is separate from quality qualification. Review missing/failed evidence before selecting a preset.",
+                        "clips": clips[: args.limit],
+                        "count": len(clips),
+                        "truncated": cut,
+                        "next": [shlex.join(every)] if cut else [],
                     }
                 )
-            )
-            print(
-                args.output / "report.html"
-                if result["config"].get("strategy") == "fixed"
-                else write_report(result, args.output)
-            )
-        elif args.command == "report":
-            print(
-                write_report(
-                    json.loads(args.results.read_text(encoding="utf-8")), args.results.parent
+        elif args.command == "benchmark":
+            with recoverable(args.output):
+                result = benchmark(args.config, args.output)
+            fixed = result["config"].get("strategy") == "fixed"
+            page = args.output / "report.html" if fixed else write_report(result, args.output)
+            outcome = {
+                "status": result.get("status"),
+                "comparison_limit_reached": result.get("comparison_limit_reached", False),
+                "completed_trials": len(result.get("trials", [])),
+                "validation_status": result.get("validation_status", "unavailable"),
+                "note": "Completed processing is separate from quality qualification. Review missing/failed evidence before selecting a preset.",
+            }
+            if args.json:
+                results = str(args.output / "results.json")
+                emit(
+                    {
+                        **outcome,
+                        "summary": comparison_summary(result),
+                        **skipped_work(result),
+                        "results": results,
+                        "report": str(page),
+                        "next": [
+                            shlex.join(
+                                [
+                                    "archivebench",
+                                    "--json",
+                                    "review",
+                                    "inspect",
+                                    "--results",
+                                    results,
+                                ]
+                            )
+                        ],
+                    }
                 )
+            else:
+                print(comparison_summary(result))
+                print(json.dumps(outcome))
+                print(page)
+        elif args.command == "report":
+            page = write_report(
+                json.loads(args.results.read_text(encoding="utf-8")), args.results.parent
             )
+            if args.json:
+                emit({"report": str(page), "results": str(args.results)})
+            else:
+                print(page)
         elif args.command == "archive":
-            archive(args.source, args.output, args.settings, args.execute)
+            files = archive(args.source, args.output, args.settings, args.execute)
+            if args.json:
+                document = {
+                    "executed": args.execute,
+                    "file_count": len(files),
+                    "files": [str(path) for path in files[:200]],
+                    "files_truncated": len(files) > 200,
+                    "warnings": [],
+                    "next": [],
+                }
+                if args.execute:
+                    document["records"] = record_outcomes(args.output)
+                    document["untrusted_fields"] = ["records.failed[].error"]
+                else:
+                    document["warnings"] = [
+                        "This list checks no file. `job create` then `job inspect` probes every "
+                        "file before encoding."
+                    ]
+                emit(document)
         elif args.command == "cleanup":
-            cleanup(args.output, args.execute, args.reviewed)
+            value = cleanup(args.output, args.execute, args.reviewed, preview_id=args.preview_id)
+            warnings = []
+            folder = ["--output", str(args.output)]
+            if args.execute and args.preview_id is None:
+                warnings.append(
+                    "Deleted without --preview-id, so nothing tied this run to the list that was "
+                    "approved. Pass the preview's preview_id next time."
+                )
+            for warning in warnings:
+                print(f"Warning: {warning}", file=sys.stderr)
+            if args.json:
+                value["warnings"] = warnings
+                value["next"] = []
+                if value["acceptance_required"]:
+                    value["next"] = [
+                        shlex.join(["archivebench", "--json", "acceptance", "inspect", *folder])
+                    ]
+                elif not args.execute and value["files"]:
+                    # Kept out of `next`: deletion needs a person's yes to this exact list.
+                    flags = ["--execute", "--reviewed", "--preview-id", value["preview_id"]]
+                    value["next_commands"] = [
+                        {
+                            "run": shlex.join(
+                                ["archivebench", "--json", "cleanup", *folder, *flags]
+                            ),
+                            "ready": False,
+                            "needs": ["the owner's approval of the listed files"],
+                            "irreversible": True,
+                        }
+                    ]
+                emit(value)
         elif args.command == "matrix":
             require_sources(args.sources)
             from .progressive import hardware_matrix
@@ -1010,6 +1270,13 @@ def main() -> None:
                 value["encoders"] = [e for e in value["encoders"] if e["encoder"] in keep_encoders]
                 value["cells"] = [c for c in value["cells"] if c["encoder"] in keep_encoders]
                 value["filtered_out"] = filtered_out
+            value["clip_count"] = len(value["clips"])
+            value["clips_truncated"] = len(value["clips"]) > 20 and not args.show_all
+            if value["clips_truncated"]:
+                value["clips"] = value["clips"][:20]
+                warnings.append(
+                    "Only 20 clips are listed; every clip was checked. --all lists them."
+                )
             value["warnings"] = warnings
             value["next"] = [
                 shlex.join(
@@ -1025,7 +1292,7 @@ def main() -> None:
                     ]
                 )
             ]
-            print(json.dumps(value, indent=2))
+            emit(value)
         elif args.command == "scenes":
             require_sources(args.sources)
             from .progressive import suggest_scenes
@@ -1057,7 +1324,7 @@ def main() -> None:
                     )
                 ],
             }
-            print(json.dumps(payload, indent=2))
+            emit(payload)
         elif args.command == "bench":
             from .encoders import EFFORTS, SPECS
             from .progressive import (
@@ -1080,6 +1347,12 @@ def main() -> None:
                     raise BadArgument("encoder", enc_name, sorted(SPECS))
                 if eff_name not in EFFORTS:
                     raise BadArgument("effort", eff_name, sorted(EFFORTS))
+                saved_run = args.output / "results.json"
+                if saved_run.is_file():
+                    saved_config = json.loads(saved_run.read_text(encoding="utf-8"))["config"]
+                    variant_ids = [v["id"] for v in format_variants(saved_config)]
+                    if var_id not in variant_ids:
+                        raise BadArgument("variant", var_id, variant_ids)
                 value = refine_progressive(
                     args.output,
                     variant_id=var_id,
@@ -1123,20 +1396,17 @@ def main() -> None:
                 if existing_samples:
                     scenes = existing_samples
                 else:
-                    with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
-                        scenes = suggest_scenes(
-                            args.sources,
-                            count=scene_count,
-                            sample_seconds=args.sample_seconds
-                            or depth_cfg["default_sample_seconds"],
-                        )
+                    scenes = suggest_scenes(
+                        args.sources,
+                        count=scene_count,
+                        sample_seconds=args.sample_seconds or depth_cfg["default_sample_seconds"],
+                    )
                 variants = [dict(lanes[lane_id]) for lane_id in args.lanes or ["match-source"]]
                 if args.encoders:
                     selected_encoders = list(args.encoders)
                 elif not args.all_encoders:
-                    with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
-                        mx = hardware_matrix(args.sources, probe=False)
-                        hw_full = inventory()
+                    mx = hardware_matrix(args.sources, probe=False)
+                    hw_full = inventory()
                     selected_encoders = default_progressive_encoders(hw_full, mx["clips"], variants)
                 bench_config = {
                     "version": 1,
@@ -1159,8 +1429,7 @@ def main() -> None:
                     bench_config["encoders"] = selected_encoders
                 if args.efforts:
                     bench_config["efforts"] = args.efforts
-                with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
-                    value = run_progressive(bench_config, args.output)
+                value = run_progressive(bench_config, args.output)
             if args.json:
                 next_cmds = [
                     shlex.join(
@@ -1196,17 +1465,19 @@ def main() -> None:
                             ]
                         )
                     )
-                skipped = value.get("skipped", [])
+                pack_out, omitted = value.get("preset_pack"), {}
+                if pack_out and not args.full:
+                    # Both repeat what this document already holds.
+                    pack_out = dict(pack_out)
+                    if pack_out.pop("pareto_analysis", None):
+                        omitted["preset_pack.pareto_analysis"] = "pareto_analysis"
+                    if list(pack_out.get("variants", {}).values()) == [pack_out.get("slots")]:
+                        pack_out.pop("variants")
+                        omitted["preset_pack.variants"] = "preset_pack.slots"
                 summary = {
                     "status": value.get("status", "completed"),
                     "results": str((args.output / "results.json").resolve()),
-                    # What was asked for and did not run; long FFmpeg reasons stay in results.
-                    "skipped_count": len(skipped),
-                    "skipped": [
-                        {**item, "reason": str(item.get("reason", ""))[-300:]}
-                        for item in skipped[:20]
-                    ],
-                    "skipped_truncated": len(skipped) > 20,
+                    **skipped_work(value),
                     "output": str(args.output.resolve()),
                     "report": str((args.output / "report.html").resolve()),
                     "completed_trials": len(value.get("trials", value.get("added", []))),
@@ -1214,14 +1485,16 @@ def main() -> None:
                     "selected_encoders": selected_encoders,
                     "validation_status": value.get("validation_status", "measured starting points"),
                     "scoring_backends": value.get("scoring_backends"),
-                    "pareto_analysis": value.get("pareto_analysis"),
+                    "pareto_analysis": value.get("pareto_analysis")
+                    or (value.get("preset_pack") or {}).get("pareto_analysis"),
                     "advisories": value.get("advisories", []),
                     "telemetry": value.get("telemetry"),
                     "warnings": value.get("warnings", []),
-                    "preset_pack": value.get("preset_pack"),
+                    "preset_pack": pack_out,
+                    "omitted": omitted,
                     "next": next_cmds,
                 }
-                print(json.dumps(summary, indent=2))
+                emit(summary)
             else:
                 print(
                     comparison_summary(value) if "trials" in value else json.dumps(value, indent=2)
@@ -1286,7 +1559,7 @@ def main() -> None:
                 if next_cmds:
                     # Placeholders in `next` that the caller fills in before running it.
                     document["next_needs_values"] = ["project.json", "SOURCE", "ARCHIVE"]
-                print(json.dumps(document, indent=2))
+                emit(document)
             else:
                 if args.slots or args.variant or args.overwrite:
                     warnings.append(
@@ -1308,7 +1581,7 @@ def main() -> None:
                         )
                     ],
                 }
-                print(json.dumps(built_out, indent=2))
+                emit(built_out)
         elif args.command == "calibrate":
             from .calibration import (
                 apply_quality_floor,
@@ -1320,15 +1593,15 @@ def main() -> None:
             if args.operation == "profile":
                 if args.clear:
                     cleared = clear_eye_profile()
-                    print(json.dumps({"cleared": cleared, "profile": None}, indent=2))
+                    emit({"cleared": cleared, "profile": None})
                 else:
-                    print(json.dumps({"profile": load_eye_profile()}, indent=2))
+                    emit({"profile": load_eye_profile()})
             else:
                 if args.results is None:
                     raise ValueError("Supply path to results.json")
                 run_dir = args.results.resolve().parent
                 if args.operation == "prepare":
-                    print(json.dumps(prepare_eye_calibration(run_dir), indent=2))
+                    emit(prepare_eye_calibration(run_dir))
                 else:
                     floor = args.floor
                     res = apply_quality_floor(run_dir, floor, save_profile=args.save_profile)
@@ -1341,7 +1614,7 @@ def main() -> None:
                     if floor is None and args.save_profile:
                         warnings.append("--save-profile needs --floor; no profile was saved.")
                     res["warnings"] = warnings
-                    print(json.dumps(res, indent=2))
+                    emit(res)
         elif args.command == "workspace":
             from .workspace import (
                 init_workspace,
@@ -1370,7 +1643,7 @@ def main() -> None:
                 if args.job is None:
                     raise ValueError("Supply --job path/to/job.json")
                 ws_out = record_archive_job(args.folder, args.job, shoot=args.shoot)
-            print(json.dumps(ws_out, indent=2))
+            emit(ws_out)
         elif args.command == "ui":
             from .ui import serve_ui
 
@@ -1382,6 +1655,9 @@ def main() -> None:
                 initial_paths=args.paths,
                 initial_run=args.run_dir,
                 open_browser=not args.no_browser,
+                on_ready=(lambda url: emit({"url": url, "stop": "Ctrl+C or end this process"}))
+                if args.json
+                else None,
             )
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         if args.json:

@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import subprocess
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,6 @@ from .core import (
     digest,
     fingerprint,
     inspect_source,
-    locked,
     primary,
     probe,
     rotation,
@@ -27,6 +27,7 @@ from .camera_boxes import describe as camera_boxes, restore as restore_camera_bo
 from .mux import camera_data, validate_mux, suffix, mux_args, stream_gaps, timecode
 from .formats import output_video, retention, scale_filter, validate_formats
 from .job_summary import refresh_summary
+from .locks import locked
 from .hardware_limits import check_capability, require_capability
 
 EXTENSIONS = {".mov", ".mp4", ".mkv", ".mxf", ".avi", ".mts", ".m2ts", ".webm", ".m4v"}
@@ -407,7 +408,8 @@ def archive(
     plan: dict[str, Any] | None = None,
     stop_requested: Callable[[], bool] | None = None,
     log: Callable[..., None] = print,
-) -> None:
+) -> list[Path]:
+    """Encode a batch, or only list it without `execute`; returns the selected files."""
     source_root, output_root = safe(source_root), safe(output_root)
     if (
         not source_root.is_dir()
@@ -446,7 +448,7 @@ def archive(
         log(path.relative_to(source_root))
     if not execute:
         log("Add --execute after reviewing this list to encode.")
-        return
+        return files
     from .hardware import inventory
 
     # Preflight listed the hardware moments ago, and listing it takes seconds.
@@ -647,6 +649,62 @@ def archive(
             raise
         finally:
             refresh_summary(output_root)
+    return files
+
+
+class DetailedError(ValueError):
+    """A refusal whose `details` name the cause and the files, so callers need not parse prose."""
+
+    def __init__(self, message: str, **details: Any) -> None:
+        super().__init__(message)
+        self.details = details
+
+
+def _legacy_replacements(
+    manifest: dict[str, Any], output_root: Path, ffmpeg: str, ffprobe: str
+) -> list[dict[str, Any]]:
+    """Check every verified record of an archive made without a job, as deletion requires."""
+    settings = manifest["settings"]
+    validate_settings(settings)
+    if manifest["version"] != 1 or manifest["output_root"] != str(output_root):
+        raise ValueError("Invalid cleanup manifest")
+    source_root = safe(Path(manifest["source_root"]))
+    if source_root == output_root or source_root.is_relative_to(output_root):
+        raise ValueError("Invalid cleanup source root")
+    items, blocked = [], []
+    for record in manifest["records"]:
+        if record["status"] != "verified":
+            continue
+        try:
+            source = safe(Path(record["source"]), source_root)
+            output = safe(Path(record["output"]), output_root)
+            expected = output_root / (str(source.relative_to(source_root)) + suffix(settings))
+            if (
+                output != expected
+                or digest(source) != record["source_hash"]
+                or digest(output) != record["output_hash"]
+            ):
+                raise ValueError("Source/output changed or path mismatch; cleanup refused")
+            if 1 - output.stat().st_size / source.stat().st_size < settings.get(
+                "minimum_saving", 0.1
+            ):
+                raise ValueError("Insufficient actual savings")
+            verify_archive(output, source, settings, ffmpeg, ffprobe)
+        except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+            blocked.append({"source": record["source"], "reason": str(error)})
+            continue
+        items.append(
+            {key: record[key] for key in ("source", "output", "source_hash", "output_hash")}
+        )
+    if blocked:
+        raise DetailedError(
+            f"{blocked[0]['reason']} ({len(blocked)} of {len(items) + len(blocked)} files failed "
+            f"their checks, first {blocked[0]['source']}). Nothing was deleted.",
+            cause="checks_failed",
+            blocked=blocked,
+            untrusted_fields=["message", "blocked[].reason"],
+        )
+    return items
 
 
 def cleanup(
@@ -656,109 +714,105 @@ def cleanup(
     ffmpeg: str = "ffmpeg",
     ffprobe: str = "ffprobe",
     selected_sources: list[str] | None = None,
-) -> None:
-    output_root = safe(output_root)
-    path = safe(output_root / "archive-manifest.json", output_root)
-    manifest = json.loads(path.read_text(encoding="utf-8"))
-    if "job" in manifest:
-        from .acceptance import inspect_acceptance
+    preview_id: str | None = None,
+) -> dict[str, Any]:
+    """Preview or permanently delete originals whose replacements pass every check.
 
-        state = inspect_acceptance(output_root, ffmpeg, ffprobe)
+    Preview and deletion run the same checks. `preview_id` names the exact files and contents
+    previewed, so a deletion that passes it refuses anything else.
+    """
+    output_root = safe(output_root)
+    path = safe(output_root / MANIFEST, output_root)
+
+    def current() -> dict[str, Any]:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        gaps: list[str] = []
+        if "job" in manifest:
+            from .acceptance import inspect_acceptance
+
+            state = inspect_acceptance(output_root, ffmpeg, ffprobe)
+            items, gaps = state["eligible"], state["gaps"]
+        elif selected_sources is not None:
+            raise ValueError("Selective cleanup requires an ArchiveBench job")
+        else:
+            items = _legacy_replacements(manifest, output_root, ffmpeg, ffprobe)
         if selected_sources is not None:
-            allowed = {item["source"] for item in state["eligible"]}
+            allowed = {item["source"] for item in items}
             if (
                 not selected_sources
                 or len(set(selected_sources)) != len(selected_sources)
                 or not set(selected_sources).issubset(allowed)
             ):
                 raise ValueError("Select only currently accepted verified originals")
-        print(
-            f"Cleanup review: {len(state['eligible'])} accepted replacements. Deletion is permanent."
-        )
-        for item in state["eligible"]:
+            items = [item for item in items if item["source"] in selected_sources]
+        files = [
+            {
+                **{key: item[key] for key in ("source", "output", "source_hash", "output_hash")},
+                "source_bytes": Path(item["source"]).stat().st_size,
+                "output_bytes": Path(item["output"]).stat().st_size,
+            }
+            for item in items
+        ]
+        kind = "accepted replacements" if "job" in manifest else "verified originals"
+        print(f"Cleanup review: {len(files)} {kind}. Deletion is permanent.")
+        for item in files:
             print(item["source"])
-        for gap in state["gaps"]:
+        for gap in gaps:
             print(gap)
-        if not execute:
-            print(
-                "Record job review or quality-tradeoff acceptance, then separately use --execute --reviewed."
-            )
-            return
-        if not reviewed or not state["eligible"]:
-            raise ValueError("Job cleanup requires current replacement acceptance and --reviewed")
-        with locked(output_root):
-            try:
-                # Recheck the whole selection under the job lock before deleting any file.
-                current = inspect_acceptance(output_root, ffmpeg, ffprobe)
-                if (
-                    current["binding"] != state["binding"]
-                    or current["eligible"] != state["eligible"]
-                ):
-                    raise ValueError("Job acceptance changed during cleanup")
-                for item in current["eligible"]:
-                    if (
-                        digest(Path(item["source"])) != item["source_hash"]
-                        or digest(Path(item["output"])) != item["output_hash"]
-                    ):
-                        raise ValueError("Files changed during cleanup checks")
-                for item in current["eligible"]:
-                    if selected_sources is not None and item["source"] not in selected_sources:
-                        continue
-                    Path(item["source"]).unlink()
-                    for record in manifest["records"]:
-                        if record["source"] == item["source"]:
-                            record["status"] = "original_deleted"
-                    save(path, manifest)
-            finally:
-                refresh_summary(output_root)
-        return
-    validate_settings(manifest["settings"])
-    if selected_sources is not None:
-        raise ValueError("Selective cleanup requires an ArchiveBench job")
-    if manifest["version"] != 1 or manifest["output_root"] != str(output_root):
-        raise ValueError("Invalid cleanup manifest")
-    source_root = safe(Path(manifest["source_root"]))
-    if source_root == output_root or source_root.is_relative_to(output_root):
-        raise ValueError("Invalid cleanup source root")
-    records = [record for record in manifest["records"] if record["status"] == "verified"]
-    print(f"Cleanup review: {len(records)} verified originals. Deletion is permanent.")
-    for record in records:
-        print(record["source"])
+        return {
+            "executed": False,
+            "preview_id": fingerprint([str(output_root), files])[:16],
+            "files": files,
+            "reclaimable_bytes": sum(item["source_bytes"] for item in files),
+            "gaps": gaps,
+            "acceptance_required": "job" in manifest and not files,
+            "undo": "none: deletion is permanent",
+            "deleted": [],
+        }
+
     if not execute:
-        print("After visual review, add --execute --reviewed to delete these originals.")
-        return
+        plan = current()
+        print(
+            "Nothing was deleted. After replacement acceptance and approval of this exact list, add "
+            f"--execute --reviewed --preview-id {plan['preview_id']}."
+        )
+        return plan
     if not reviewed:
-        raise ValueError("Explicit --reviewed is required after inspecting the archive clips")
+        raise ValueError("Explicit --reviewed is required after approving the cleanup preview")
     with locked(output_root):
+        # Everything is checked again under the lock before the first deletion.
+        plan = current()
+        if preview_id is not None and preview_id != plan["preview_id"]:
+            raise DetailedError(
+                "The files changed since that preview. Nothing was deleted; preview again.",
+                cause="preview_changed",
+                preview_id=preview_id,
+                current_preview_id=plan["preview_id"],
+            )
+        if plan["acceptance_required"]:
+            raise ValueError("Job cleanup requires current replacement acceptance")
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        records = {record["source"]: record for record in manifest["records"]}
         try:
-            # Validate the whole selection before deleting any original.
-            for record in records:
-                source = safe(Path(record["source"]), source_root)
-                output = safe(Path(record["output"]), output_root)
-                expected = output_root / (
-                    str(source.relative_to(source_root)) + suffix(manifest["settings"])
-                )
-                if (
-                    output != expected
-                    or digest(source) != record["source_hash"]
-                    or digest(output) != record["output_hash"]
-                ):
-                    raise ValueError("Source/output changed or path mismatch; cleanup refused")
-                if 1 - output.stat().st_size / source.stat().st_size < manifest["settings"].get(
-                    "minimum_saving", 0.1
-                ):
-                    raise ValueError("Insufficient actual savings")
-                verify_archive(output, source, manifest["settings"], ffmpeg, ffprobe)
-            for record in records:
-                source = safe(Path(record["source"]), source_root)
-                output = safe(Path(record["output"]), output_root)
-                if (
-                    digest(source) != record["source_hash"]
-                    or digest(output) != record["output_hash"]
-                ):
-                    raise ValueError("Files changed during cleanup checks")
+            for item in plan["files"]:
+                source, output = Path(item["source"]), Path(item["output"])
+                if digest(source) != item["source_hash"] or digest(output) != item["output_hash"]:
+                    raise ValueError(f"Files changed during cleanup checks: {source}")
                 source.unlink()
-                record["status"] = "original_deleted"
+                plan["deleted"].append(item["source"])
+                records[item["source"]]["status"] = "original_deleted"
                 save(path, manifest)
+        except (ValueError, OSError) as error:
+            raise DetailedError(
+                f"Stopped after deleting {len(plan['deleted'])} of {len(plan['files'])}: {error}",
+                cause="stopped_midway",
+                deleted=plan["deleted"],
+                remaining=[
+                    item["source"]
+                    for item in plan["files"]
+                    if item["source"] not in plan["deleted"]
+                ],
+            ) from error
         finally:
             refresh_summary(output_root)
+    return {**plan, "executed": True}

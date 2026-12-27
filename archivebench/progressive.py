@@ -27,6 +27,7 @@ from .encoders import EFFORTS, SPECS, available_efforts, is_hardware_encoder, op
 from .formats import VARIANT_PRESETS, format_variants, output_video
 from .hardware import availability, inventory, probe_encode
 from .hardware_limits import check_capability
+from .locks import locked
 from .presets import make_preset, resolve_settings
 from .scoring import (
     analyze_pareto_frontier,
@@ -1457,7 +1458,7 @@ def run_progressive(
     def stopped() -> bool:
         return stop_requested() if stop_requested is not None else False
 
-    with core.locked(output):
+    with locked(output):
         end = started + budget_seconds
         reserve = min(45.0, budget_seconds * 0.12)
         work_end = end - reserve
@@ -2225,7 +2226,7 @@ def refine_progressive(
         raise ValueError(f"Unsupported effort: {effort}")
     cache_root = _default_cache_dir(cache_dir)
 
-    with core.locked(output):
+    with locked(output):
         result = json.loads(result_path.read_text(encoding="utf-8"))
         config = result["config"]
         variants = format_variants(config)
