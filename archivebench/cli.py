@@ -269,6 +269,7 @@ EXAMPLES = {
     "pack": "archivebench --json pack runs/scout/results.json --save D:/ArchivePresets",
     "calibrate": "archivebench --json calibrate apply runs/scout/results.json --floor 90",
     "workspace": "archivebench --json workspace init D:/ArchiveWorkspace",
+    "ownership": "archivebench --json ownership ownership.json",
     "evidence": 'archivebench --json evidence import runs/scout --scope "Client A"',
     "ui": "archivebench ui --run runs/scout",
 }
@@ -1106,6 +1107,11 @@ def build_parser() -> argparse.ArgumentParser:
     ws.add_argument("--no-presets", action="store_true", help="Skip saving presets on record-bench")
     ws.add_argument("--job", type=Path, help="Job JSON path for record-job")
     ws.add_argument("--shoot", help="Shoot slug for record-job")
+    ownership = commands.add_parser(
+        "ownership",
+        help="Compare keeping, adding a viewing copy and replacing originals from your own assumptions (read-only)",
+    )
+    ownership.add_argument("assumptions", type=Path, help="JSON file of your own assumptions")
     evidence = commands.add_parser(
         "evidence",
         help="Keep a private index of saved runs and archive jobs, per client or project",
@@ -2287,6 +2293,14 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     raise ValueError("Supply --job path/to/job.json")
                 ws_out = record_archive_job(args.folder, args.job, shoot=args.shoot)
             emit(ws_out)
+        elif args.command == "ownership":
+            from .ownership import calculate, format_text, load_assumptions
+
+            result = calculate(load_assumptions(args.assumptions))
+            if args.json:
+                emit(result)
+            else:
+                print(format_text(result))
         elif args.command == "evidence":
             run_evidence(args, emit)
         elif args.command == "ui":
