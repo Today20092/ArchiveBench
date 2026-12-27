@@ -1,12 +1,10 @@
-# Local issue tracker
+# Issue tracker
 
-Track work in Markdown under `.scratch/<feature>/`. Local files are the issue tracker; creating tickets does not publish anything externally.
+[GitHub Issues](https://github.com/Today20092/ArchiveBench/issues) is the only tracker. Do not create local ticket files.
 
-- Keep the agreed specification in `spec.md`.
-- Keep interview decisions and unresolved questions in `design.md`. Mark proposals as unresolved until the user settles them.
-- Create one implementation ticket per file at `issues/NN-description.md`, numbered from `01`.
-- Each ticket includes `Status:`, `Blocked by:`, scope, acceptance criteria and required checks. Make it understandable without chat history.
-- Use implementation statuses `open`, `in-progress`, `blocked` and `done`. Start a ticket only after its listed blockers are done.
-- Append work notes and verification results under `## Comments`. Mark done only when acceptance criteria and required checks pass.
+- Start from the roadmap in [#51](https://github.com/Today20092/ArchiveBench/issues/51). Priority labels `P0` to `P5` and native "blocked by" links set the order. Start a ticket only when its blockers are closed.
+- Each issue states its scope, acceptance criteria and required checks, understandable without chat history. Attach child tickets as native sub-issues.
+- Record decisions, blockers, progress and verification results as comments on the issue. Mark open proposals as unresolved until the user settles them.
+- A PR that finishes an issue says `Closes #N`. A partial PR says `Part of #N`. Close an issue only when its acceptance criteria and required checks pass.
 
-Finish the design interview and record the user's confirmation before treating the spec or implementation tickets as ready. Keep private footage paths and raw results out of tracked planning documents.
+Issues are public: keep private footage paths, client names and raw results out of them.

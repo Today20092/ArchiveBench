@@ -260,6 +260,7 @@ EXAMPLES = {
     "pack": "archivebench --json pack runs/scout/results.json --save D:/ArchivePresets",
     "calibrate": "archivebench --json calibrate apply runs/scout/results.json --floor 90",
     "workspace": "archivebench --json workspace init D:/ArchiveWorkspace",
+    "evidence": 'archivebench --json evidence import runs/scout --scope "Client A"',
     "ui": "archivebench ui --run runs/scout",
 }
 
@@ -869,6 +870,60 @@ def build_parser() -> argparse.ArgumentParser:
     ws.add_argument("--no-presets", action="store_true", help="Skip saving presets on record-bench")
     ws.add_argument("--job", type=Path, help="Job JSON path for record-job")
     ws.add_argument("--shoot", help="Shoot slug for record-job")
+    evidence = commands.add_parser(
+        "evidence",
+        help="Keep a private index of saved runs and archive jobs, per client or project",
+        description="Index facts from runs and archive jobs you name. Nothing is recorded unless "
+        "you import it, and the saved runs and jobs are never changed.",
+    )
+    actions = evidence.add_subparsers(dest="operation", required=True, help="What to do")
+    for name, summary in (
+        ("import", "Copy facts from saved runs and archive jobs into one scope"),
+        ("list", "Show the scopes, or one scope's documents and how its measurements relate"),
+        ("inspect", "Show every stored fact of one document"),
+        ("export", "Print the stored facts as JSON, or write them to a new file"),
+        ("forget", "Remove one scope and refuse it later; a preview unless --execute"),
+        ("rebuild", "Replace the index, keeping the forget list; a preview unless --execute"),
+    ):
+        action = actions.add_parser(name, help=summary, description=summary)
+        action.add_argument(
+            "--json", action="store_true", default=argparse.SUPPRESS, help="Machine output"
+        )
+        if name == "import":
+            action.add_argument(
+                "sources",
+                type=Path,
+                nargs="+",
+                help="Run folder, archive folder, or saved job JSON",
+            )
+        if name == "inspect":
+            action.add_argument("document", help="Document id from `evidence list --scope`")
+        if name == "export":
+            chosen = action.add_mutually_exclusive_group(required=True)
+            chosen.add_argument(
+                "--scope", action="append", help="Client or project name; repeat for more"
+            )
+            chosen.add_argument(
+                "--all-scopes", action="store_true", help="Every scope, each kept separate"
+            )
+            action.add_argument("--output", type=Path, help="New JSON file to write")
+        elif name != "rebuild":
+            action.add_argument(
+                "--scope",
+                required=name in ("import", "inspect", "forget"),
+                help="Client or project name that keeps this evidence apart",
+            )
+        if name == "import":
+            action.add_argument(
+                "--readd",
+                action="store_true",
+                help="Take back a scope or evidence that was forgotten",
+            )
+        if name in ("forget", "rebuild"):
+            action.add_argument(
+                "--execute", action="store_true", help="Do it; without it only the preview prints"
+            )
+            action.add_argument("--preview-id", help="The preview's preview_id; needs --execute")
     ui = commands.add_parser(
         "ui",
         help="Launch the local ArchiveBench Web UI",
@@ -902,6 +957,77 @@ def build_parser() -> argparse.ArgumentParser:
             "--json", action="store_true", default=argparse.SUPPRESS, help="Machine output"
         )
     return parser
+
+
+def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
+    from . import evidence
+
+    command = ["archivebench", "--json", "evidence"]
+    if args.operation == "import":
+        value = evidence.import_evidence(args.scope, args.sources, args.readd)
+        emit({**value, "next": [shlex.join([*command, "list", "--scope", value["scope"]])]})
+    elif args.operation == "list":
+        emit(evidence.list_documents(args.scope) if args.scope else evidence.list_scopes())
+    elif args.operation == "inspect":
+        emit(evidence.inspect_document(args.scope, args.document))
+    elif args.operation == "export":
+        value = evidence.export(None if args.all_scopes else args.scope)
+        if args.output:
+            text = json.dumps(value, indent=2)
+            try:
+                stream = args.output.open("x", encoding="utf-8")
+            except FileExistsError:
+                raise ValueError("Choose a new --output path") from None
+            with stream:
+                stream.write(text)
+            counts = {item["scope"]: len(item["documents"]) for item in value["scopes"]}
+            emit({"export": str(args.output), "documents": counts})
+        else:
+            emit(value)
+    else:
+        if args.execute != bool(args.preview_id):
+            raise ValueError("Preview first, then pass --execute with that preview's --preview-id")
+        warnings = []
+        if args.operation == "forget":
+            value = evidence.forget(args.scope, args.preview_id)
+            again = ["forget", "--scope", value["scope"]]
+            if not value["documents"]:
+                warnings.append("Nothing is indexed under that name; it is only refused later.")
+        else:
+            value = evidence.rebuild(args.preview_id)
+            again = ["rebuild"]
+            if value["forget_list"] == "unreadable":
+                warnings.append(
+                    "The forget list cannot be read, so forgotten scopes would be accepted again. "
+                    "Run `evidence forget` for each of them after the rebuild."
+                )
+            elif value["forget_list"] != "kept":
+                warnings.append(
+                    "Forgotten scope names stay refused, but this version cannot recognize their "
+                    "evidence under another scope name."
+                )
+        value["warnings"] = warnings
+        if not value["executed"]:
+            # Kept out of `next`: it needs a person's yes to this exact preview.
+            approve = ["--execute", "--preview-id", value["preview_id"]]
+            value["next_commands"] = [
+                {
+                    "run": shlex.join([*command, *again, *approve]),
+                    "ready": False,
+                    "needs": ["the owner's approval of this preview"],
+                    "irreversible": True,
+                }
+            ]
+        elif args.operation == "rebuild":
+            value["next_commands"] = [
+                {
+                    "run": shlex.join([*command, "import", "SOURCE", "--scope", item["scope"]]),
+                    "ready": False,
+                    "needs": ["SOURCE"],
+                }
+                for item in value["scopes_removed"] or []
+            ]
+        emit(value)
 
 
 def main() -> None:
@@ -1704,6 +1830,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     raise ValueError("Supply --job path/to/job.json")
                 ws_out = record_archive_job(args.folder, args.job, shoot=args.shoot)
             emit(ws_out)
+        elif args.command == "evidence":
+            run_evidence(args, emit)
         elif args.command == "ui":
             from .ui import serve_ui
 

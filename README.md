@@ -52,7 +52,7 @@ macOS and Linux:
 curl -fsSL https://raw.githubusercontent.com/Today20092/ArchiveBench/main/scripts/install.sh | sh
 ```
 
-The Windows installer adds [uv](https://docs.astral.sh/uv/) and a full FFmpeg build when they are missing, then ArchiveBench and its **Send to** shortcuts. On macOS it can install FFmpeg through Homebrew. On Linux, install FFmpeg with `libvmaf` first. Then check your setup:
+The Windows installer adds [uv](https://docs.astral.sh/uv/) and a full FFmpeg build when they are missing, then ArchiveBench and its **Send to** shortcuts. On macOS it can install FFmpeg through Homebrew. On Linux it downloads an FFmpeg build for ArchiveBench only, when yours lacks `libvmaf`, `libx264` or `libx265`; [see the details](docs/installation.md#ffmpeg-on-linux). Then check your setup:
 
 ```powershell
 archivebench doctor
@@ -96,6 +96,8 @@ archivebench job run "D:\Project\archive-job.json" --execute
 ```
 
 For a saved test plan with your own list of settings, use `setup`, `plan` and `benchmark` in the [terminal workflow](docs/terminal-workflow.md). The [configuration reference](docs/configuration.md) lists every option.
+
+To keep facts from past runs and jobs together for each client, import them into the optional [private evidence index](docs/evidence-index.md). It stays on your computer and records nothing by itself.
 
 ## How it finds settings quickly
 

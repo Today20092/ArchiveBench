@@ -26,6 +26,15 @@ A current, identity-bound decision accepting verified archive outputs: either ge
 **Quality-tradeoff acceptance**:
 An explicit person's decision to accept the preset's quality loss without claiming visual inspection, grading or editor reopening. It cannot waive integrity checks or unmet preservation requirements and does not authorize deletion.
 
+**Evidence index**:
+A private, local and rebuildable copy of facts from benchmark runs and archive jobs the user imported. The saved runs and jobs remain the evidence; only the list of forgotten scopes belongs to the index.
+
+**Scope** (evidence index):
+The client or project that owns imported evidence. Queries never combine scopes unless asked. It is unrelated to a preset's historical scope.
+
+**Observation**:
+One recorded fact with its settings, footage section and unknowns: a prediction, a measurement, a human judgment or an approval. These four kinds never stand in for each other.
+
 ## Language
 
 **Progressive comparison**:

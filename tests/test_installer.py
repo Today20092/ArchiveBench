@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -60,3 +62,19 @@ def test_posix_installer_syntax():
     sh = ROOT / "scripts" / "install.sh"
     proc = subprocess.run(["sh", "-n", str(sh)], capture_output=True, text=True, timeout=10)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_private_linux_ffmpeg_comes_first_on_path(tmp_path):
+    private = tmp_path / ".local/share/archivebench/ffmpeg/bin"
+    show = [sys.executable, "-c", "import archivebench, os; print(os.environ['PATH'])"]
+    env = {**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+
+    def path() -> list[str]:
+        shown = subprocess.run(show, cwd=ROOT, env=env, capture_output=True, text=True, check=True)
+        return shown.stdout.strip().split(os.pathsep)
+
+    assert path() == env["PATH"].split(os.pathsep)
+    private.mkdir(parents=True)
+    assert Path(path()[0]) == private
+    # The installer must fill the folder the application reads.
+    assert "$HOME/.local/share/archivebench/ffmpeg" in (ROOT / "scripts/install.sh").read_text()
