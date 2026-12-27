@@ -858,14 +858,14 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
                 gaps = stream_gaps(info, settings)
                 if gaps:
                     raise ValueError("; ".join(gaps))
-                if (
-                    sum(
-                        stream["codec_type"] == "video"
-                        and not stream.get("disposition", {}).get("attached_pic")
-                        for stream in info["streams"]
-                    )
-                    != 1
-                ):
+                videos = sum(
+                    stream["codec_type"] == "video"
+                    and not stream.get("disposition", {}).get("attached_pic")
+                    for stream in info["streams"]
+                )
+                if not videos:
+                    raise ValueError("The file has no video, only sound or a cover picture")
+                if videos != 1:
                     raise ValueError("Multiple video streams require a tested preservation path")
                 row["clip"] = clip_summary(path, primary(info), info)
                 video = inspect_source(path, 0, min(1, float(info["format"]["duration"])), ffprobe)
