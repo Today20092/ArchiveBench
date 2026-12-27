@@ -10,7 +10,7 @@ From the repository root:
 
 ```powershell
 uv sync --locked --python 3.15
-uv run pytest -q
+uv run pytest -q -n 8 --dist worksteal
 uv run ruff format --check .
 uv run ruff check .
 uv run ty check
@@ -22,6 +22,8 @@ node --test report/playback.test.mjs
 node web/ui-check.mjs
 uv build
 ```
+
+`-n 8` runs eight tests at a time; use about one per two CPU threads, with 1 GB of free memory each, and leave it out while another job is being timed.
 
 The bundle diff check matches CI: a changed bundle must be included with its source changes. After building the wheel, run the isolated installed-wheel smoke procedure in [the CI workflow](../.github/workflows/check.yml) (the “Smoke-test the installed wheel” step). It checks the installed CLI, doctor, `archivebench ui --help`, and `archivebench-ui --help` entry points independently of the checkout.
 
@@ -89,7 +91,7 @@ Before creating or merging a PR:
 
 ## Dependencies and licensing
 
-GitHub CI runs these checks on Windows and Linux (`ubuntu-latest`) with Python 3.15 and a checksum-verified full FFmpeg 8.1.2 build. Formatting, lint, types and the bundle diff run on Windows only: one system is enough, and there `ty` also reads the Windows-only code. The report, Web UI and wheel checks run in the `source` job on both systems. On each system it splits the Python tests over three jobs, every third file each. Each `source` job creates a fresh synthetic benchmark, checks the offline report and installs the built wheel in isolation. Local hardware results still need their own probes; CI does not certify a GPU, a Linux desktop, real footage or an editor workflow.
+GitHub CI runs these checks on Windows and Linux (`ubuntu-latest`) with Python 3.15 and a checksum-verified full FFmpeg 8.1.2 build. Formatting, lint, types and the bundle diff run on Windows only: one system is enough, and there `ty` also reads the Windows-only code. The report, Web UI and wheel checks run in the `source` jobs on both systems: `report` creates a fresh synthetic benchmark and checks the offline report, and `app` checks the Web UI and installs the built wheel in isolation. The Python tests run side by side in each `tests` job, with the files shared between three jobs on Windows, which starts processes slowly, and one on Linux. Local hardware results still need their own probes; CI does not certify a GPU, a Linux desktop, real footage or an editor workflow.
 
 The [setup action](../.github/actions/setup/action.yml) pins both FFmpeg builds. Linux uses a GPL 8.1.2 build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), which deletes daily builds after 14 days but keeps the last build of each month for two years. Pin only a month-end build, take its hash from that release's `checksums.sha256`, and replace the current pin (`autobuild-2026-08-31-13-27`) before August 2028.
 

@@ -36,16 +36,17 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
+        check: [report, app]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       # Formatting, lint, types and bundle freshness need one system; Windows keeps ty reading the Windows-only code.
       - run: uv run ruff format --check .
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.check == 'app'
       - run: uv run ruff check .
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.check == 'app'
       - run: uv run ty check
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.check == 'app'
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
@@ -53,21 +54,32 @@ jobs:
           node-version: 22
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.check == 'app'
       - run: pnpm test
+        if: matrix.check == 'report'
       - run: pnpm exec playwright install ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium-headless-shell
       - run: node --test report/playback.test.mjs
+        if: matrix.check == 'report'
       - run: git diff --exit-code -- archivebench/assets/report.js archivebench/assets/app.js
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.check == 'app'
       - run: uv run tests/create_demo.py
+        if: matrix.check == 'report'
       - run: node report/browser-check.mjs runs/demo/benchmark/report.html
+        if: matrix.check == 'report'
       - run: node report/stills-check.mjs runs/demo/benchmark/report.html
+        if: matrix.check == 'report'
       - run: uv run tests/create_fixed_demo.py
+        if: matrix.check == 'report'
       - run: node report/fixed-check.mjs
+        if: matrix.check == 'report'
       - run: node report/stills-check.mjs runs/fixed-demo/benchmark/report.html
+        if: matrix.check == 'report'
       - run: node web/ui-check.mjs
+        if: matrix.check == 'app'
       - run: uv build
+        if: matrix.check == 'app'
       - name: Smoke-test the installed wheel
+        if: matrix.check == 'app'
         shell: pwsh
         run: |
           $wheel = Get-ChildItem dist -Filter '*.whl' | Select-Object -First 1
@@ -118,8 +130,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
-        part: [0, 1, 2]
+        # Windows starts processes slowly, so its files are shared between three machines.
+        include:
+          - { os: windows-latest, part: 0, parts: 3 }
+          - { os: windows-latest, part: 1, parts: 3 }
+          - { os: windows-latest, part: 2, parts: 3 }
+          - { os: ubuntu-latest, part: 0, parts: 1 }
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -128,12 +144,12 @@ jobs:
         run: |
           Xvfb :99 -screen 0 1280x1024x24 &
           echo DISPLAY=:99 >> "$GITHUB_ENV"
-      - name: Run every third test file
+      - name: Run this machine's share of the test files, side by side
         shell: pwsh
         run: |
           $all = @(Get-ChildItem tests/test_*.py | Sort-Object Name)
-          $files = @(0..($all.Count - 1) | Where-Object { $_ % 3 -eq ${{ matrix.part }} } | ForEach-Object { $all[$_].FullName })
-          uv run pytest -q -rsx @files
+          $files = @(0..($all.Count - 1) | Where-Object { $_ % ${{ matrix.parts }} -eq ${{ matrix.part }} } | ForEach-Object { $all[$_].FullName })
+          uv run pytest -q -rsx -n auto --dist worksteal --durations 15 @files
   ci-ok:
     if: always()
     needs: [changes, source, linux-install, tests]
