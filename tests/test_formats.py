@@ -556,7 +556,11 @@ def test_no_invented_color_tags():
     assert color_args(video, "ffv1") == [
         "-vf",
         "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=pc",
+        "-color_range",
+        "pc",
     ]
+    unknown = color_args({**video, "color_range": "unknown"}, "ffv1")
+    assert "-color_range" not in unknown and "range=" not in unknown[1]
     for field in ("color_transfer", "color_primaries", "color_space"):
         for value in (None, "unknown", "unspecified", "bt470bg"):
             assert "-bsf:v:0" not in color_args({**video, field: value}, "hevc")

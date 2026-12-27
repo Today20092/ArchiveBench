@@ -237,7 +237,10 @@ def color_args(video: dict[str, Any], codec: str | None = None) -> list[str]:
         # FFV1 references have no AVC/HEVC headers. Mark the frames in place.
         params = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709"
         if video.get("color_range") in ("tv", "pc"):
-            params += f":range={video['color_range']}"
+            # FFV1 can negotiate limited range even after a full-range frame
+            # label. Match the encoder to the label to avoid an implicit rescale.
+            declared = video["color_range"]
+            return ["-vf", f"{params}:range={declared}", "-color_range", declared]
         return ["-vf", params]
     signal_rec709 = codec in ("h264", "hevc") and declares_rec709(video)
     declared_range = video.get("color_range")
