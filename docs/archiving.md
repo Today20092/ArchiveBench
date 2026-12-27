@@ -48,7 +48,7 @@ The summary is a snapshot of recorded verification, settings and historical pres
 Reopening it does not recheck changed files or validate the preset on a new project. Use
 `archivebench job inspect project-job.json` to inspect the saved job before restarting it;
 execution retains its existing identity and verification checks. Completed verified files can
-be reused, while an interrupted file restarts from the beginning.
+be reused, while an [interrupted file](#after-an-interruption) usually restarts from the beginning.
 
 ```powershell
 archivebench job create project-job.json --source footage --output archive-output --preset accepted-preset.json --container mov --timecode preserve --data preserve --audio copy
