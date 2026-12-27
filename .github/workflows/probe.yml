@@ -19,4 +19,5 @@ jobs:
           else dnf install -y ffmpeg 2>&1 | tail -3; dnf install -y ffmpeg-free >/dev/null 2>&1; fi
           ffmpeg -version | head -1
           ffmpeg -hide_banner -filters 2>/dev/null | grep -i vmaf || echo "NO libvmaf"
-          for e in libx264 libx265 libsvtav1 ffv1; do ffmpeg -hide_banner -encoders 2>/dev/null | grep -w " $e" || echo "NO $e"; done
+          ffmpeg -hide_banner -encoders 2>/dev/null | awk '$2~/^(libx264|libx265|libsvtav1|ffv1)$/{print "HAS",$2}'
+          ffmpeg -version | tr ' ' '\n' | grep -E 'vmaf|x26|svt' || true
