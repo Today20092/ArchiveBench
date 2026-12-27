@@ -1,0 +1,21 @@
+.opt { min-width: 0; overflow-wrap: anywhere; font-size: 14px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.opt p, .opt table, .opt ul, .opt ol, .opt figure { margin: 8px 0; }
+.opt p { color: var(--muted); max-width: 76ch; }
+.opt strong, .opt summary { color: var(--fg); font-weight: 600; }
+.opt .opt-pick { display: block; margin: 12px 0 4px; font-size: 20px; }
+.opt summary { padding: 10px 0; cursor: pointer; border-top: 1px solid var(--line); }
+.opt summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.opt label { display: grid; gap: 4px; font-size: 13px; width: fit-content; max-width: 100%; }
+.opt select { min-width: 0; width: 100%; }
+.opt button { margin: 8px 0 16px; white-space: normal; }
+.opt table { border-collapse: collapse; width: 100%; min-width: 0; max-width: 40rem; table-layout: fixed; }
+.opt table :is(th, td) { font-size: 13px; line-height: 1.5; text-align: right; padding: 6px 4px; white-space: normal; position: static; border-bottom: 1px solid var(--line); }
+.opt table th:first-child { text-align: left; }
+.opt ul, .opt ol { padding-left: 20px; }
+.opt li + li { margin-top: 8px; }
+.opt-curves, .opt-decision { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 0 32px; }
+.opt-plot { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px; max-width: 480px; font-size: 13px; }
+.opt-plot svg { width: 100%; }
+.opt-plot div { display: flex; justify-content: space-between; }
+.opt-plot div:first-child { flex-direction: column; text-align: right; }
+.opt-plot div:last-child { grid-column: 2; }

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "node web/build.mjs",
-    "test": "node --test report/test.mjs"
+    "test": "node --test report/test.mjs web/blind.test.mjs"
   },
   "dependencies": {
     "@tanstack/charts": "1.5.0",

@@ -1,8 +1,102 @@
 # Running and interpreting a benchmark
 
-Start with a [fixed comparison](quick-comparison.md). It measures saved settings within your time allowance and exports measured starting presets. Select encoders independently from the time allowance. The target-tuning sections below describe the optional search for settings at specific quality targets.
+Start with [Scout](../README.md#quick-start) to compare several goals. Use a [fixed comparison](quick-comparison.md) for a list of exact settings. The `setup` sections below cover custom plans.
 
 [Back to the README](../README.md) · [Configuration](configuration.md) · [Archiving](archiving.md)
+
+## Check a preset or search for one goal
+
+Use the [Web UI](web-ui.md#check-one-goal) or pick **one** of these searches. Replace the paths with your files. Each search needs its own output folder.
+
+```powershell
+archivebench --json scenes "D:\Project\Originals" --count 3 --thumbnails
+archivebench bench "D:\Project\Originals" --output runs/check --goal check --preset preset.json --floor 93
+archivebench bench "D:\Project\Originals" --output runs/small --goal smallest --floor 93.5 --purpose keep
+archivebench --json bench "D:\Project\Originals" --output runs/fast --goal fastest --floor 93 --max-gib-hour 12 --budget 30
+```
+
+| Goal | How to read the result |
+| --- | --- |
+| `check` | The first attempt uses the saved encoder, effort, quality and format across the tuning scenes. If it misses the floor, compare the failing scenes with the proposed setting. A pass at a different quality applies only to that alternative. Save it separately. |
+| `smallest` | Compares total tuning video bytes. Encode time breaks ties. |
+| `fastest` | Compares measured tuning encode time. Video bytes break ties. |
+
+`--preset` alone selects `check`. For either other goal it fixes the encoder, effort and format and supplies the first quality. Omit encoder, effort and lane flags with a preset. Without one, choose one format (default `match-source`) and optionally repeat `--encoder` or `--effort`. Use the four-goal pack to compare formats.
+
+Each goal defaults to Thorough, full-frame VMAF, a 45-minute allowance and up to three suggested scenes. The CLI uses five seconds per scene unless you set `--sample-seconds`. The floor defaults to 93 (75 to 99 in half steps). An optional positive GiB/hour limit applies to the combined tuning video. Allow extra space for retained streams and container overhead. Use `--purpose keep`, `edit` or `client` to try a [compatible local preference](web-ui.md#manage-local-preferences) first.
+
+The search varies one integer quality control per encoder and effort. The same number can mean different things across encoders. Some encoders offer only Balanced. Check unsupported efforts, failed hardware probes and skipped formats separately. The model cannot tune custom FFmpeg flags, choose a different format or predict how the footage will grade.
+
+The search tries up to seven quality settings per encoder and effort. After a clear miss it can skip the remaining scenes for that setting. For equal-length sections of one source, Smallest can also stop when the partial bytes already equal or exceed the best total. Read the result as the best passing choice found within the search. The runner freezes that choice before fresh checks. A failed fresh check cannot select a replacement.
+
+When the first setting comfortably exceeds the floor, Smallest can try a more compressed setting several steps away. A curve fitted to scores on one scene can suggest the next quality control. Only measured scores count. A prediction near the target never rounds a miss up to a pass.
+
+For Smallest or Fastest, [Bayesian search](optimization.md#choose-the-next-test) can weigh the likely improvement against the time to measure it. For an existing run, [compare the measured tradeoffs](optimization.md#set-your-limits) without another search.
+
+### Reuse a starting setting
+
+With `--search bayesian`, the CLI accepts `--prior-run RUN` or a path to its `results.json`. Use a single-format progressive run with complete, full-frame tuning measurements for an available encoder and effort. Match the recording modes, output pixel format and resolution policy, purpose (including omitted), hardware and tools. If the run is incompatible, omit the flag and start in a new folder.
+
+ArchiveBench chooses the prior setting with the smallest shortfall from the new floor, then the lowest cost for the new goal. It can estimate a starting quality from that encoder's tuning curve. The new plan stores the controls and a scope fingerprint. Old holdout scores and approvals do not carry over. A prior run takes precedence over slider history and cannot accompany `--preset`.
+
+The separate progressive cache indexes measurements by reference content, output properties, encoder controls, tools and environment. Reusing a score requires the same frame interval and a compatible scorer. Otherwise ArchiveBench can reuse the hash-checked encode and score it again. A new output folder can still use the cache. Cache entries can contain local paths. Keep them private along with run files. The default cache lives in `%LOCALAPPDATA%\ArchiveBench\measurements` or `~/.cache/ArchiveBench/measurements` without `LOCALAPPDATA`. Set `ARCHIVEBENCH_CACHE_DIR` to change it.
+
+During preparation, `bench` hashes each lossless tuning or fresh reference once and uses that SHA-256 for the trial lookup. On reuse it reads the reference again and checks the saved hash, even if the file size is unchanged. Keep the original run intact if verification fails.
+
+If ArchiveBench says that Rec.709 reference handling changed, choose a new output folder. When the container declares Rec.709 primaries, transfer and matrix but decoded frames lack those tags, older lossless references could contain converted pixels or the wrong range label. ArchiveBench now preserves the decoded samples when it labels those references and excludes older measurements for that color declaration from cache reuse. A matching hash alone cannot detect a conversion that happened while creating the file. Older runs remain readable in `optimize`, `pack` and `--prior-run`. Repeat an affected comparison before relying on its scores.
+
+For that declaration, H.264 and HEVC outputs carry the matrix and declared full or limited range in their video headers. This handling does not cover other codecs or incomplete color tags. If a color check fails, keep the original. A passing metadata check alone cannot establish the appearance of a grade or a log recording. Check a representative section in your editor before committing to a preset.
+
+### Check scene coverage
+
+`scenes` groups clips by recording mode, including camera model when available. It samples across groups before taking more clips from a group. Check `group`, `reason`, `selection_method`, `observations`, `untested_groups` and `untested_sources`. Counts describe the suggestions. Check the actual selected sections again after changing them.
+
+At up to six positions per selected clip, two small grayscale frames give clues about brightness, detail, motion and variation in shadows. Texture and motion can look like noise. If frames are unavailable, suggestions use packet volume or even spacing. Inspect the thumbnails for low light, noise, action and fine detail. Use the UI to pick scenes or `setup` for exact intervals. Leave room for non-overlapping fresh sections.
+
+Single-goal suggestions leave an interval at the end of each source when possible. The fresh check needs twice the length of that source's longest tuning scene, up to 60 seconds. For example, a five-second scene needs another ten seconds clear of all tuning scenes. If there is no room, the search stops before encoding. Choose shorter scenes or longer clips. In the Web UI, refresh the suggestions after choosing a goal.
+
+### Read a result before saving
+
+In `results.json` compare `discovery.attempts` with the tuning `winner`, `weakest` section and `fresh_scores` when available. The nearest tested quality may have fewer measurements. Check the status and both coverage counts before you export.
+
+**Validated** requires one matching score per required tuning and fresh section for the same format, encoder, effort and quality. Missing, duplicate or mismatched evidence cannot pass. A fresh score of 93.5 can support 93 but fails 95, even if the average exceeds 95. A measured starting point or provisional choice still needs fresh evidence. Report incomplete checks and failures separately. No result means no recommendation.
+
+```powershell
+archivebench pack runs/check/results.json --save "D:\Archive Presets"
+archivebench pack runs/scout/results.json --quality-floor 94
+archivebench calibrate apply runs/scout/results.json --floor 94
+```
+
+The first command saves the frozen choice only if it passed fresh checks. A workspace record also skips saving an unqualified goal. The second previews a different floor for an existing Scout pack. The third updates that pack and its report. Balanced, Smallest and Fastest use the personal floor. Quality priority can aim higher. Smallest can disappear if nothing qualifies.
+
+`pack --save` reuses an identical preset file. If the name holds different content, it tries numbered names such as `-2.json`. Check `saved[].path` and `warnings` before creating a job. `requested_path` shows a name conflict. A missing slot or variant can leave `saved` empty. Use `--overwrite` only to replace existing files deliberately.
+
+For a single goal, `calibrate apply` and point refinement are unavailable. A stricter `optimize --quality-floor` can reject the frozen choice. A lower floor cannot rescue it. Start a new search to tune for a different floor.
+
+### Resume and read the clock
+
+Repeat the same `bench` command and output path with an authorized `--budget` in minutes. Each invocation gets a new allowance. Keep the single-goal inputs unchanged. A frozen choice stays fixed on restart. Use a new folder for a changed search. Fast scoring, point refinement and shallower depths apply only to the broader comparison.
+
+Check `discovery.search_complete` separately from the score. A setting can pass fresh validation even if the time allowance cut the comparison short. Read `discovery.stops` when present. An untested quality control differs from an unmeasured section of an attempted setting. If `frozen` is true, resuming checks the same choice. To compare the remaining settings, start a new search in another output folder. ArchiveBench can reuse matching verified measurements.
+
+For a pack, upgrade from Scout to Quick, Standard and Thorough in the same folder. Keep the original samples. Quick adds target predictions, Standard adds eligible effort profiles and Thorough reserves 30% of the remaining time for fresh checks. Allow time for preparation, scoring, the pack and report. Check `budget_overrun_seconds` and unfinished work.
+
+Before resuming or measuring another point in a pack, ArchiveBench checks the recorded source fingerprints, machine and toolchain. Use a new output folder if they changed. You can still explore the saved measurements without encoding.
+
+The [JSON](terminal-workflow.md#read-command-results) upgrade suggestion in `next_commands` carries forward the lanes, encoders, effort and scene options, scoring mode and any explicit budget. Review these before upgrading. For example, `--effort balanced` limits Standard to that effort. Earlier formats can remain in the results even when only selected formats receive new tests. Use a new folder to change the output policy of a named format.
+
+In the same folder, a shallower run keeps the finest frame interval already measured. For example, adding an encoder in Quick after Standard still scores every second frame. The time budget stays the same. In a new folder, ArchiveBench can reuse a verified encode from another run and rescore it at the requested interval.
+
+Restarting or stopping early keeps earlier fresh checks, including failures. ArchiveBench chooses the next candidates from tuning scenes alone. A superseded candidate keeps its history and cannot qualify on an earlier pass. If an attempted recheck times out, it stays incomplete until it succeeds. Use a new folder if new tuning scenes would overlap the saved fresh section or change its interval.
+
+```powershell
+archivebench bench "D:\Project\clip.mov" --output runs/scout --depth quick --budget 10
+archivebench bench "D:\Project\clip.mov" --output runs/scout --depth thorough --budget 45
+```
+
+Use `session_seconds` for this invocation. In `session_timing`, read `phase_seconds` and `trial_counts` alongside the elapsed times to first score, pack and qualified pack. A missing qualification time means no qualified slot at pack creation. Counts distinguish new encodes (`miss`), previous trials (`resume`), shared cache hits (`cache`) and rescoring (`upgrade-rescore`). Trial `encode_seconds` and `scoring_seconds` can come from earlier measurements. Adding them does not give current elapsed time. Preset saving reports `save_reload_seconds` separately.
+
+When measured, `first_provisional_seconds` marks the first passing tuning choice or shortlist. The first score can arrive earlier. Read `summary.md` for the single-goal verdict and `report.html` for the underlying trials.
 
 ## Choose samples
 
@@ -53,7 +147,15 @@ The report includes matched native-size stills from up to three separated low-sc
 
 VMAF is a model score, not a percentage of original quality. SSIM provides another comparison against the reference. Review motion and detail in the saved clips at native size before accepting a setting.
 
-Scores use original-resolution VMAF, with `vmaf_4k_v0.6.1` at source widths of 3840 or more and `vmaf_v0.6.1` otherwise. Reduced-resolution candidates are upscaled against the original reference for scoring, so downscaling loss remains part of the comparison. Quick mode scores every second frame for VMAF; Thorough scores every frame. Frame counts are checked and timestamps aligned by frame index.
+Scores use original-resolution VMAF, with `vmaf_4k_v0.6.1` at source widths of 3840 or more and `vmaf_v0.6.1` otherwise. Reduced-resolution candidates are upscaled against the original reference for scoring, so downscaling loss remains part of the comparison. The scorer aligns timestamps by frame index.
+
+| Workflow | Frames used for VMAF |
+| --- | --- |
+| New progressive `bench` run | Every fourth frame in Scout and Quick, every second frame in Standard, every frame in Thorough |
+| Fixed comparison | Every frame |
+| Target-tuned `benchmark` plan | Every second frame in Quick, every frame in Thorough |
+
+Check the scoring note when reopening an upgraded progressive run. The folder can retain a finer frame interval. Fresh checks in a progressive run use every frame.
 
 Reference chroma is converted to the requested output format. Scores therefore do not measure all color-detail loss when converting original 4:2:2 footage to 4:2:0. Use named format variants within one experiment to compare format or resolution choices.
 
@@ -65,12 +167,16 @@ HDR, interlaced and variable-frame-rate sources are rejected. Supported format c
 
 ## Restart and budgets
 
-Rerun the same benchmark command to resume. Successful trials and screening outputs are hashed and reused. Source content, offsets, settings, runner/adapter code, environment and FFmpeg/ffprobe fingerprints bind the cache. Changes require a new output folder. Interrupted trials restart; completed trials remain.
+For progressive `bench` runs, see [Resume and read the clock](#resume-and-read-the-clock). For a saved `setup` plan, rerun the same `benchmark` command to resume. Successful trials and screening outputs are hashed and reused. Source content, offsets, settings, runner/adapter code, environment and FFmpeg/ffprobe fingerprints bind the cache. Changes require a new output folder. Interrupted trials restart. Completed trials remain.
 
 The time budget applies per invocation, including encoding, scoring and reference creation. Source hashing, preflight and process teardown can add wall-clock time. Repeated invocations can continue a budget-limited experiment. Screen timeouts are recorded as failures.
 
-Only one process may use a run or archive folder at a time. A `.lock` file records the process ID, and `.lock-owner` the computer. After a crash, the next command on the same computer sees that the process is gone and clears the lock itself. A lock written by an older version or by another computer sharing the folder stays: remove it only after checking that no run uses the folder.
+After an interruption, check `archivebench --json status RUN`. `checkpoint_status` and `last_updated` describe the last save. `activity` is `unknown`. Resume a progressive run with the original `bench` command and a saved plan with `benchmark`. An interrupted fixed or progressive run can retain its last saved measurements even if report generation did not finish.
+
+Only one writer may use a run or archive folder at a time. A `.lock` file records the process ID and `.lock-owner` identifies the computer. The next writer can clear a lock if it confirms that a local process has stopped. If `folder_locked` reports `running: null`, the owner is uncertain. Check every computer sharing the folder before removing a lock.
 
 ## Share a report
 
-The HTML report includes results, embedded fallback previews and bundled TanStack Charts. It opens from disk without a server or network requests. Keep the adjacent `review/` folder with it for companion playback and native stills. Review labels and images before sharing; they may reveal project names or private footage. Raw `results.json` contains local paths. Share the redacted HTML and reviewed companion assets rather than raw results when those paths should remain private.
+The HTML report includes results, embedded fallback previews and bundled charts. It opens from disk without a server or network requests. Keep the adjacent `review/` folder with it for companion playback and native stills.
+
+The report replaces configured source paths and omits source fingerprints, local optimization profiles and blind votes. It can still contain identifying labels, camera metadata, machine details, review decisions and images. Inspect the HTML and companion assets before sharing. Keep raw `results.json` and cache records private.

@@ -476,9 +476,11 @@ def test_archive_retention_and_cleanup_checks(media_source, tmp_path, mode):
 
 def test_preflight_probe_runs_the_archive_command_cut_short():
     from archivebench.archive import encode_command
+    from archivebench.core import encode_args
 
     video: dict[str, Any] = {"index": 0, "codec_type": "video", "width": 320, "height": 180}
     video |= {"pix_fmt": "yuv420p", "fps": "30/1", "disposition": {"default": 1}}
+    video.update(color_primaries="bt709", color_transfer="bt709", color_space="bt709")
     audio = {"index": 1, "codec_type": "audio", "channels": 2, "disposition": {}}
     info = {"streams": [video, audio], "format": {"tags": {}}}
     settings = {"version": 2, "encoder": "libx265", "quality": 24, "container": "mov"}
@@ -489,6 +491,80 @@ def test_preflight_probe_runs_the_archive_command_cut_short():
     at = short.index("-frames:v")
     assert short[:at] == full[:at] and short[at + 2 : -1] == full[at:-1]
     assert full[-1] == "out.mov" and "+use_metadata_tags" in full
+    sample = encode_args(
+        "ffmpeg", Path("in.mov"), 0, 1, Path("test.mkv"), "hevc_nvenc", 31, "yuv420p10le", video
+    )
+    for command in (sample, short, full):
+        assert "-colorspace" not in command
+        assert command[command.index("-bsf:v:0") + 1] == (
+            "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"
+        )
+
+
+@pytest.mark.parametrize("encoder", ["libx264", "libx265", "hevc_vaapi"])
+def test_full_range_metadata_does_not_replace_scaling_or_hardware_upload(encoder):
+    from archivebench.archive import encode_command
+    from archivebench.core import encode_args
+
+    video: dict[str, Any] = dict(
+        index=0,
+        codec_type="video",
+        width=1920,
+        height=1080,
+        fps="30/1",
+        pix_fmt="yuv420p10le",
+        color_primaries="bt709",
+        color_transfer="bt709",
+        color_space="bt709",
+        color_range="pc",
+    )
+    settings = dict(
+        version=2, encoder=encoder, quality=24, pixel_format="source", resolution="720p"
+    )
+    source, output = Path("in.mkv"), Path("out.mkv")
+    target = output_video(video, settings)
+    sample = encode_args(
+        "ffmpeg", source, 0, 10, output, encoder, 24, video["pix_fmt"], video, target
+    )
+    full = encode_command("ffmpeg", source, {"streams": [video]}, video, settings, output)
+    for command in (sample, full):
+        assert command.count("-vf") == 1
+        filters = command[command.index("-vf") + 1].split(",")
+        assert filters[:2] == ["setparams=range=pc", "scale=1280:720:flags=lanczos"]
+        if encoder == "hevc_vaapi":
+            assert filters[2:] == ["format=p010le", "hwupload"]
+        assert "video_full_range_flag=1" in command[command.index("-bsf:v:0") + 1]
+
+
+def test_no_invented_color_tags():
+    from archivebench.core import color_args
+
+    video = dict(
+        color_range="pc", color_transfer="bt709", color_primaries="bt709", color_space="bt709"
+    )
+    assert "-bsf:v:0" not in color_args(video, "av1")
+    assert "-bsf:v:0" not in color_args(video)
+    for codec in ("hevc", "h264"):
+        for declared, flag in (("pc", 1), ("tv", 0), ("unknown", None)):
+            args = color_args({**video, "color_range": declared}, codec)
+            assert "-color_range" not in args
+            bsf = args[args.index("-bsf:v:0") + 1]
+            if flag is None:
+                assert "video_full_range_flag" not in bsf
+            else:
+                assert bsf.endswith(f":video_full_range_flag={flag}")
+    assert color_args(video, "ffv1") == [
+        "-vf",
+        "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=pc",
+        "-color_range",
+        "pc",
+    ]
+    unknown = color_args({**video, "color_range": "unknown"}, "ffv1")
+    assert "-color_range" not in unknown and "range=" not in unknown[1]
+    for field in ("color_transfer", "color_primaries", "color_space"):
+        for value in (None, "unknown", "unspecified", "bt470bg"):
+            assert "-bsf:v:0" not in color_args({**video, field: value}, "hevc")
+            assert "-vf" not in color_args({**video, field: value}, "ffv1")
 
 
 def test_odd_sizes_and_nvenc_limits_give_actionable_reasons():

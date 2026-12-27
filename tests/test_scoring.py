@@ -105,7 +105,7 @@ def test_analyze_pareto_frontier_identifies_knee_and_marginals():
     assert analysis["knee"]["quality"] == 32
     assert analysis["frontier"][1]["delta_vmaf"] == 10.0
     assert analysis["frontier"][1]["delta_size_pct"] == 100.0
-    assert "Sweet spot:" in analysis["summary"]
+    assert "Measured tuning storage bend" in analysis["summary"]
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")

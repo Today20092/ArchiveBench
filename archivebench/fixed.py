@@ -16,27 +16,12 @@ from .encoders import SPECS
 from .experiments import experiment_plan, fixed_settings
 from .formats import format_variants, output_video
 from .hardware import availability, inventory
+from .optimization import nondominated
 
 
 def frontier(rows: list[dict[str, Any]]) -> set[tuple[str, str, int]]:
     """Only compare settings on the same scene and format."""
-    return {
-        (row["variant"], row["encoder"], row["quality"])
-        for row in rows
-        if not any(
-            other["variant"] == row["variant"]
-            and other["sample"] == row["sample"]
-            and other["bytes"] <= row["bytes"]
-            and other["encode_seconds"] <= row["encode_seconds"]
-            and other["vmaf"] >= row["vmaf"]
-            and (
-                other["bytes"] < row["bytes"]
-                or other["encode_seconds"] < row["encode_seconds"]
-                or other["vmaf"] > row["vmaf"]
-            )
-            for other in rows
-        )
-    }
+    return {(row["variant"], row["encoder"], row["quality"]) for row in nondominated(rows)}
 
 
 def work_items(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -183,6 +168,8 @@ def benchmark_fixed(config: dict[str, Any], output: Path) -> dict[str, Any]:
                 if result["identity"] not in (None, identity):
                     raise ValueError("Source/toolchain changed; use a new output folder")
                 result.update(identity=identity, tools=versions, environment=environment)
+                if aliases := core.source_aliases(sources):
+                    result["source_aliases"] = aliases
                 for trial in result["trials"]:
                     if (
                         not Path(trial["output"]).is_file()
@@ -480,10 +467,15 @@ def benchmark_fixed(config: dict[str, Any], output: Path) -> dict[str, Any]:
             result["budget_overrun_seconds"] = max(0, result["session_seconds"] - budget)
             core.save(result_path, result)
             return result
-        except (ValueError, RuntimeError, OSError, KeyboardInterrupt) as error:
+        except (Exception, KeyboardInterrupt) as error:
             result["status"] = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
             progress["error"] = str(error)
-            # A failed identity check must never rewrite prior canonical evidence.
+            # Only update the last saved checkpoint. A failed identity check must
+            # never rewrite a previous run or publish half-finished measurements.
+            if can_save and result_path.is_file():
+                checkpoint = json.loads(result_path.read_text(encoding="utf-8"))
+                checkpoint["status"] = result["status"]
+                core.save(result_path, checkpoint)
             core.save(output / "progress.json", {**progress, "status": result["status"]})
             raise
         finally:

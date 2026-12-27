@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="#install"><b>Install</b></a> · <a href="#quick-start">Quick start</a> · <a href="docs/web-ui.md">Web UI guide</a> · <a href="docs/release-notes.md">Release notes</a> · <a href="https://github.com/Today20092/ArchiveBench/issues">Support</a> · <a href="#development">Build from source</a>
+  <a href="#install"><b>Install</b></a> · <a href="#quick-start">Quick start</a> · <a href="docs/optimization.md">Choose a setting</a> · <a href="docs/web-ui.md">Web UI guide</a> · <a href="docs/roadmap.md">Roadmap</a> · <a href="docs/release-notes.md">Release notes</a> · <a href="https://github.com/Today20092/ArchiveBench/issues">Support</a> · <a href="#development">Build from source</a>
 </p>
 
 <picture>
@@ -30,7 +30,7 @@
 Camera footage is large. Compressing it again saves space, but every encoder and quality setting gives a different mix of picture quality, file size and encoding time. The best mix depends on your camera and your computer. ArchiveBench measures it on your own clips.
 
 - **Tests your hardware.** It finds which CPU and GPU encoders (H.264, H.265, AV1, VP9) can handle your clip's color format and bit depth.
-- **Gives you four presets.** You get one each for best quality, everyday use, smallest files and fastest encoding, when a tested setting reaches that goal.
+- **Compares up to four presets.** Compare quality, everyday use, size and speed. Or [check a saved preset or search for one goal](docs/benchmark.md#check-a-preset-or-search-for-one-goal).
 - **Lets your eyes decide.** Slide between moving clips of your own footage, from the original down to the smallest file, and stop at the smallest one you are okay with. ArchiveBench saves that setting as a preset.
 - **Warns you early.** It flags 10-bit files that free DaVinci Resolve may not open, slow hard disks, low disk space, timecode, extra audio tracks and laptop heat.
 - **Makes verified copies.** Archive jobs encode a project folder, check every output and resume after an interruption.
@@ -71,22 +71,23 @@ archivebench ui
 This opens a page in your browser that runs on your own computer. No footage is uploaded.
 
 1. **Choose footage.** Pick a clip you would normally archive. Motion, fine detail and dark scenes make the best test.
-2. **Run a Scout.** It takes about three minutes and tests two settings for each encoder on a five-second section.
-3. **Review the presets.** Compare the charts and stills, choose with your eyes on the slider, then save the presets you want.
+2. **Run a Scout.** Start with a three-minute allowance for two settings per encoder on a five-second section. If you already have a preset, choose **Check on footage** in the Preset Library instead.
+3. **Choose a setting.** Open [Find your balance](docs/web-ui.md#find-your-balance) to see what another 30 seconds buys you. Try the slider or a [blind A/B test](docs/web-ui.md#compare-two-encodes-blind), then save your choice.
 4. **Archive a project.** Open **Archive & Cleanup**, choose a folder and a saved preset, and run the preflight before you encode.
 
-Do steps 1 to 3 once for each camera or type of footage. After that, reuse the presets. The [Web UI guide](docs/web-ui.md) covers every screen.
+Scout gives you starting settings. For a validated choice, check that the same setting passed your target on every tuning and fresh section. Check new recording modes separately. See the [Web UI guide](docs/web-ui.md).
 
 ### From the command line
 
-Every step also works in a terminal. Add `--json` for output that scripts and agents can read.
+Add [`--json`](docs/terminal-workflow.md#read-command-results) before or after the command for scripts and agents. The [terminal workflow](docs/terminal-workflow.md) covers review and export. Blind voting needs the Web UI.
 
 ```powershell
-# Find presets, then save them
+# Compare measured settings, then save the pack
 archivebench bench "D:\Project\clip.mov" --output runs/scout --depth scout
-archivebench pack runs/scout/results.json --save "D:\Archive Presets"
+archivebench optimize runs/scout --priority time --tolerance 0.5
+archivebench --json pack runs/scout/results.json --save "D:\Archive Presets"
 
-# Archive a project with one of them
+# Check warnings and use the chosen preset's path from saved
 archivebench job create "D:\Project\archive-job.json" `
   --source "D:\Project\Originals" `
   --output "D:\Project\Archived" `
@@ -110,7 +111,9 @@ Testing every setting would take hours. ArchiveBench starts small and adds tests
 | **Standard** | about 20 min | Faster and more compact encoder modes, on up to three scenes. |
 | **Thorough** | about 45 min | Full scoring, plus a check on footage the earlier tests did not use. |
 
-Run a deeper level in the same folder and it reuses the finished encodes. The times are default limits, so slow hardware may finish fewer tests.
+Upgrade in the same folder to reuse finished encodes. These times are default allowances per run. The CLI starts with one scene for a pack. Use `--scenes 3` to request more.
+
+For a single size or speed goal, [Bayesian search](docs/optimization.md#choose-the-next-test) can estimate which setting is worth testing next. It can take more tests. Compare [measured wait times](docs/roadmap.md#time-to-a-saved-preset-on-windows) and [simulated search accuracy](docs/roadmap.md#compare-search-accuracy) before setting an early stop. After a Fastest run, check [how much footage would repay the extra testing](docs/optimization.md#did-the-extra-testing-pay-off).
 
 Quality is measured with [VMAF](https://github.com/Netflix/vmaf), a model that predicts how viewers rate a picture. It is not a percentage of the original quality, and it does not show whether footage will grade well. Read the [method and limits](docs/benchmark.md) before you rely on a score.
 
@@ -133,7 +136,8 @@ Keep the `review/` folder beside the report for stills and playback. Before you 
 
 Start from a preset you measured, or from a built-in starter (`archivebench preset list`). Starter labels describe intent, not measured quality.
 
-- **Preflight.** `job inspect` shows how many files and gigabytes it will encode or keep, and why.
+- **Preflight.** `job inspect` [estimates project space](docs/archiving.md#plan-project-space) including retained streams and files you keep.
+- **Recovery.** [Export an inventory](docs/archiving.md#check-a-moved-archive), check a moved archive without the source drive and relink a copy of the editing project.
 - **Resume.** Run the same `job run` command again. Verified files are skipped, and an interrupted file starts again.
 - **Files that don't fit.** A file that cannot be preserved, or would not get smaller, keeps its original.
 - **Send to.** In Windows Explorer, right-click footage and choose **Send to > Archive footage**. See [Windows Send to](docs/windows-send-to.md).
