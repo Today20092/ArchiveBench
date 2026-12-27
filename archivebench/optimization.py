@@ -183,11 +183,12 @@ def matched_scoring(
     if not groups:
         return [], "No complete setting has consistent VMAF scoring across tuning sections."
     # One rescored anchor can otherwise displace the rest of an interrupted upgrade.
-    # Never use quality, the holdout outcome or a sparse group to supersede full scores.
+    # Once the fresh plan is frozen, a sparse group cannot supersede its full scores.
     partial = (
-        config.get("depth") == "standard"
+        config.get("depth") in ("standard", "thorough")
+        and not config.get("validation_samples")
         and status in ("running", "interrupted", "budget_exhausted", "failed")
-        and all(step > 1 for step, _ in groups)
+        and (config.get("depth") == "thorough" or all(step > 1 for step, _ in groups))
     )
     if partial:
         selected = min(groups, key=lambda key: (-len(groups[key]), key[0], key[1]))

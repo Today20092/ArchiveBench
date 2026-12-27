@@ -286,6 +286,7 @@ def _lookup_cache(
     subsample: int,
     include_ssim: bool,
 ) -> dict[str, Any] | None:
+    """Prefer exact scores. Other scoring passes can supply the encoded file only."""
     bucket = cache_dir / base_key[:2]
     if not bucket.is_dir():
         return None
@@ -296,17 +297,24 @@ def _lookup_cache(
             continue
         cached_sub = int(match.group(1))
         cached_ssim = bool(int(match.group(2)))
-        if cached_sub <= subsample and (cached_ssim or not include_ssim):
-            try:
-                entry = json.loads(path.read_text(encoding="utf-8"))
-                if entry.get("base_key") == base_key:
-                    matches.append((cached_sub, int(not cached_ssim), entry))
-            except OSError, ValueError, KeyError, TypeError:
-                continue
-    if not matches:
-        return None
-    matches.sort(key=lambda item: (item[0] != subsample, item[0], item[1]))
-    return matches[0][2]
+        try:
+            entry = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                isinstance(entry, dict)
+                and entry.get("base_key") == base_key
+                and entry.get("subsample") == cached_sub
+                and entry.get("include_ssim") is cached_ssim
+                and entry.get("output")
+            ):
+                exact = cached_sub == subsample and (cached_ssim or not include_ssim)
+                matches.append((int(not exact), cached_sub, entry))
+        except OSError, ValueError, KeyError, TypeError:
+            continue
+    for _, _, entry in sorted(matches, key=lambda item: item[:2]):
+        encoded = Path(entry["output"])
+        if encoded.is_file() and core.digest(encoded) == entry.get("sha256"):
+            return entry
+    return None
 
 
 def _write_cache(
@@ -695,6 +703,20 @@ def _matches_plan(
     )
 
 
+def _tuning_view(result: dict[str, Any]) -> dict[str, Any]:
+    """Select candidates without looking at current or previous fresh checks."""
+    view = {
+        **result,
+        "config": dict(result["config"]),
+        "validation_required": 0,
+        "validation_shortlist": [],
+    }
+    view["config"].pop("validation_samples", None)
+    for key in ("samples", "trials", "skipped"):
+        view[key] = [r for r in result.get(key, []) if r.get("stage") != "validation"]
+    return view
+
+
 def aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
     config = result.get("config", {})
     samples = result.get("samples", [])
@@ -715,6 +737,10 @@ def aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
     fresh_matches = (
         len(fresh) == count == val_req > 0
         and {s["id"] for s in fresh} == set(expected)
+        and not any(
+            f.get("stage") == "validation" and f.get("sample") in expected and "quality" not in f
+            for f in result.get("skipped", [])
+        )
         and required.isdisjoint(expected)
         and all(
             "start" not in expected[s["id"]] or s.get("start") == expected[s["id"]]["start"]
@@ -783,6 +809,7 @@ def aggregate_configs(result: dict[str, Any]) -> list[dict[str, Any]]:
         elif (
             not complete
             or failures
+            or any(c.get("superseded") for c in shortlisted)
             or (
                 shortlisted
                 and any(
@@ -1223,11 +1250,14 @@ def _refresh_validation(result: dict[str, Any]) -> None:
             candidate["target_statuses"][str(min(targets))] if targets else "incomplete"
         )
         candidate["validation_coverage"] = row["validation_coverage"] if row else 0
-    passed = sum(c["evidence_status"] == "validated" for c in shortlist)
-    incomplete = sum(c["evidence_status"] == "incomplete" for c in shortlist)
+    current = [c for c in shortlist if not c.get("superseded")]
+    passed = sum(c["evidence_status"] == "validated" for c in current)
+    incomplete = sum(c["evidence_status"] == "incomplete" for c in current)
     result["validation_status"] = (
-        f"{passed} validated, {incomplete} incomplete, {len(shortlist) - passed - incomplete} failed"
+        f"{passed} validated, {incomplete} incomplete, {len(current) - passed - incomplete} failed"
     )
+    if len(current) < len(shortlist):
+        result["validation_status"] += f", {len(shortlist) - len(current)} superseded"
 
 
 def saved_floor(result: dict[str, Any]) -> float | None:
@@ -1355,21 +1385,63 @@ def _measure_trial(
         None,
     )
     if existing is not None:
-        existing_sub = int(existing.get("subsample", 1))
-        existing_ssim = existing.get("ssim") is not None
-        has_vmaf = _scored(existing)
-        if (
-            Path(existing["output"]).is_file()
-            and core.digest(Path(existing["output"])) == existing["sha256"]
-        ):
-            if (
-                (has_vmaf or scoring_mode == "fast")
-                and existing_sub <= subsample
-                and (existing_ssim or not include_ssim)
-            ):
-                emit({"type": "trial", "trial": existing, "cache_hit": "resume"})
-                return existing
-            # Reuse verified encode, only re-score at higher precision!
+        local = Path(existing["output"])
+        if not local.is_file() or core.digest(local) != existing["sha256"]:
+            result["trials"].remove(existing)
+            existing = None
+
+    # 2. Recover verified bytes from another folder before deciding whether to score.
+    from_cache = existing is None
+    if from_cache:
+        cached = _lookup_cache(cache_dir, base_key, subsample, include_ssim)
+        if cached is not None:
+            cached_out = Path(cached["output"])
+            if cached_out.resolve() != encoded.resolve():
+                shutil.copy2(cached_out, encoded)
+            existing = {
+                "id": trial_id,
+                "sample": sample_id,
+                "variant": variant["id"],
+                "variant_label": variant["label"],
+                "encoder": encoder,
+                "effort": effort,
+                "quality": quality,
+                "stage": stage,
+                "pixel_format": target["pix_fmt"],
+                "width": target["width"],
+                "height": target["height"],
+                "resolution": variant["resolution"],
+                "output": str(encoded),
+                "sha256": cached["sha256"],
+                "bytes": cached["bytes"],
+                "encode_seconds": cached["encode_seconds"],
+                "timings": cached.get("timings", [cached["encode_seconds"]]),
+                "preparation_seconds": 0.0,
+                "scoring_seconds": cached.get("scoring_seconds", 0.0),
+                "subsample": cached["subsample"],
+                "preview": cached.get("preview", ""),
+                "cache_hit": "cache",
+                "scoring_backend": vmaf_backend(cached),
+                "vmaf": cached["vmaf"],
+                "vmaf_p5": cached["vmaf_p5"],
+                "ssim": cached.get("ssim"),
+                "vmaf_frames": cached.get("vmaf_frames", []),
+            }
+            existing["work_seconds"] = 0.0
+
+    if existing is not None:
+        hit = "cache" if from_cache else "resume"
+        backend = vmaf_backend(existing)
+        compatible = (
+            _scored(existing)
+            and backend in ("libvmaf", "libvmaf_cuda")
+            and (backend == "libvmaf" or scoring_mode != "vmaf")
+            and (not include_ssim or existing.get("ssim") is not None)
+        )
+        screened = scoring_mode == "fast" and existing.get("xpsnr_y") is not None
+        if existing.get("subsample") != subsample or not (compatible or screened):
+            # A score at another cadence cannot compete with fresh scores. Defer
+            # publishing a cross-run trial until its replacement score succeeds.
             emit(
                 {
                     "type": "progress",
@@ -1396,12 +1468,13 @@ def _measure_trial(
                 scoring_backend="auto" if scoring_mode != "vmaf" else "libvmaf",
             )
             scoring_seconds = time.monotonic() - scoring_start
+            hit = "upgrade-rescore"
             existing.update(
                 **measured,
                 subsample=subsample,
                 scoring_seconds=scoring_seconds,
                 reused_encode=True,
-                cache_hit="upgrade-rescore",
+                cache_hit=hit,
             )
             _write_cache(
                 cache_dir,
@@ -1419,56 +1492,10 @@ def _measure_trial(
                     **measured,
                 },
             )
-            emit({"type": "trial", "trial": existing, "cache_hit": "upgrade-rescore"})
-            return existing
-
-        # Never leave an invalidated encode alongside its replacement.
-        result["trials"].remove(existing)
-
-    # 2. Check cross-run content-addressed cache.
-    cached = _lookup_cache(cache_dir, base_key, subsample, include_ssim)
-    if cached is not None:
-        cached_out = Path(cached["output"]) if cached.get("output") else None
-        if (
-            cached_out is not None
-            and cached_out.is_file()
-            and core.digest(cached_out) == cached["sha256"]
-        ):
-            if cached_out.resolve() != encoded.resolve():
-                shutil.copy2(cached_out, encoded)
-            trial = {
-                "id": trial_id,
-                "sample": sample_id,
-                "variant": variant["id"],
-                "variant_label": variant["label"],
-                "encoder": encoder,
-                "effort": effort,
-                "quality": quality,
-                "stage": stage,
-                "pixel_format": target["pix_fmt"],
-                "width": target["width"],
-                "height": target["height"],
-                "resolution": variant["resolution"],
-                "output": str(encoded),
-                "sha256": cached["sha256"],
-                "bytes": cached["bytes"],
-                "encode_seconds": cached["encode_seconds"],
-                "timings": cached.get("timings", [cached["encode_seconds"]]),
-                "preparation_seconds": 0.0,
-                "scoring_seconds": cached.get("scoring_seconds", 0.0),
-                "subsample": cached.get("subsample", subsample),
-                "preview": cached.get("preview", ""),
-                "cache_hit": "cache",
-                "scoring_backend": vmaf_backend(cached),
-                "vmaf": cached["vmaf"],
-                "vmaf_p5": cached["vmaf_p5"],
-                "ssim": cached.get("ssim"),
-                "vmaf_frames": cached.get("vmaf_frames", []),
-            }
-            trial["work_seconds"] = 0.0
-            result["trials"].append(trial)
-            emit({"type": "trial", "trial": trial, "cache_hit": "cache"})
-            return trial
+        if from_cache:
+            result["trials"].append(existing)
+        emit({"type": "trial", "trial": existing, "cache_hit": hit})
+        return existing
 
     # 3. Fresh encode + validate + score.
     tick = time.monotonic()
@@ -1617,10 +1644,7 @@ def prior_suggestion(path: Path, config: dict[str, Any]) -> dict[str, Any]:
     try:
         if prior["strategy"] != "progressive" or len(prior["config"]["variants"]) != 1:
             raise ValueError("Use a single-format progressive --prior-run")
-        for key in ("samples", "trials", "skipped"):
-            prior[key] = [r for r in prior[key] if r.get("stage", "tuning") == "tuning"]
-        prior["validation_shortlist"] = []
-        prior["config"].pop("validation_samples", None)
+        prior = _tuning_view(prior)
         scope = _prior_scope(prior)
         rows = [
             r
@@ -1770,6 +1794,8 @@ def run_progressive(
             "predict_targets": list(config.get("predict_targets", depth["predict_targets"])),
             "target_vmafs": list(config.get("predict_targets", depth["predict_targets"])) or [93.0],
         }
+        # A fresh plan belongs to the saved evidence in this folder only.
+        normalized_config.pop("validation_samples", None)
         for effort in normalized_config["efforts"]:
             if effort not in EFFORTS:
                 raise ValueError(f"Unsupported effort profile: {effort}")
@@ -1883,6 +1909,36 @@ def run_progressive(
                     for s in existing_result["samples"]
                 )
             }
+            if old_plan := previous.get("validation_samples"):
+                if any(
+                    Path(section["path"]).resolve() == Path(sample["path"]).resolve()
+                    and section["start"] < sample["start"] + sample["seconds"]
+                    and section["start"] + section["seconds"] > sample["start"]
+                    for section in old_plan
+                    for sample in sources_cfg
+                ):
+                    raise ValueError(
+                        "Tuning would overlap a previous fresh check. Use a new output folder."
+                    )
+                normalized_config["validation_samples"] = old_plan
+                # New sources still need a fresh section, even on a shallower rerun.
+                existing_result["validation_required"] = max(
+                    int(existing_result.get("validation_required", 0)),
+                    len({Path(s["path"]).resolve() for s in sources_cfg}),
+                )
+            # Keep the finest measured cadence when a shallower pass adds an encoder.
+            # Leave its budget and candidate list alone.
+            for t in existing_result.get("trials", []):
+                step = t.get("subsample")
+                if (
+                    t.get("stage", "tuning") == "tuning"
+                    and _scored(t)
+                    and type(step) is int
+                    and step in (1, 2)
+                    and step < normalized_config["subsample"]
+                ):
+                    normalized_config.update(subsample=step, include_ssim=True, count_frames=step == 1)
+                    use_fast_prescreen = False
             result = existing_result
             result["config"] = normalized_config
             result["status"] = "running"
@@ -1991,23 +2047,25 @@ def run_progressive(
                     for path in paths
                 }
                 proposals = validation_sections(sources_cfg, durations)
+                saved_plan = normalized_config.get("validation_samples", [])
+                if proposals[: len(saved_plan)] != saved_plan:
+                    raise ValueError(
+                        "The fresh sections changed. Use a new output folder to keep the old checks."
+                    )
                 if config.get("goal") and any("unavailable" in p for p in proposals):
                     raise ValueError(
                         "Insufficient non-overlapping footage for fresh checks. "
                         "Use shorter tuning scenes or a longer clip for each source."
                     )
 
-            # Repeat the shortlist decision after tuning. Verified holdouts can return via the reference-keyed cache.
-            normalized_config.pop("validation_samples", None)
-            for field in ("trials", "samples", "skipped"):
-                result[field] = [r for r in result[field] if r.get("stage") != "validation"]
-            result["validation_shortlist"] = []
-            result["validation_required"] = 0
-            result["validation_status"] = (
-                "incomplete"
-                if depth["validate_holdouts"]
-                else "not requested; measured starting points"
-            )
+            # Keep previous checks in every checkpoint, including cancellations before
+            # the next validation phase. Selection below gets a tuning-only view.
+            result.setdefault("validation_shortlist", [])
+            result.setdefault("validation_required", 0)
+            if result["validation_shortlist"]:
+                _refresh_validation(result)
+            elif depth["validate_holdouts"]:
+                result["validation_status"] = "incomplete"
             result["preset_pack"] = {"quality_floor": saved_floor(result)}
             result.pop("pareto_analysis", None)
             publish("initialization")
@@ -2080,9 +2138,9 @@ def run_progressive(
                 if r.get("status") == "unsupported"
             }
 
-            subsample = int(depth["subsample"])
-            include_ssim = bool(depth["include_ssim"])
-            count_frames = bool(depth["count_frames"])
+            subsample = int(normalized_config["subsample"])
+            include_ssim = bool(normalized_config["include_ssim"])
+            count_frames = bool(normalized_config["count_frames"])
             active_sample_ids = list(contexts.keys())
             first_sample = active_sample_ids[0] if active_sample_ids else None
             blocked: set[tuple[str, str]] = set(unsupported_pairs)
@@ -2381,7 +2439,7 @@ def run_progressive(
                     if stopped() or time.monotonic() >= work_end:
                         break
                     variant = next((v for v in variants if v["id"] == variant_id), None)
-                    if variant is None:
+                    if variant is None or encoder not in encoders:
                         continue
                     allowed = available_efforts(encoder)
                     for effort in extra_efforts:
@@ -2442,7 +2500,7 @@ def run_progressive(
                         if stopped() or time.monotonic() >= work_end:
                             break
                         variant = next((v for v in variants if v["id"] == variant_id), None)
-                        if variant is not None:
+                        if variant is not None and encoder in encoders:
                             attempt_trial(sample_id, variant, encoder, effort, quality)
 
             # Upgrades can retain an earlier target prediction that is no longer probed.
@@ -2462,11 +2520,12 @@ def run_progressive(
                     # Old sparse scores may nominate an encode for rescoring. The
                     # public pack only compares settings with matched scoring.
                     groups: dict[str, list[dict[str, Any]]] = {}
-                    for row in aggregate_configs(result):
+                    tuning_view = _tuning_view(result)
+                    for row in aggregate_configs(tuning_view):
                         groups.setdefault(row["variant"], []).append(row)
                     screening = {
                         lane: _select_pack_slots(
-                            result, rows, quality_floor=saved_floor(result), screening=True
+                            tuning_view, rows, quality_floor=saved_floor(result), screening=True
                         )
                         for lane, rows in groups.items()
                     }
@@ -2478,7 +2537,7 @@ def run_progressive(
                     attempted.update(needed)
                     for lane, enc, effort, q in sorted(needed):
                         chosen_lane = next((v for v in variants if v["id"] == lane), None)
-                        if chosen_lane is not None:
+                        if chosen_lane is not None and enc in encoders:
                             for sid in active_sample_ids:
                                 if ((lane, enc, effort, q), sid) in sparse_trials:
                                     attempt_trial(sid, chosen_lane, enc, effort, q)
@@ -2504,6 +2563,22 @@ def run_progressive(
                     )
                     result["validation_required"] = 0
                 else:
+                    # Freeze the candidates from tuning scores alone. A previous
+                    # fresh failure must never send the search to a different setting.
+                    selection = _tuning_view(result)
+                    selection["status"] = "selecting"
+                    active_lanes = {v["id"] for v in variants}
+                    selection["trials"] = [
+                        t
+                        for t in selection["trials"]
+                        if t["variant"] in active_lanes
+                        and t["encoder"] in encoders
+                        and (t["variant"], t["encoder"]) not in blocked
+                    ]
+                    tentative_pack = build_preset_pack(selection, quality_floor=saved_floor(result))
+                    shortlist = _validation_candidates(tentative_pack)
+                    if shortlist:
+                        timing.setdefault("first_provisional_seconds", time.monotonic() - started)
                     result["config"]["validation_samples"] = proposals
                     result["validation_required"] = len(proposals)
                     val_refs: dict[str, tuple[Path, str, dict[str, Any], dict[str, Any]]] = {}
@@ -2553,6 +2628,15 @@ def run_progressive(
                             )
                             break
                         val_refs[vid] = (vref, vref_sha, vvideo, section)
+                        result["skipped"] = [
+                            f
+                            for f in result["skipped"]
+                            if not (
+                                f.get("stage") == "validation"
+                                and f.get("sample") == vid
+                                and "quality" not in f
+                            )
+                        ]
                         if not any(s["id"] == vid for s in result["samples"]):
                             result["samples"].append(
                                 {
@@ -2570,27 +2654,24 @@ def run_progressive(
                                     ),
                                 }
                             )
-                    # Validate top balanced/pack candidates across every holdout section.
-                    tentative_pack = build_preset_pack(result, quality_floor=saved_floor(result))
-                    active_lanes = {v["id"] for v in variants}
-                    shortlist = [
-                        c
-                        for c in _validation_candidates(tentative_pack)
-                        if c["variant"] in active_lanes
-                        and (c["variant"], c["encoder"]) not in blocked
-                    ]
-                    if shortlist:
-                        timing.setdefault("first_provisional_seconds", time.monotonic() - started)
-                    result["validation_shortlist"] = shortlist
-                    if (
-                        config.get("goal")
-                        and shortlist
-                        and val_refs
-                        and not stopped()
-                        and time.monotonic() < work_end
-                    ):
-                        result["discovery"]["frozen"] = True
+                    # Commit the new shortlist only when a check can actually start.
+                    # Retain the history for other settings and inactive lanes.
+                    if shortlist and val_refs and not stopped() and time.monotonic() < work_end:
+                        keys = {_config_key(c) for c in shortlist}
+                        retained = []
+                        for old in result["validation_shortlist"]:
+                            if _config_key(old) in keys:
+                                continue
+                            if old["variant"] in active_lanes and old["encoder"] in encoders:
+                                old["superseded"] = True
+                            retained.append(old)
+                        result["validation_shortlist"] = [*shortlist, *retained]
+                        if config.get("goal"):
+                            result["discovery"]["frozen"] = True
+                        _refresh_validation(result)
                         core.save(result_path, result)
+                    else:
+                        shortlist = []
                     for slot in shortlist:
                         variant = next((v for v in variants if v["id"] == slot["variant"]), None)
                         if variant is None:
@@ -2624,6 +2705,16 @@ def run_progressive(
                                     work_end=work_end,
                                     emit=emit,
                                 )
+                                result["skipped"] = [
+                                    f
+                                    for f in result["skipped"]
+                                    if not (
+                                        f.get("stage") == "validation"
+                                        and f.get("sample") == vid
+                                        and f.get("quality") == slot["quality"]
+                                        and _config_key(f) == _config_key(slot)
+                                    )
+                                ]
                             except (ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
                                 failure = {
                                     **slot,
@@ -2634,9 +2725,9 @@ def run_progressive(
                                 }
                                 result["skipped"].append(failure)
                                 emit({"type": "skipped", **failure})
-                    if shortlist:
-                        _refresh_validation(result)
-                    else:
+                            _refresh_validation(result)
+                            core.save(result_path, result)
+                    if not result["validation_shortlist"] and not tentative_pack["slots"]:
                         result["validation_status"] = "no tier-meeting candidates to validate"
 
                 timing["validation_seconds"] = time.monotonic() - validation_start
@@ -2660,6 +2751,12 @@ def run_progressive(
                 [t["telemetry"] for t in result["trials"] if t.get("telemetry")]
             )
             warnings: list[str] = []
+            if subsample < depth["subsample"]:
+                frequency = "every frame" if subsample == 1 else f"every {subsample} frames"
+                warnings.append(
+                    f"Scoring {frequency} to match earlier measurements in this folder. "
+                    "The requested time budget still applies."
+                )
             uncovered = max((s.get("untested_groups", 0) for s in sources_cfg), default=0)
             untested = max((s.get("untested_sources", 0) for s in sources_cfg), default=0)
             if uncovered or untested:
@@ -2708,6 +2805,7 @@ def run_progressive(
                 output_dir=output,
                 telemetry=result["telemetry"],
             )
+            _refresh_validation(result)
             result["preset_pack"] = build_preset_pack(result, quality_floor=saved_floor(result))
             result["pareto_analysis"] = result["preset_pack"].get("pareto_analysis")
             if config.get("goal"):

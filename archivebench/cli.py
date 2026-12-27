@@ -1134,16 +1134,20 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             emit(experiment_plan(config))
         elif args.command == "status":
             progress = args.output / "progress.json"
+            results_path = args.output / "results.json"
+            saved_result = None
             if progress.exists():
                 value = json.loads(progress.read_text(encoding="utf-8"))
+                if results_path.exists():
+                    saved_result = json.loads(results_path.read_text(encoding="utf-8"))
             else:
-                result = json.loads((args.output / "results.json").read_text(encoding="utf-8"))
-                progress = args.output / "results.json"
+                saved_result = json.loads(results_path.read_text(encoding="utf-8"))
+                progress = results_path
                 value = {
-                    "status": result.get("status", "unknown"),
-                    "stage": result.get("stage", "unknown"),
-                    "completed_trials": len(result.get("trials", [])),
-                    "completed_screens": len(result.get("screening", [])),
+                    "status": saved_result.get("status", "unknown"),
+                    "stage": saved_result.get("stage", "unknown"),
+                    "completed_trials": len(saved_result.get("trials", [])),
+                    "completed_screens": len(saved_result.get("screening", [])),
                     "remaining_work": "unknown; older run has no stage telemetry",
                 }
             from datetime import datetime, timezone
@@ -1154,17 +1158,27 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 value.get("updated_at")
                 or datetime.fromtimestamp(progress.stat().st_mtime, timezone.utc).isoformat()
             )
-            value["activity_note"] = "Saved checkpoint; current process activity is not observed."
-            results_path = args.output / "results.json"
-            if results_path.exists():
-                value["outcome"] = comparison_summary(
-                    json.loads(results_path.read_text(encoding="utf-8"))
+            value["activity_note"] = "Saved checkpoint. Current process activity is unknown."
+            retry = "repeat the original command with the same output folder"
+            if saved_result is not None:
+                value["outcome"] = comparison_summary(saved_result)
+                strategy = saved_result.get("strategy") or saved_result.get("config", {}).get(
+                    "strategy"
                 )
+                if strategy == "progressive":
+                    retry = (
+                        "rerun archivebench bench with the original sources and options "
+                        "and the same --output folder"
+                    )
+                else:
+                    retry = (
+                        "rerun archivebench benchmark with the same saved configuration and output folder"
+                    )
             value["next_step"] = (
                 "Open report.html if available, or regenerate it with archivebench report "
-                "on this folder's results.json. To retry unfinished work, rerun benchmark "
-                "with the same saved configuration and output folder; completed measurements "
-                "are checked before reuse. Interrupted trials restart from the beginning."
+                "on this folder's results.json. Once the process has stopped, "
+                f"{retry} to retry unfinished work. ArchiveBench checks completed measurements "
+                "before reuse. Interrupted trials restart from the beginning."
             )
             emit(value)
         elif args.command == "job":
