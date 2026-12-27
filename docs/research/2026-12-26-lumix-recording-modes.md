@@ -1,6 +1,6 @@
 # Lumix recording modes ffprobe could be matched against
 
-Sourcing half of [issue #73](https://github.com/Today20092/ArchiveBench/issues/73), checked **2026-12-26**. Covers DC-S5M2, DC-S5M2X and DC-GH7. The recognition code waits for #52 and #69.
+Sourcing half of [issue #73](https://github.com/Today20092/ArchiveBench/issues/73), checked **2026-12-26**. Covers DC-S5M2, DC-S5M2X and DC-GH7. The first recognition code is described in [recording modes](../recording-modes.md).
 
 **Status:** manufacturer documents and FFmpeg source reading only. No camera file was probed. No entry here is validated or ready to promote.
 
