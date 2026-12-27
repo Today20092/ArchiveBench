@@ -106,6 +106,8 @@ Most Linux disks keep `Clip.mov` and `clip.mov` as two files. Each can be chosen
 
 ## Plan project space
 
+Archive jobs also [learn how long each step takes](timing.md) on your own computer.
+
 Run `archivebench --json job inspect project-job.json --files`. Use `summary.project` for the project and the per-file estimates to find gaps.
 
 - **Today.** The scan counts selected originals (including those to keep), unselected video and recognized assets under the source root. Examples include project files, audio, LUTs and sidecars. It skips proxies, archive folders and hidden items. It does not find every dependency or copy these files. Check scan errors and external assets separately.

@@ -98,7 +98,7 @@ archivebench job run "D:\Project\archive-job.json" --execute
 
 For a saved test plan with your own list of settings, use `setup`, `plan` and `benchmark` in the [terminal workflow](docs/terminal-workflow.md). The [configuration reference](docs/configuration.md) lists every option.
 
-To keep facts from past runs and jobs together for each client, import them into the optional [private evidence index](docs/evidence-index.md). It stays on your computer and records nothing by itself.
+To keep facts from past runs and jobs together for each client, import them into the optional [private evidence index](docs/evidence-index.md). It stays on your computer and records nothing by itself. It keeps them until you delete them, and you can correct a wrong fact or forget one client.
 
 ## How it finds settings quickly
 
@@ -144,6 +144,22 @@ Start from a preset you measured, or from a built-in starter (`archivebench pres
 - **Check a camera mode.** `archivebench scan CLIP --identify --camera S5M2X` [lists the Lumix recording modes](docs/recording-modes.md) that could match a clip. The entries come from the manuals and are not yet checked against real files.
 - **Send to.** In Windows Explorer, right-click footage and choose **Send to > Archive footage**. See [Windows Send to](docs/windows-send-to.md).
 - **Workspace folder.** `archivebench workspace init "D:\ArchiveBench Workspace"` creates one folder for your cameras, presets, benchmarks and projects. It holds plain Markdown notes that you or an agent can read.
+
+### Check a project before you archive it
+
+These commands only read your files. They change nothing.
+
+| Question | Command |
+| --- | --- |
+| Do I already have copies of these files? | [`archivebench copies`](docs/existing-copies.md) |
+| Which files does my edit use? | [`archivebench selections`](docs/edit-selections.md) |
+| Will a smaller picture leave room to crop? | [`archivebench reframe`](docs/reframe.md) |
+| What fits in the space I have? | [`archivebench contents --fit-reserve-bytes`](docs/project-contents.md) |
+| Is it cheaper to keep originals or replace them? | [`archivebench ownership`](docs/ownership-costs.md) |
+| Which defects did the encode add? | [`archivebench defects`](docs/added-defects.md) |
+| How much does the encode differ under my LUT? | [`archivebench look`](docs/look-check.md) |
+
+After archiving, record what you saw in a clip with [`archivebench problem`](docs/problem-reports.md). Archive jobs also [learn how long each step takes](docs/timing.md) on your computer.
 
 The [archive guide](docs/archiving.md#reusable-project-jobs) covers container, timecode, camera data and audio options.
 
