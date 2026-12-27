@@ -2,6 +2,13 @@
 
 Archive verification checks hashes, video properties, frame count, boundaries, retained streams and copied payloads. A successful encode does not establish visual acceptance or editor compatibility. New folder jobs require an explicit decision tied to the current job mapping, settings and exact verified source/output hashes. Choose either actual visual and editor attestations or quality-tradeoff acceptance without inspection. Visual spot-checking, grading and editor reopening are optional. Benchmark review and preset evidence cannot supply job consent.
 
+## Relink a project copy
+
+1. [Check the restored archive and companions](archiving.md#check-a-moved-archive). Preserve the original project and media. Restore the selected project files and sidecars separately.
+2. Open a separate project copy in DaVinci Resolve. Match each Media Pool path to the full relative source path in `relink.txt`. Use the mapped, hash-matched output. A folder relink can miss a changed name or container. Keep the original wherever the map has no replacement.
+3. Save, close and reopen the copy. Check actual file paths and online status, edit boundaries, duration, sync, channel mapping, timecode, rotation, color and camera metadata. Check grades, effects, multicam, subclips and proxies where used.
+4. Record only what you observed. Keep originals where requirements are unmet. A hash match alone cannot attest to editor behavior or authorize cleanup.
+
 ## Tested synthetic path
 
 On Windows, DaVinci Resolve Studio **21.1.1.10** imported an H.265 Main10 MOV source and reopened a separate project copy after replacing it with the runner's **H.265 Main10 MKV** output. The synthetic source was 640×360, 30 fps, 90 frames, 10-bit 4:2:0 with **four separate mono PCM 24-bit/48 kHz tracks**. ArchiveBench verified copied audio payloads and full video decode. Resolve reported four audio channels/tracks, 10-bit video, Online status and the original 0–90 timeline boundaries after saving, closing and reopening the copy. Every video/audio timeline item referenced the candidate path.

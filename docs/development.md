@@ -25,6 +25,8 @@ uv build
 
 The bundle diff check matches CI: a changed bundle must be included with its source changes. After building the wheel, run the isolated installed-wheel smoke procedure in [the CI workflow](../.github/workflows/check.yml) (the “Smoke-test the installed wheel” step). It checks the installed CLI, doctor, `archivebench ui --help`, and `archivebench-ui --help` entry points independently of the checkout.
 
+The `linux-install` CI job runs [tests/linux_install_check.sh](../tests/linux_install_check.sh) in clean containers. It installs into the home folder, so do not run it on your own machine. The FFmpeg pin and hashes in `scripts/install.sh` follow the same expiry as the Linux pin in the setup action.
+
 During iteration, run a focused test file, for example:
 
 ```powershell
@@ -54,18 +56,39 @@ The browser checks use Playwright's bundled Chromium; install it once with `pnpm
 
 Synthetic examples contain no personal footage. Do not present their performance figures as real camera results. Keep generated media, local configs, logs and private paths out of Git.
 
+## Remeasure optimization
+
+These optional experiments run from a source checkout. Keep the [earlier timing baseline](roadmap.md#windows-results-on-26-december-2026) separate from new measurements.
+
+```powershell
+uv run --python 3.15 tests/compare_search.py --full-grid
+uv run --python 3.15 tests/compare_search.py --stress
+uv run --python 3.15 tests/time_discovery.py --compare-search
+uv run --python 3.15 tests/time_discovery.py --compare-search --goal fastest
+uv run --python 3.15 tests/time_discovery.py --example-4k
+uv run --python 3.15 tests/measure_tradeoffs.py
+```
+
+- [Search simulation](../tests/compare_search.py) needs no FFmpeg. Without flags it runs 27 selected cases. Choose either `--full-grid` or `--stress` for the [accuracy table](roadmap.md#compare-search-accuracy). Check exact choices, misses, missing answers, false passes, false Fastest completions, section calls, simulated cost and worst excess.
+- [Discovery timing](../tests/time_discovery.py) and [tradeoff measurement](../tests/measure_tradeoffs.py) generate temporary footage and need FFmpeg with libx264 and libvmaf. Run one at a time on an otherwise idle machine. Record the revision, machine, tools, workload, errors and missing saves.
+- Discovery defaults to the [pack versus single goal comparison](roadmap.md#repeat-the-synthetic-comparison). `--compare-search` runs the default and three Bayesian policies in eight balanced orders, first cold and then with the same runs cached. `--goal` accepts `smallest` (default) or `fastest`. Compare paired changes through validated save and reload, alongside the selected quality, sample bytes and encode seconds. A cached replay may have no new first pass.
+- `--example-4k` compares all four searches once per phase on 60 seconds of generated 3840×2160 video. It uses three 10-second tuning sections. Four-hour projections exclude scoring, audio and verification. One order cannot establish a speedup.
+- `measure_tradeoffs.py` takes no options. It measures seven fixed controls on six patterns with three timings each. Check 42 trials and 126 timings. The 30 read-and-analyze calls exclude HTTP and rendering. Check both curves and choices at tolerances 0, 0.5 and 1. Fixed results cannot validate a choice. Generated patterns cannot establish variation across cameras.
+
 ## Pull request documentation review
 
 Before creating or merging a PR:
 
-1. Add a documentation task to the local ticket or PR checklist. For substantial changes to commands, defaults, installation, workflows or safety behavior, assign a documentation subagent to review the final diff and update `README.md` and affected guides. If subagents are unavailable, perform and record this review directly.
+1. Add a documentation task to the GitHub issue or PR checklist. For substantial changes to commands, defaults, installation, workflows or safety behavior, assign a documentation subagent to review the final diff and update `README.md` and affected guides. If subagents are unavailable, perform and record this review directly.
 2. Keep the README's overview, quick start and navigation aligned with the shipped behavior; put detailed instructions in linked guides. Verify command examples, relative links, job paths, supported formats and limitations. Distinguish features on `main` from published release contents.
 3. Include documentation changes in the feature PR. If a separate documentation PR is necessary, link both PRs and merge the documentation before or with the feature. A separate PR is optional.
 4. Record the reviewed documents and checks in the PR description. When no documentation changes are needed, record the reason. Repeat the review when the final scope changes; finish only when each user-facing change is covered by the README or an accurate linked guide.
 
 ## Dependencies and licensing
 
-GitHub CI runs these checks on Windows with Python 3.15 and a checksum-verified full FFmpeg 8.1.2 build. It splits the Python tests over three jobs, every third file each. It creates a fresh synthetic benchmark, checks the offline report and installs the built wheel in isolation. Local hardware results still need their own probes; CI does not certify a GPU or editor workflow.
+GitHub CI runs these checks on Windows with Python 3.15 and a checksum-verified full FFmpeg 8.1.2 build. It also runs the Python tests on Linux (`ubuntu-latest`); the browser, bundle and wheel checks run on Windows only. On each system it splits the Python tests over three jobs, every third file each. It creates a fresh synthetic benchmark, checks the offline report and installs the built wheel in isolation. Local hardware results still need their own probes; CI does not certify a GPU or editor workflow.
+
+The [setup action](../.github/actions/setup/action.yml) pins both FFmpeg builds. Linux uses a GPL 8.1.2 build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), which deletes daily builds after 14 days but keeps the last build of each month for two years. Pin only a month-end build, take its hash from that release's `checksums.sha256`, and replace the current pin (`autobuild-2026-08-31-13-27`) before August 2028.
 
 The [package manifest](../pyproject.toml) records the Python requirement and development tools. Encoder controls live in `archivebench/encoders.py`; changes affect restart fingerprints. Follow the [agent workflow](agent-workflow.md) when operating a benchmark.
 

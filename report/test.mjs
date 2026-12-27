@@ -1,6 +1,75 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {project,smallest,durationText,pareto,archiveSettings,archivePreset,configurations,eligible,tradeoff,recommendations} from './math.js';
+import {renderOptimization,searchTrace} from './optimization.js';
+
+test('Fastest search compares tuning settings and recovers the extra test time only once', t => {
+  const first = {encoder:'<x265>',effort:'fast & "compact"',quality:24,vmaf:95.8};
+  const winner = {encoder:'hevc_nvenc',effort:'fast',quality:27,vmaf:94.3};
+  const payback = Object.freeze({first,winner,extra_search_seconds:300,seconds_saved_per_hour:450,
+    break_even_source_seconds:2400,includes_pack:false});
+  const domain = {choices:{personal:winner},time:{frontier:[]},storage:{frontier:[]}};
+  const analysis = {preferences:{},uncertainty:{},variants:{source:{exploration:domain,validated:domain}}};
+  globalThis.Option = class { constructor(text) { this.text = text; } };
+  t.after(() => { delete globalThis.Option; });
+  function render(search_payback, goal = 'fastest', dataset = {}) {
+    const select = {parentElement:{},value:'source',options:[],add(option){ this.options.push(option); }};
+    const input = {
+      value:'4',
+      get valueAsNumber() { return this.value === '' ? NaN : Number(this.value); },
+      set valueAsNumber(n) { this.value = String(n); },
+    }, output = {};
+    const content = {
+      querySelectorAll:() => [],
+      querySelector(key) {
+        if (key === 'output') return output;
+        return this.innerHTML.includes('id="payback-hours"') ? input : null;
+      },
+    };
+    renderOptimization({dataset,querySelector:() => select,lastElementChild:content}, {...analysis,search_payback}, {goal});
+    return {html:content.innerHTML,input,output};
+  }
+  for (const missing of [undefined,null,{}, {...payback,extra_search_seconds:null}, {...payback,break_even_source_seconds:null}]) {
+    assert.doesNotMatch(render(missing).html,/payback-hours/);
+  }
+  for (const goal of [null,'smallest','check']) assert.doesNotMatch(render(payback,goal).html,/payback-hours/);
+
+  const {html,input,output} = render(payback);
+  assert.match(html,/Tuning baseline · &lt;x265&gt; · CRF 24 · fast &amp; &quot;compact&quot; · 95.8 VMAF/);
+  assert.match(html,/Winner · hevc_nvenc · CQ 27 · fast · 94.3 VMAF/);
+  assert.doesNotMatch(html,/<x265>|pack assembly/);
+  assert.match(html,/7.5 min per source hour.*Break-even at 40 min/);
+  assert.match(html,/5 min after the first complete tuning pass.*excludes the fresh check/);
+  assert.equal(output.textContent,'30 min saved on encoding · 25 min saved overall');
+  const project = {};
+  const example = render(payback,'fastest',project);
+  example.input.value = '20';
+  example.input.oninput();
+  render(null,'fastest',project);
+  const refreshed = render(payback,'fastest',project);
+  assert.equal(refreshed.input.value,'20');
+  assert.match(refreshed.output.textContent,/145 min saved overall/);
+  assert.equal(render(payback).input.value,'4');
+  for (const [hours,expected] of [[0.5,/1.25 min lost overall/],[2/3,/Break-even/],[NaN,/Enter a positive/],[-1,/Enter a positive/]]) {
+    input.valueAsNumber = hours;
+    input.oninput();
+    assert.match(output.textContent,expected);
+  }
+  const unchanged = render({...payback,first:winner,seconds_saved_per_hour:0,break_even_source_seconds:null,includes_pack:true});
+  assert.match(unchanged.html,/The first setting won.*No break-even point/);
+  assert.match(unchanged.html,/including pack assembly/);
+  assert.equal(unchanged.output.textContent,'0 min saved on encoding · 5 min lost overall');
+  const change = {summary:'Faster in 2 of 3 sections. <uncertain>',gib_change_per_hour:1.25};
+  const larger = render({...payback,change});
+  assert.match(larger.html,/Faster in 2 of 3 sections. &lt;uncertain&gt;/);
+  assert.match(larger.output.textContent,/25 min saved overall · 5 GiB more video/);
+  larger.input.value = '0.5';
+  larger.input.oninput();
+  assert.match(larger.output.textContent,/1.25 min lost overall · 0.625 GiB more video/);
+  const smaller = render({...payback,change:{gib_change_per_hour:-1.5}});
+  assert.match(smaller.output.textContent,/6 GiB less video/);
+});
+
 test('fixed comparison exports starting presets without invented validation',()=>{
  const result=collection(); result.config.strategy='fixed';
  const row=configurations(result,1)[0];
@@ -10,6 +79,111 @@ test('fixed comparison exports starting presets without invented validation',()=
  assert.equal(settings.evidence_status,'measured starting point');
  assert.deepEqual(recommendations([row],0),[]);
 });
+
+function effortRun() {
+  const key = {variant:'source',encoder:'libx265',quality:24};
+  const trial = {...key,bytes:100,encode_seconds:1,sample:'sample-1',vmaf:96};
+  const validation = {...trial,stage:'validation',sample:'validation-1'};
+  return {
+    config:{strategy:'progressive',samples:[{}],validation_samples:[{}]},
+    samples:[{id:'sample-1',seconds:1},{id:'validation-1',stage:'validation',seconds:1}],
+    trials:[{...trial,effort:'compact'},{...trial,effort:'fast'},
+      {...validation,effort:'compact',vmaf:88.5},{...validation,effort:'fast',vmaf:89}],
+    validation_required:1,
+    validation_shortlist:[{...key,effort:'compact',targets:[88]},{...key,effort:'fast',targets:[90]}],
+  };
+}
+
+test('single-goal evidence cannot transfer to another effort or a lower display target',()=>{
+  const result = effortRun();
+  Object.assign(result.config,{goal:'fastest',quality_floor:89,variants:[{id:'source'}]});
+  result.discovery = {winner:{encoder:'libx265',effort:'compact',quality:24}};
+  assert.deepEqual(recommendations(configurations(result,1,'',88),88),[]);
+  assert.equal(archiveSettings(result,result.trials[0],88).validation_target,89);
+  assert.equal(archiveSettings(result,result.trials[1],88).validated,false);
+  result.trials[2].vmaf=89;
+  assert.equal(archiveSettings(result,result.trials[0],88).validated,true);
+  assert.equal(archiveSettings(result,result.trials[0],90).validated,false);
+});
+
+test('a measured speed winner can pass fresh checks before the search is complete',()=>{
+  const config = {goal:'fastest',samples:[{}]};
+  const discovery = {search_complete:false,stops:[{
+    encoder:'libx264',effort:'balanced',reason:'quality bound',untested:25,
+  }]};
+  const trace = searchTrace({config,discovery},{showStatus:true});
+  assert.match(trace,/Search incomplete[\s\S]*quality bound[\s\S]*25 untested controls/);
+  assert.doesNotMatch(trace,/Bayesian|prediction/i);
+  assert.doesNotMatch(searchTrace({config,discovery}),/Search incomplete/);
+  const stopped = searchTrace({config:{...config,search:'bayesian'},discovery},{showStatus:true});
+  assert.match(stopped,/Bayesian search[\s\S]*Search incomplete/);
+});
+
+test('Bayesian trace separates observations from prediction spread and partial costs',()=>{
+  const config = {search:'bayesian',min_improvement_pct:2,samples:[{}]};
+  const trial = {encoder:'libx265',effort:'fast',quality:25,scores:{a:96},vmaf:96,bytes:1048576,encode_seconds:2,evaluation_seconds:3,
+    prediction:{vmaf:{mean:95,sd:1.5},expected_improvement_pct:1,feasibility:.8}};
+  const trace = searchTrace({config,discovery:{attempts:[trial,{...trial,scores:{},vmaf:77}],
+    stops:[{encoder:'libx265',effort:'fast',reason:'<below>',untested:7,best_expected_improvement_pct:.6}]}});
+  assert.match(trace,/96<\/td>\s*<td>95 ± 1.5/);
+  assert.match(trace,/&lt;below&gt;[\s\S]*7 untested/);
+  assert.match(trace,/Partial attempt/);
+  assert.doesNotMatch(trace,/77|<below>/);
+  assert.match(searchTrace({config}),/No attempts/);
+  assert.equal(searchTrace({config:{}}),'');
+});
+
+test('holdouts, failures and exports stay with their effort and active floor',()=>{
+  const result=effortRun();
+  const [compact,fast]=configurations(result);
+  assert.deepEqual(recommendations([compact,fast],88),[compact]);
+  assert.equal(fast.validation_vmaf,89);
+  assert.equal(fast.validation_coverage,1);
+  assert.equal(archiveSettings(result,fast).validation_target,90);
+  assert.equal(archiveSettings(result,fast).validated,false);
+  assert.equal(archivePreset(result,compact,90).settings.validated,false);
+  assert.equal(archiveSettings(result,compact,90).validation_target,90);
+  assert.equal(configurations(result,null,'',90)[0].evidence_status,'failed');
+  result.config.saved_policy = {container:'mkv',data_mode:'drop',timecode_mode:'copy',minimum_saving:0.2,encoder:'other',validated:false};
+  const lowered = archiveSettings(result,fast,88);
+  assert.equal(lowered.validated,true);
+  assert.equal(lowered.validation_target,88);
+  assert.equal(lowered.encoder,'libx265');
+  assert.equal(lowered.container,'mkv');
+  assert.equal(lowered.minimum_saving,0.2);
+  assert.equal(lowered.timecode_mode,'copy');
+  assert.equal(lowered.data_mode,'drop');
+  assert.equal(recommendations(configurations(result,null,'',88),88).length,2);
+  result.samples[1].id = 'wrong';
+  assert.equal(archiveSettings(result,compact).validated,false);
+  result.samples[1].id = 'validation-1';
+  result.skipped=[{...result.trials[3],terminal:true}];
+  assert.equal(archiveSettings(result,compact).validated,true);
+});
+
+test('partial scoring and invalidated coverage cannot support an offline recommendation',()=>{
+  const result = effortRun();
+  for (const change of [{subsample:4}, {scoring_backend:'xpsnr'}, {resolution:'720p'}]) {
+    const changed = structuredClone(result);
+    Object.assign(changed.trials[2], change);
+    assert.equal(archiveSettings(changed, changed.trials[0]).evidence_status, 'incomplete');
+  }
+  result.validation_shortlist[0].evidence_complete = false;
+  assert.equal(archiveSettings(result, result.trials[0]).validated, false);
+});
+
+test('exact distinct section IDs and finite scores are required',()=>{
+  for(const index of [0,2]) {
+    for(const change of [{sample:'wrong'},{vmaf:null},{vmaf:Infinity},{vmaf:NaN},'duplicate']) {
+      const result=effortRun();
+      if(change==='duplicate') result.trials.push({...result.trials[index]});
+      else Object.assign(result.trials[index],change);
+      assert.equal(archiveSettings(result,result.trials[0]).validated,false);
+      assert.deepEqual(recommendations(configurations(result),88),[]);
+    }
+  }
+});
+
 test('portable preset exports historical scope without private paths or new validation',()=>{
  const result=collection();result.environment={cpu:'test CPU',private_path:'C:/private'};result.trials[0].preset_encoder_options=['-c:v','libx265','-preset','medium','-crf','24','-pix_fmt','yuv420p'];
  result.samples[0].video={width:1920,height:1080,pix_fmt:'yuv420p',fps:'30/1',path:'C:/private/clip.mov'};

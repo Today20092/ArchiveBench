@@ -456,7 +456,17 @@ dialog::backdrop { background: var(--scrim); }
 .eye-ends { display: flex; justify-content: space-between; font-size: 13px; line-height: 20px; color: var(--muted); }
 .eye-ok { width: 100%; font-size: 16px; }
 .eye-purposes { display: grid; gap: 8px; }
-#calibrate-dialog .subhead { flex-wrap: nowrap; align-items: flex-start; }
+:is(#calibrate-dialog, #blind-dialog) .subhead { flex-wrap: nowrap; align-items: flex-start; }
+#blind-dialog::backdrop { background: var(--bg); }
+#blind-dialog { overflow-wrap: anywhere; }
+#blind-dialog .subhead form { flex: none; }
+#blind-dialog button { white-space: normal; min-height: 44px; }
+#blind-dialog .row { gap: 8px; }
+#blind-dialog .row button { flex: 1 1 auto; }
+#blind-dialog [aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+#blind-dialog .eye-stage { flex: none; }
+#blind-dialog summary { cursor: pointer; padding-block: 8px; }
+#blind-status:empty { display: none; }
 @media (max-width: 480px) {
   .eye-tools { grid-template-columns: 1fr 1fr; }
   #eye-hold-btn { grid-column: 1 / -1; }
@@ -519,6 +529,10 @@ dialog::backdrop { background: var(--scrim); }
 @media (prefers-reduced-motion: no-preference) {
   button, .tab, .scene-card, .pack-card { transition: background-color 120ms ease-out, color 120ms ease-out; }
 }
+__OPTIMIZATION_CSS__
+.opt-fields { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap:16px; margin-block:16px; }
+#opt-controls summary { cursor:pointer; padding:8px 0; }
+#opt-section :is(summary, button, select, input) { scroll-margin-block-start:112px; }
 </style>
 </head>
 <body>
@@ -571,10 +585,23 @@ dialog::backdrop { background: var(--scrim); }
             <div class="subhead">
               <div>
                 <h3>Sample scenes</h3>
-                <p class="note">Tick the scenes to encode. More scenes give steadier results and take longer.</p>
+                <p class="note">Tick only the scenes you want to encode. For a 95% interval, include at least six independent clips. Extra scenes take longer.</p>
               </div>
-              <button id="bench-suggest-btn" type="button" class="small">Suggest scenes again</button>
+              <div class="row-end">
+                <label class="field">Suggest up to
+                  <select id="bench-scene-count">
+                    <option value="1">1 scene</option>
+                    <option value="2">2 scenes</option>
+                    <option value="3" selected>3 scenes</option>
+                    <option value="4">4 scenes</option>
+                    <option value="5">5 scenes</option>
+                    <option value="6">6 scenes</option>
+                  </select>
+                </label>
+                <button id="bench-suggest-btn" type="button" class="small">Suggest scenes again</button>
+              </div>
             </div>
+            <p id="scene-coverage" class="note" hidden></p>
             <div id="bench-scenes" class="scene-grid" aria-label="Suggested scenes"></div>
           </div>
         </div>
@@ -583,30 +610,73 @@ dialog::backdrop { background: var(--scrim); }
       <section class="step" aria-labelledby="bench-h-matrix">
         <div class="rail">
           <span class="step-num">Step 2 of 4</span>
-          <h2 id="bench-h-matrix">Hardware × format</h2>
-          <p>Tick the format lanes (rows) and encoders (columns) to compare. Match source keeps native chroma and bit depth.</p>
+          <h2 id="bench-h-matrix">Goal &amp; format</h2>
+          <p id="matrix-help">Tick the format lanes (rows) and encoders (columns) to compare. Match source keeps native chroma and bit depth.</p>
           <span id="bench-state-matrix" class="step-state" hidden></span>
         </div>
         <div class="stack">
-          <div id="matrix-422-banner" class="callout" hidden>
-            <strong>4:2:2 footage detected</strong>
-            <p>Most GPU encoders and SVT-AV1 cannot keep 4:2:2, so Match source leaves them out. Converting to 10-bit 4:2:0 unlocks them. ArchiveBench never converts without your say-so.</p>
-            <label class="check">
-              <input id="matrix-422-optin" type="checkbox">
-              <span>Also test a 10-bit 4:2:0 lane, so GPU encoders can run</span>
+          <div class="row-end">
+            <label class="field grow">What do you need?
+              <select id="bench-goal">
+                <option value="">Preset pack for four goals</option>
+                <option value="check">Check a saved preset</option>
+                <option value="smallest">Smallest file at my quality floor</option>
+                <option value="fastest">Fastest encode at my quality floor</option>
+              </select>
+            </label>
+            <label id="goal-preset-field" class="field grow" hidden>Starting preset
+              <select id="goal-preset"></select>
             </label>
           </div>
-          <div id="matrix-toolbar" class="subhead" hidden>
-            <button id="matrix-filter-btn" type="button" class="small" aria-pressed="true">Show all encoders</button>
-            <button id="matrix-probe-btn" type="button" class="small">Run quick encode probes</button>
+          <div id="goal-options" class="stack-tight" hidden>
+            <div class="row-end">
+              <label class="field">Minimum VMAF
+                <input id="goal-floor" type="number" min="75" max="99" step="0.5" value="93" required>
+              </label>
+              <label class="field">Max video GiB/hour (optional)
+                <input id="goal-size" type="number" min="0" step="any">
+              </label>
+              <label class="field">Purpose
+                <select id="goal-purpose">
+                  <option value="">No saved preference</option>
+                  <option value="keep">Keep</option>
+                  <option value="edit">Edit</option>
+                  <option value="client">Client</option>
+                </select>
+              </label>
+            </div>
+            <p id="goal-policy" role="status" class="note"></p>
+            <div id="goal-search" class="stack-tight" hidden>
+              <label class="check"><input type="checkbox" id="goal-bayesian">Use Bayesian search to estimate which setting to try next</label>
+              <div id="goal-threshold" class="stack-tight" hidden>
+                <label class="field">Minimum expected gain (%)
+                  <input id="goal-gain" type="number" min="0" max="100" step="any" value="0" required aria-describedby="goal-gain-help">
+                </label>
+                <p id="goal-gain-help" class="note">Stop when predicted gains fall below this threshold. Zero disables that early stop. The actual gap to the best setting can be larger.</p>
+              </div>
+            </div>
           </div>
-          <div id="matrix-container">
-            <div class="empty">Inspect footage in step 1 to see which GPU and CPU encoders can handle each format lane.</div>
+          <div id="matrix-choices" class="stack">
+            <div id="matrix-422-banner" class="callout" hidden>
+              <strong>4:2:2 footage detected</strong>
+              <p>Most GPU encoders and SVT-AV1 cannot keep 4:2:2, so Match source leaves them out. Converting to 10-bit 4:2:0 unlocks them. ArchiveBench never converts without your say-so.</p>
+              <label class="check">
+                <input id="matrix-422-optin" type="checkbox">
+                <span>Also test a 10-bit 4:2:0 lane, so GPU encoders can run</span>
+              </label>
+            </div>
+            <div id="matrix-toolbar" class="subhead" hidden>
+              <button id="matrix-filter-btn" type="button" class="small" aria-pressed="true">Show all encoders</button>
+              <button id="matrix-probe-btn" type="button" class="small">Run quick encode probes</button>
+            </div>
+            <div id="matrix-container">
+              <div class="empty">Inspect footage in step 1 to see which GPU and CPU encoders can handle each format lane.</div>
+            </div>
+            <details id="matrix-advisories" class="advisory-panel" hidden>
+              <summary id="matrix-advisories-summary">Things to know before encoding</summary>
+              <div id="matrix-advisories-list" class="advisory-list"></div>
+            </details>
           </div>
-          <details id="matrix-advisories" class="advisory-panel" hidden>
-            <summary id="matrix-advisories-summary">Things to know before encoding</summary>
-            <div id="matrix-advisories-list" class="advisory-list"></div>
-          </details>
         </div>
       </section>
 
@@ -614,15 +684,15 @@ dialog::backdrop { background: var(--scrim); }
         <div class="rail">
           <span class="step-num">Step 3 of 4</span>
           <h2 id="bench-h-depth">Depth &amp; budget</h2>
-          <p>Start shallow. Every finished encode is cached and reused when you go deeper or refine a point.</p>
+          <p id="depth-help">Start shallow. Every finished encode is cached and reused when you go deeper or refine a point.</p>
         </div>
         <div class="stack">
           <div id="depth-grid" class="depth-grid" role="group" aria-label="Benchmark depth"></div>
           <div class="row-end">
             <label class="field">Time budget (minutes)
-              <input id="bench-budget" class="w-budget" type="number" min="0.5" max="240" step="0.5" value="3">
+              <input id="bench-budget" required class="w-budget" type="number" min="0.5" max="240" step="0.5" value="3">
             </label>
-            <label class="field">Scoring speed
+            <label id="scoring-field" class="field">Scoring speed
               <select id="bench-scoring">
                 <option value="auto" selected>Auto (GPU VMAF if available)</option>
                 <option value="fast">Fast XPSNR pre-screen → VMAF finalists</option>
@@ -646,12 +716,67 @@ dialog::backdrop { background: var(--scrim); }
         <div class="rail">
           <span class="step-num">Step 4 of 4</span>
           <h2 id="bench-h-results">Your preset pack</h2>
-          <p>Four measured recipes, one per goal. Untick any you do not want, then save.</p>
+          <p id="pack-help">Four measured recipes, one per goal. Untick any you do not want, then save.</p>
           <p id="bench-results-meta" class="note"></p>
+          <div id="bench-resume" class="stack-tight" hidden>
+            <p id="bench-resume-note" class="note"></p>
+            <button id="bench-resume-btn" type="button" class="tonal" aria-describedby="bench-resume-note">Resume benchmark</button>
+          </div>
           <a id="bench-report-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Open standalone report</a>
         </div>
         <div class="stack" style="gap:48px">
           <div class="stack">
+            <section id="opt-section" hidden aria-labelledby="opt-heading">
+              <h3 id="opt-heading">Find your balance</h3>
+              <details id="opt-controls">
+                <summary>Priorities and limits</summary>
+                <p>These limits change only your personal choice. Leave optional limits blank to use the run defaults. The preset pack keeps its own targets.</p>
+                <form id="opt-form">
+                  <div class="opt-fields">
+                    <label class="field">Priority
+                      <select name="priority">
+                        <option value="balanced">Balanced</option>
+                        <option value="quality">Quality</option>
+                        <option value="time">Time</option>
+                        <option value="storage">Storage</option>
+                      </select>
+                    </label>
+                    <label class="field">Minimum VMAF (optional)
+                      <input name="quality_floor" type="number" min="0" max="100" step="any" placeholder="Run default">
+                    </label>
+                    <label class="field">Tolerance below best VMAF
+                      <input name="tolerance" type="number" min="0" max="100" step="any" value="0.5" required>
+                    </label>
+                    <label class="field">Max encoding hours per input hour
+                      <input name="max_hours_per_hour" type="number" min="0" step="any" placeholder="No limit">
+                    </label>
+                    <label class="field">Minimum video savings (%)
+                      <input name="min_saving_pct" type="number" min="0" max="100" step="any" placeholder="No limit">
+                    </label>
+                    <label class="field">Max extra minutes per GiB saved vs. fastest
+                      <input name="max_minutes_per_gib" type="number" min="0" step="any" placeholder="No limit">
+                    </label>
+                  </div>
+                </form>
+                <div class="row-end">
+                  <label class="field">Local preferences
+                    <select id="opt-purpose">
+                      <option value="keep">Keep</option>
+                      <option value="edit">Edit</option>
+                      <option value="client">Client</option>
+                    </select>
+                  </label>
+                  <button type="button" id="open-blind-btn" class="tonal">Blind A/B test</button>
+                  <button type="button" id="opt-save">Save preferences</button>
+                  <button type="button" id="opt-load">Load preferences</button>
+                </div>
+              </details>
+              <p id="opt-status" role="status"></p>
+              <button id="opt-retry" type="button" hidden>Recalculate</button>
+              <div id="optimization" class="opt"></div>
+            </section>
+            <div id="search-trace" class="opt" hidden></div>
+            <div id="goal-result" class="stack-tight" hidden></div>
             <div id="pareto-knee-callout" class="insight-strip" hidden>
               <span id="pareto-knee-text"></span>
             </div>
@@ -670,7 +795,7 @@ dialog::backdrop { background: var(--scrim); }
               </div>
               <button id="open-calibrate-btn" type="button" class="tonal">Choose with my eyes</button>
             </div>
-            <div class="stack">
+            <div id="bench-plots" class="stack">
               <div class="subhead">
                 <h3>Measured tradeoffs</h3>
                 <div id="live-legend" class="legend"></div>
@@ -695,7 +820,7 @@ dialog::backdrop { background: var(--scrim); }
             </div>
           </div>
 
-          <div class="stack rule-top">
+          <div id="bench-followup" class="stack rule-top">
             <div id="upgrade-block" class="stack-tight">
               <h3>Go deeper</h3>
               <p id="upgrade-note" class="note">Adds measurements on top of this run. Finished encodes are reused.</p>
@@ -873,6 +998,10 @@ dialog::backdrop { background: var(--scrim); }
             <p id="archive-preflight-job" class="note" style="overflow-wrap:anywhere"></p>
           </div>
           <div class="stack">
+            <details id="archive-storage" class="advisory-panel" hidden>
+              <summary id="archive-storage-summary">Project storage</summary>
+              <div id="archive-storage-details" class="stack"></div>
+            </details>
             <div class="table-wrap">
               <table>
                 <thead>
@@ -880,6 +1009,7 @@ dialog::backdrop { background: var(--scrim); }
                     <th>Clip</th>
                     <th>Action</th>
                     <th>Compatibility or reason</th>
+                    <th class="num">Est. output</th>
                     <th class="num">Est. time</th>
                   </tr>
                 </thead>
@@ -1029,6 +1159,21 @@ dialog::backdrop { background: var(--scrim); }
       <button id="review-close-btn" type="button" class="quiet">Close</button>
     </div>
     <div id="review-body" class="stack"></div>
+  </div>
+</dialog>
+
+<dialog id="blind-dialog" aria-labelledby="blind-title">
+  <div class="dialog-body">
+    <div class="subhead">
+      <div>
+        <h2 id="blind-title">Blind A/B test</h2>
+        <p id="blind-purpose"></p>
+      </div>
+      <form method="dialog"><button class="quiet">Close</button></form>
+    </div>
+    <div id="blind-body" class="stack-tight"></div>
+    <p id="blind-status" role="status"></p>
+    <p class="note">Converted 8-bit previews show up to the first six seconds. Check fine detail and colour in your editor. Votes stay on this computer and never validate a preset or approve replacement or deletion.</p>
   </div>
 </dialog>
 

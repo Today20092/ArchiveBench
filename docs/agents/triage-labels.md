@@ -1,6 +1,6 @@
 # Triage labels
 
-Record a `Readiness:` field on local tickets when triage applies. Keep the ticket's `Status:` for implementation progress.
+Apply these GitHub labels when triage applies. Record implementation progress in issue comments.
 
 | Label | Meaning |
 | --- | --- |

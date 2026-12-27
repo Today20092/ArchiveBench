@@ -16,6 +16,21 @@ def cli_json(monkeypatch, capsys, *args):
     return json.loads(capsys.readouterr().out)
 
 
+@pytest.mark.parametrize("progress_file", [False, True])
+def test_status_gives_progressive_restart_command(tmp_path, monkeypatch, capsys, progress_file):
+    checkpoint = {"status": "running", "stage": "scoring"}
+    if progress_file:
+        save(tmp_path / "progress.json", checkpoint)
+    save(
+        tmp_path / "results.json",
+        {**checkpoint, "strategy": "progressive", "config": {"strategy": "progressive"}},
+    )
+    status = cli_json(monkeypatch, capsys, "status", str(tmp_path))
+    assert status["activity"] == "unknown"
+    assert "archivebench bench " in status["next_step"]
+    assert "same --output folder" in status["next_step"]
+
+
 def test_job_commands_print_one_json_document(tmp_path, monkeypatch, capsys):
     card = tmp_path / "card"
     card.mkdir()
@@ -144,6 +159,10 @@ def test_json_is_accepted_after_the_command(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["archivebench", "scan", str(tmp_path), "--json"])
     cli.main()
     assert json.loads(capsys.readouterr().out) == []
+    args = ["archivebench", "recovery", "history", str(tmp_path), "--json"]
+    monkeypatch.setattr(sys, "argv", args)
+    cli.main()
+    assert json.loads(capsys.readouterr().out) == {"entries": []}
 
 
 def test_unknown_names_offer_the_closest_one(tmp_path, monkeypatch, capsys):
@@ -187,28 +206,48 @@ def test_bench_reports_skipped_work_and_keeps_choices(tmp_path, monkeypatch, cap
     # The shape callers parse; fields are only ever added.
     assert set(summary) == set(
         "status results skipped_count skipped skipped_truncated output report completed_trials "
-        "session_seconds selected_encoders validation_status scoring_backends pareto_analysis "
+        "session_seconds selected_encoders session_timing discovery validation_status "
+        "scoring_backends pareto_analysis "
         "advisories telemetry warnings preset_pack omitted untrusted_fields next next_commands".split()
     )
 
 
 def test_pack_save_says_what_differs_from_the_request(tmp_path, monkeypatch, capsys):
-    preset = json.loads(starter_paths()[0].read_text(encoding="utf-8"))
-    slot = {"id": "balanced", "label": "Balanced", "encoder": "libx265", "quality": 24}
     results = tmp_path / "results.json"
-    pack = {"slots": [{**slot, "preset": preset}]}
-    results.write_text(json.dumps({"preset_pack": pack}), encoding="utf-8")
+    # The CLI rebuilds the pack from measured trials and never trusts stale saved slots.
+    trial = {
+        "sample": "sample-1",
+        "encoder": "libx265",
+        "quality": 24,
+        "bytes": 500,
+        "encode_seconds": 2,
+        "vmaf": 96,
+    }
+    save(
+        results,
+        {
+            "config": {"strategy": "progressive", "samples": [{}]},
+            "samples": [{"id": "sample-1", "seconds": 1}],
+            "trials": [trial],
+            "preset_pack": {"slots": []},
+        },
+    )
     args = ["pack", str(results), "--save", str(tmp_path / "library")]
-    first = cli_json(monkeypatch, capsys, *args)
+    first = cli_json(monkeypatch, capsys, *args, "--slots", "balanced")
     assert set(first) == {"saved", "warnings", "next", "next_needs_values", "next_commands"}
     [command] = first["next_commands"]
     assert command["ready"] is False and command["needs"] == ["project.json", "SOURCE", "ARCHIVE"]
     assert first["warnings"] == []
     # A rerun returns the same file instead of a numbered copy.
-    assert cli_json(monkeypatch, capsys, *args)["saved"] == first["saved"]
     path = tmp_path / "library" / "balanced-libx265-q24.json"
+    written = path.stat().st_mtime_ns
+    again = cli_json(monkeypatch, capsys, *args, "--slots", "balanced")
+    for response in (first, again):
+        assert response["saved"][0].pop("save_reload_seconds") >= 0
+    assert again["saved"] == first["saved"]
+    assert path.stat().st_mtime_ns == written
     path.write_text("{}", encoding="utf-8")
-    renamed = cli_json(monkeypatch, capsys, *args)
+    renamed = cli_json(monkeypatch, capsys, *args, "--slots", "balanced")
     assert renamed["saved"][0]["requested_path"] == str(path)
     assert "holds other settings" in renamed["warnings"][0]
     missed = cli_json(monkeypatch, capsys, *args, "--slots", "balancd")

@@ -20,6 +20,15 @@ A current, identity-bound decision accepting verified archive outputs: either ge
 **Quality-tradeoff acceptance**:
 An explicit person's decision to accept the preset's quality loss without claiming visual inspection, grading or editor reopening. It cannot waive integrity checks or unmet preservation requirements and does not authorize deletion.
 
+**Evidence index**:
+A private, local and rebuildable copy of facts from benchmark runs and archive jobs the user imported. The saved runs and jobs remain the evidence; only the list of forgotten scopes belongs to the index.
+
+**Scope** (evidence index):
+The client or project that owns imported evidence. Queries never combine scopes unless asked. It is unrelated to a preset's historical scope.
+
+**Observation**:
+One recorded fact with its settings, footage section and unknowns: a prediction, a measurement, a human judgment or an approval. These four kinds never stand in for each other.
+
 ## Language
 
 **Progressive comparison**:
@@ -33,6 +42,21 @@ A curated encoder speed/efficiency setting (`fast`, `balanced`, `compact`) mappe
 
 **Fixed comparison**:
 A bounded experiment that encodes explicit settings without searching for a quality target. It measures quality, space and encoding time on short selected sections.
+
+**Quality floor**:
+The minimum mean VMAF each required section must reach. A stronger section cannot compensate for a miss.
+
+**Personal tolerance**:
+The largest acceptable drop in weakest tuning VMAF from the best score after applying the limits. It cannot lower a required floor.
+
+**Pareto frontier**:
+Measured choices where improving quality, encoding time or size requires giving up something on another measure. Compare the same sections and output format.
+
+**Knee**:
+A distinct bend where further gains in quality start to cost more. Time and storage can have different knees or no clear knee.
+
+**Expected improvement**:
+The model's estimate of the percentage reduction a test could deliver over the best passing size or encode time, accounting for the chance of success.
 
 **Measured starting point**:
 An exportable preset supported by the listed short measurements. It does not imply fresh validation, visual acceptance or suitability for untested footage.

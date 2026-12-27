@@ -2,9 +2,11 @@ import json
 import platform
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
+from archivebench import core
 from archivebench.locks import OWNER, locked, process_alive
 
 HOLD_AND_CRASH = """
@@ -36,6 +38,31 @@ def test_a_running_owner_keeps_its_lock(tmp_path):
                 pass
         # The refused attempt leaves the holder's owner record alone.
         assert (tmp_path / OWNER).exists() and (tmp_path / ".lock").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows denies replace during a read")
+@pytest.mark.parametrize("release", [True, False])
+def test_checkpoint_reader_during_atomic_save(tmp_path, monkeypatch, release):
+    path = tmp_path / "results.json"
+    core.save(path, {"n": 1})
+    waits = []
+    with path.open("rb") as reader:
+
+        def finish_read(delay):
+            waits.append(delay)
+            assert json.loads(path.read_bytes())["n"] == 1
+            if release:
+                assert json.load(reader)["n"] == 1
+                reader.close()
+
+        monkeypatch.setattr(core, "time", SimpleNamespace(sleep=finish_read))
+        if release:
+            core.save(path, {"n": 2})
+        else:
+            with pytest.raises(PermissionError):
+                core.save(path, {"n": 2})
+    assert 0 < sum(waits) <= 0.1
+    assert json.loads(path.read_bytes())["n"] == (2 if release else 1)
 
 
 @pytest.mark.parametrize("owner", [None, "another-computer"])

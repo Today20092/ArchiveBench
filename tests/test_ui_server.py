@@ -378,7 +378,8 @@ def test_new_run_drops_the_previous_result(live_server, monkeypatch):
     base, state, tmp_path = live_server
     release = threading.Event()
 
-    def waiting_run(*_args, **_kwargs):
+    def waiting_run(*_args, on_event, **_kwargs):
+        on_event({"type": "progress", "stage": "preparation"})
         release.wait(10)
         raise RuntimeError("stopped")
 
@@ -389,15 +390,596 @@ def test_new_run_drops_the_previous_result(live_server, monkeypatch):
         "variants": [{"id": "match-source"}],
         "output_dir": str(tmp_path / "new-run"),
     }
+    events = state.subscribe()
     try:
-        status, _ = _req(
+        status, reply = _req(
             f"{base}/api/bench/start", method="POST", body=body, token=state.csrf_token
         )
         assert status == 202
         assert state.last_result is None
+        started = events.get(timeout=2)
+        assert started.pop("type") == "bench_started"
+        assert reply == {"status": "started", **started}
+        assert started["run_id"] == state.active_run_id
+        assert started["run_dir"] == body["output_dir"]
+        assert started["budget_minutes"] > 0
+        assert events.get(timeout=2) == {
+            "type": "bench_event",
+            **started,
+            "event": {"type": "progress", "stage": "preparation"},
+        }
     finally:
         release.set()
         state.bench_thread.join(10)
+        state.unsubscribe(events)
+    assert events.get(timeout=2) == {
+        "type": "bench_error",
+        "run_id": started["run_id"],
+        "error": "stopped",
+    }
+
+
+@pytest.mark.parametrize("depth", ["quick", "standard", "thorough"])
+def test_scout_upgrade_resolves_depth_defaults(live_server, monkeypatch, depth):
+    from archivebench.progressive import DEPTHS
+
+    base, state, root = live_server
+    saved = {
+        "samples": [{"path": "clip.mkv", "start": 2, "seconds": 3}],
+        "variants": [{"id": "accepted-420"}],
+        "encoders": ["libx265"],
+        "scoring": "vmaf",
+    }
+    scout = dict(saved, depth="scout", efforts=["balanced"], predict_targets=[], budget_minutes=3)
+    path = root / "results.json"
+    seen = []
+
+    def capture(config, *args, **kwargs):
+        seen.append(config)
+        return {"status": "completed", "config": config, "trials": []}
+
+    monkeypatch.setattr("archivebench.ui.run_progressive", capture)
+
+    def upgrade(prior, **options):
+        path.write_text(json.dumps({"config": prior}), encoding="utf-8")
+        status, _ = _req(
+            f"{base}/api/bench/upgrade",
+            method="POST",
+            body={"run_dir": str(root), "depth": depth, **options},
+            token=state.csrf_token,
+        )
+        assert status == 202
+        state.bench_thread.join(10)
+        return seen.pop()
+
+    cfg = upgrade(scout)
+    assert saved.items() <= cfg.items()
+    for key in ("efforts", "predict_targets", "budget_minutes"):
+        assert cfg[key] == DEPTHS[depth][key]
+    cfg = upgrade(scout, efforts=["balanced"], predict_targets=[91], budget_minutes=7)
+    assert cfg["budget_minutes"] == 7
+    assert cfg["efforts"] == ["balanced"]
+    assert cfg["predict_targets"] == [91]
+    assert upgrade(cfg)["predict_targets"] == [91]
+    dropped = {"id": "dropped"}
+    subset = dict(
+        scout,
+        variants=[*saved["variants"], dropped],
+        active_variant_ids=[saved["variants"][0]["id"]],
+    )
+    assert upgrade(subset)["variants"] == saved["variants"]
+    assert upgrade(subset, variants=[dropped])["variants"] == [dropped]
+
+
+def test_single_goal_uses_library_settings_and_explicit_limits(live_server, monkeypatch):
+    base, state, _ = live_server
+    _, library = _req(f"{base}/api/presets")
+    preset = library["starters"][0]
+    seen = []
+
+    def capture(config, *args, **kwargs):
+        seen.append(config)
+        return {"status": "completed", "config": config, "trials": []}
+
+    monkeypatch.setattr("archivebench.ui.run_progressive", capture)
+    body = {
+        "goal": "check",
+        "depth": "scout",
+        "scoring": "fast",
+        "purpose": "edit",
+        "samples": [{"path": "clip.mkv", "start": 0, "seconds": 3}],
+        "variants": [{"id": "ignored"}],
+        "encoders": ["ignored"],
+        "preset_id": preset["id"],
+        "quality_floor": 92.5,
+        "max_gib_hour": 4.5,
+        "budget_minutes": 8,
+    }
+
+    def start(**options):
+        return _req(
+            f"{base}/api/bench/start", method="POST", body=body | options, token=state.csrf_token
+        )
+
+    for invalid in (
+        {"purpose": "other"},
+        {"search": "bayesian"},
+        {"goal": "", "search": "bayesian"},
+        {"goal": "smallest", "min_improvement_pct": 3},
+        {"goal": "smallest", "search": "unknown"},
+        *(
+            {"goal": "fastest", "search": "bayesian", "min_improvement_pct": value}
+            for value in (-1, 101, True, "2", None)
+        ),
+        {"preset_id": ""},
+        {"preset_id": preset["path"]},
+        {"quality_floor": 92.1},
+        {"max_gib_hour": 0},
+        {"goal": "unknown"},
+    ):
+        assert start(**invalid)[0] == 400
+    assert not seen
+    assert start(variants=[])[0] == 202
+    state.bench_thread.join(10)
+    cfg = seen.pop()
+    assert cfg["goal"] == "check" and cfg["purpose"] == "edit"
+    assert "search" not in cfg and "min_improvement_pct" not in cfg
+    assert cfg["scoring"] == "vmaf" and cfg["depth"] == "thorough"
+    assert cfg["encoders"] == [preset["encoder"]] and cfg["efforts"] == [preset["effort"]]
+    assert cfg["seed_quality"] == preset["quality"]
+    assert cfg["variants"][0]["pixel_format"] == preset["pixel_format"]
+    assert cfg["predict_targets"] == [92.5]
+    assert cfg["budget_minutes"] == 8 and cfg["max_gib_hour"] == 4.5
+    for goal in ("smallest", "fastest"):
+        threshold = {"min_improvement_pct": 1.25} if goal == "smallest" else {}
+        assert (
+            start(
+                goal=goal,
+                search="bayesian",
+                **threshold,
+                purpose="",
+                preset_id="",
+                variants=[
+                    {
+                        "id": "source",
+                        "label": "Source",
+                        "resolution": "original",
+                        "pixel_format": "source",
+                    }
+                ],
+                encoders=["libx265"],
+            )[0]
+            == 202
+        )
+        state.bench_thread.join(10)
+        cfg = seen.pop()
+        assert cfg["search"] == "bayesian"
+        assert cfg["min_improvement_pct"] == threshold.get("min_improvement_pct", 0)
+        assert cfg["goal"] == goal and "purpose" not in cfg and "seed_quality" not in cfg
+
+
+def test_blind_test_rejects_stale_or_running_projects(live_server):
+    base, state, root = live_server
+    state.active_run_dir = root
+    state.active_run_id = state.register_run(root)
+    url = f"{base}/api/bench/blind"
+    body = {"run_id": "stale", "action": "summary", "purpose": "keep"}
+    assert _req(url, method="POST", body=body)[0] == 403
+    status, data = _req(url, method="POST", body=body, token=state.csrf_token)
+    assert status == 400 and "active run changed" in data["error"]
+    body["run_id"] = state.active_run_id
+    state.bench_running = True
+    status, data = _req(url, method="POST", body=body, token=state.csrf_token)
+    assert status == 400 and "finish" in data["error"]
+    assert _req(f"{url}-clip?run={state.active_run_id}&session=bad&view=normal")[0] == 400
+
+
+@pytest.fixture
+def checkpoint_server(live_server, monkeypatch):
+    from archivebench import ui
+
+    base, state, root = live_server
+    monkeypatch.setattr(state, "hardware_summary", lambda: {})
+    monkeypatch.setattr(ui, "snapshot_sensors", lambda: {})
+    monkeypatch.setattr(ui, "detect_scoring_backends", lambda: {})
+    monkeypatch.setattr(ui, "load_eye_profile", lambda: None)
+    resumed = []
+
+    def resume(config, output, **kwargs):
+        resumed.append((output, config, kwargs.get("expected_checkpoint")))
+        return {"strategy": "progressive", "status": "interrupted", "config": config, "trials": []}
+
+    monkeypatch.setattr(ui, "run_progressive", resume)
+    state.active_run_dir = root
+    run_id = state.active_run_id = state.register_run(root)
+
+    def post(route, **body):
+        return _req(
+            f"{base}/api/{route}",
+            method="POST",
+            token=state.csrf_token,
+            body={"run_id": run_id, **body},
+        )
+
+    return base, state, root, post, resumed
+
+
+def test_running_checkpoint_is_read_only_until_resumed(checkpoint_server, monkeypatch):
+    import platform
+
+    from archivebench import locks, ui
+
+    base, state, root, post, resumed = checkpoint_server
+    monkeypatch.setattr(ui, "save_pack_to_library", lambda *args, **kwargs: [])
+    result = {
+        "strategy": "progressive",
+        "status": "running",
+        "config": {
+            "strategy": "progressive",
+            "depth": "scout",
+            "budget_minutes": 3,
+            "samples": [{"path": "clip.mkv"}],
+            "variants": [{"id": "source"}],
+        },
+        "trials": [],
+        "preset_pack": {"quality_floor": 92, "slots": []},
+    }
+    state.last_result = result
+    path = root / "results.json"
+    path.write_text(json.dumps(result))
+    lock = root / ".lock"
+    owner = root / locks.OWNER
+
+    def check(message):
+        before = {p: p.read_bytes() for p in root.iterdir() if p.is_file()}
+        status, data = _req(f"{base}/api/state")
+        assert status == 200 and not data["bench_running"]
+        saved = data["last_result"]
+        assert saved["status"] == "running" and saved["preset_pack"]["quality_floor"] == 92
+        assert message in saved["bench_notice"]
+        for route, body in (
+            ("bench/optimize", {"preferences": {}}),
+            ("bench/optimize", {"action": "save-preset", "preferences": {}}),
+            ("bench/blind", {"action": "summary", "purpose": "keep"}),
+            ("presets/save-pack", {}),
+            ("bench/pack-floor", {"quality_floor": 94}),
+            ("bench/calibrate-submit", {}),
+            ("bench/refine", {}),
+        ):
+            assert post(route, **body) == (400, {"error": saved["bench_notice"]})
+        assert {p: p.read_bytes() for p in root.iterdir() if p.is_file()} == before
+        return saved["resume_checkpoint"]
+
+    checkpoint = check("same output folder")
+    assert checkpoint
+    lock.write_text("123")
+    assert check("Wait for the benchmark") is None
+    assert post("bench/resume", checkpoint=checkpoint)[0] == 400
+    owner.write_text(json.dumps({"host": "other-machine", "pid": 123}))
+    monkeypatch.setattr(locks, "process_alive", lambda *_: False)
+    assert check("Wait for the benchmark") is None
+    assert post("bench/resume", checkpoint=checkpoint)[0] == 400
+    owner.write_text(json.dumps({"host": platform.node(), "pid": 123}))
+    monkeypatch.setattr(locks, "process_alive", lambda *_: True)
+    assert check("Wait for the benchmark") is None
+    assert post("bench/resume", checkpoint=checkpoint)[0] == 400
+    assert post("bench/upgrade", depth="quick")[0] == 400
+    monkeypatch.setattr(locks, "process_alive", lambda *_: False)
+    assert check("same output folder") == checkpoint
+    assert post("bench/resume", checkpoint=checkpoint)[0] == 202
+    state.bench_thread.join(5)
+    assert resumed.pop() == (root, result["config"], checkpoint)
+    assert post("bench/upgrade", depth="quick")[0] == 202
+    state.bench_thread.join(5)
+    assert resumed.pop()[0] == root
+
+    for status in ("interrupted", "completed"):
+        path.write_text(json.dumps({**result, "status": status}))
+        saved = _req(f"{base}/api/state")[1]["last_result"]
+        assert saved["status"] == status and not saved["bench_notice"]
+        assert post("presets/save-pack")[0] == 200
+        assert lock.read_text() == "123"
+
+
+def test_resume_uses_exact_saved_controls_and_active_formats(checkpoint_server):
+    base, state, root, post, resumed = checkpoint_server
+    lane = {"id": "source", "pixel_format": "source", "label": "Source"}
+    config = {
+        "strategy": "progressive",
+        "budget_minutes": 7.25,
+        "scoring": "vmaf",
+        "variants": [lane],
+        "encoders": ["libx265"],
+        "efforts": ["compact"],
+        "samples": [{"path": "clip.mkv", "start": 1, "seconds": 3}],
+        "predict_targets": [95.5],
+    }
+    for depth, goal in (
+        ("quick", {}),
+        ("standard", {}),
+        ("thorough", {}),
+        ("thorough", {"goal": "check", "seed_quality": 21, "quality_floor": 95.5}),
+        (
+            "thorough",
+            {
+                "goal": "fastest",
+                "search": "bayesian",
+                "min_improvement_pct": 3.5,
+                "max_gib_hour": 2,
+                "quality_floor": 95.5,
+                "purpose": "client",
+            },
+        ),
+    ):
+        expected = dict(config, depth=depth, **goal)
+        saved = dict(expected, active_variant_ids=["source"])
+        if not goal:
+            saved["variants"] = [{"id": "previous"}, lane]
+        result = {
+            "strategy": "progressive",
+            "config": saved,
+            "trials": [],
+            "status": "budget_exhausted" if depth == "thorough" else "interrupted",
+        }
+        if goal:
+            result["discovery"] = {
+                "frozen": True,
+                "winner": {"encoder": "libx265", "quality": 21, "effort": "compact"},
+            }
+        path = root / "results.json"
+        path.write_text(json.dumps(result))
+        checkpoint = _req(f"{base}/api/state")[1]["last_result"]["resume_checkpoint"]
+        assert checkpoint and not resumed
+        status, reply = post("bench/resume", checkpoint=checkpoint)
+        assert status == 202 and reply["run_id"] == state.active_run_id
+        state.bench_thread.join(5)
+        assert resumed.pop() == (root, expected, checkpoint)
+        assert json.loads(path.read_text()) == result
+
+
+def test_resume_refuses_changed_or_ineligible_checkpoints(checkpoint_server):
+    base, state, root, post, resumed = checkpoint_server
+    path = root / "results.json"
+    config = {
+        "strategy": "progressive",
+        "depth": "quick",
+        "budget_minutes": 3,
+        "samples": [{"path": "clip.mkv"}],
+        "variants": [{"id": "source"}],
+    }
+    result = {"strategy": "progressive", "status": "interrupted", "config": config}
+
+    def publish(**changes):
+        path.write_text(json.dumps({**result, **changes}))
+        return _req(f"{base}/api/state")[1]["last_result"]["resume_checkpoint"]
+
+    checkpoint = publish()
+    assert checkpoint
+    for extra in (
+        {"run_id": "old"},
+        {"run_dir": str(root)},
+        {"output_dir": "other"},
+        {"budget_minutes": 5},
+        {"depth": "thorough"},
+        {"goal": "fastest"},
+        {"search": "bayesian"},
+        {"variants": []},
+        {"quality_floor": 80},
+    ):
+        assert post("bench/resume", checkpoint=checkpoint, **extra)[0] == 400
+    assert post("bench/resume")[0] == 400
+    state.bench_running = True
+    assert post("bench/resume", checkpoint=checkpoint)[0] == 400
+    state.bench_running = False
+    assert publish(config={**config, "budget_minutes": 10}) != checkpoint
+    assert post("bench/resume", checkpoint=checkpoint)[0] == 400
+    for changes in (
+        {"strategy": "fixed"},
+        {"status": "completed"},
+        {"status": "failed"},
+        {"config": {**config, "strategy": "fixed"}},
+        {"config": {**config, "budget_minutes": 0}},
+        {"config": {**config, "active_variant_ids": ["old"]}},
+        {"config": {**config, "active_variant_ids": []}},
+    ):
+        assert publish(**changes) is None
+        assert post("bench/resume", checkpoint=checkpoint)[0] == 400
+    assert not resumed
+
+
+def test_optimization_active_run_profiles_and_exact_preset(live_server, monkeypatch):
+    from archivebench.report import public_result
+
+    base, state, root = live_server
+    monkeypatch.setenv("LOCALAPPDATA", str(root))
+    state.active_run_dir = root
+    state.active_run_id = state.register_run(root)
+    path = root / "results.json"
+    variant = {"id": "source", "label": "Match", "pixel_format": "source", "resolution": "original"}
+    sample = {"path": "C:/private/clip.mkv", "start": 0, "seconds": 1}
+    key = {"variant": "source", "encoder": "libx264", "quality": 21, "effort": "compact"}
+    trial = {
+        **key,
+        "sample": "sample-1",
+        "vmaf": 96,
+        "bytes": 1000,
+        "encode_seconds": 1,
+        "pixel_format": "yuv420p",
+    }
+    result: dict = {
+        "identity": "test",
+        "status": "completed",
+        "config": {
+            "strategy": "progressive",
+            "variants": [variant],
+            "samples": [sample],
+            "validation_samples": [{**sample, "start": 2}],
+        },
+        "samples": [
+            {"id": "sample-1", "seconds": 1, "source_id": "one"},
+            {"id": "validation-1", "seconds": 1, "stage": "validation", "start": 2},
+        ],
+        "validation_required": 1,
+        "trials": [],
+        "skipped": [],
+        "optimization": {"private": "stale"},
+    }
+
+    def request(**body):
+        return _req(
+            f"{base}/api/bench/optimize",
+            method="POST",
+            body={"run_id": state.active_run_id, "preferences": {}} | body,
+            token=state.csrf_token,
+        )
+
+    def choices(analysis, domain="exploration"):
+        return analysis["variants"]["source"][domain]["choices"]
+
+    path.write_text(json.dumps(result))
+    assert choices(request()[1]["analysis"])["personal"] is None
+    for bad in (
+        {"run_id": "wrong"},
+        {"run_dir": str(root)},
+        {"preferences": {"extra": 0}},
+        {"preferences": {"tolerance": None}},
+        {"action": "save", "purpose": "wrong"},
+        {"action": "unknown"},
+    ):
+        assert request(**bad)[0] == 400
+    state.bench_running = True
+    assert request()[0] == 400
+    state.bench_running = False
+    result["trials"] = [trial]
+    path.write_text(json.dumps(result))
+    status, data = request(
+        action="save", purpose="edit", preferences={"priority": "time", "quality_floor": 95}
+    )
+    assert status == 200
+    status, loaded = _req(
+        f"{base}/api/bench/optimize",
+        method="POST",
+        body={"run_id": state.active_run_id, "action": "load", "purpose": "edit"},
+        token=state.csrf_token,
+    )
+    assert status == 200 and loaded == data
+    analysis = loaded["analysis"]
+    point = choices(analysis)["personal"]
+    assert point["evidence_status"] == "provisional"
+    assert choices(analysis, "validated")["personal"] is None
+    body = {
+        "action": "save-preset",
+        "domain": "exploration",
+        "personal": point,
+        "preferences": analysis["preferences"],
+        "quality_floor": 95,
+        "identity": "test",
+    }
+    for bad in (
+        {"quality_floor": 92},
+        {"domain": "validated"},
+        {"identity": "other"},
+        {"personal": {**point, "effort": "fast"}},
+        {"personal": {**point, "evidence_status": "validated"}},
+    ):
+        assert request(**(body | bad))[0] == 400
+    status, saved = request(**body)
+    assert status == 200
+    preset = saved["library"]["user"][0]["preset"]
+    assert all(preset["settings"][k] == v for k, v in key.items())
+    assert (
+        not preset["settings"]["validated"] and preset["evidence"]["visual_status"] == "unreviewed"
+    )
+    assert json.loads(path.read_text()) == result
+    result["config"] = {**result["config"], "goal": "fastest", "quality_floor": 93}
+    result["discovery"] = {"winner": key, "status": "validated"}
+    result["preset_pack"] = {"quality_floor": 80}
+    result["validation_shortlist"] = [key]
+    result["trials"].append({**trial, "sample": "validation-1", "stage": "validation", "vmaf": 94})
+    path.write_text(json.dumps(result))
+    assert request(**body)[0] == 400
+    assert choices(request(preferences=analysis["preferences"])[1]["analysis"])["personal"] is None
+    public = public_result(result)
+    assert public["optimization"]["preferences"]["priority"] == "balanced"
+    assert "private" not in json.dumps(public)
+    confirmed = choices(public["optimization"], "validated")["personal"]
+    assert confirmed["validation_vmaf"] == 94
+    assert (
+        request(
+            action="save-preset",
+            domain="validated",
+            personal=confirmed,
+            quality_floor=93,
+            identity="test",
+        )[0]
+        == 200
+    )
+    result["trials"].pop()
+    path.write_text(json.dumps(result))
+    assert (
+        request(
+            action="save-preset",
+            domain="validated",
+            personal=confirmed,
+            quality_floor=93,
+            identity="test",
+        )[0]
+        == 400
+    )
+    assert choices(public_result(result)["optimization"])["personal"] is None
+    result["trials"].append({**trial, "sample": "validation-1", "stage": "validation", "vmaf": 91})
+    path.write_text(json.dumps(result))
+    assert choices(public_result(result)["optimization"])["personal"] is None
+    status, reply = _req(
+        f"{base}/api/presets/save-pack",
+        method="POST",
+        body={"run_id": state.active_run_id},
+        token=state.csrf_token,
+    )
+    assert status == 400 and "fresh checks" in reply["error"]
+
+
+def test_single_goal_cannot_upgrade_to_pack(live_server):
+    base, state, root = live_server
+    (root / "results.json").write_text(json.dumps({"config": {"goal": "check"}}), encoding="utf-8")
+    status, reply = _req(
+        f"{base}/api/bench/upgrade",
+        method="POST",
+        body={"run_dir": str(root), "depth": "quick"},
+        token=state.csrf_token,
+    )
+    assert status == 400 and "new benchmark" in reply["error"]
+
+
+def test_historical_pack_rebuilt_for_display_and_save(live_server, monkeypatch):
+    base, state, root = live_server
+    stale = {"quality_floor": 91, "slots": [{"evidence_status": "validated"}]}
+    result = {
+        "config": {"strategy": "progressive"},
+        "preset_pack": stale,
+        "pareto_analysis": {"summary": "stale"},
+        "trials": [],
+    }
+    state.last_result = result
+    state.active_run_dir = root
+    (root / "results.json").write_text(json.dumps(result), encoding="utf-8")
+    monkeypatch.setattr(state, "hardware_summary", lambda: {})
+    status, data = _req(f"{base}/api/state")
+    assert status == 200
+    current = data["last_result"]["preset_pack"]
+    assert current["slots"] == [] and current["quality_floor"] == 91
+    assert data["last_result"]["pareto_analysis"] == current["pareto_analysis"]
+    saved = []
+    monkeypatch.setattr(
+        "archivebench.ui.save_pack_to_library", lambda pack, *args, **kwargs: saved.append(pack)
+    )
+    status, _ = _req(
+        f"{base}/api/presets/save-pack",
+        method="POST",
+        body={"preset_pack": stale},
+        token=state.csrf_token,
+    )
+    assert status == 200 and saved == [current]
 
 
 def test_closing_waits_for_the_running_job(monkeypatch, tmp_path):

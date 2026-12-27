@@ -28,9 +28,10 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
-from . import brand, core
+from . import brand, core, optimization
 from .acceptance import inspect_acceptance, record_acceptance
 from .archive import EXTENSIONS, cleanup, read_manifest, safe
+from .blind import BlindComparison
 from .calibration import (
     apply_quality_floor,
     load_eye_profile,
@@ -40,13 +41,19 @@ from .calibration import (
 from .estimates import clip_duration_sync, duration_label, measured_rate
 from .hardware import inventory
 from .jobs import plan_report, run_job
+from .locks import benchmark_blocker
 from .media import safe_asset_path
 from .presets import make_preset, resolve_settings, starter_paths
 from .progressive import (
     DEPTHS,
+    _config_key,
+    aggregate_configs,
+    build_preset_pack,
     hardware_matrix,
+    make_slot_preset,
     refine_progressive,
     run_progressive,
+    saved_floor,
     save_pack_to_library,
     suggest_scenes,
 )
@@ -99,6 +106,7 @@ class SessionState:
         runs_root: Path | None = None,
     ) -> None:
         self.lock = threading.RLock()
+        self.blind = BlindComparison()
         self.csrf_token = secrets.token_urlsafe(24)
         self.preset_dir = safe(preset_directory or DEFAULT_PRESET_DIR)
         self.preset_dir.mkdir(parents=True, exist_ok=True)
@@ -187,6 +195,14 @@ class SessionState:
             run_id = uuid4().hex[:12]
             self.runs[run_id] = resolved
             return run_id
+
+    def completed_run(self, run_id: str) -> Path:
+        with self.lock:
+            if self.bench_running:
+                raise ValueError("Wait for the benchmark to finish")
+            if not self.active_run_dir or not run_id or run_id != self.active_run_id:
+                raise ValueError("The active run changed. Reload the results.")
+            return self.active_run_dir
 
 
 def _preset_entry(path: Path, source: str) -> dict[str, Any] | None:
@@ -294,18 +310,130 @@ def _allowed_run_asset(run_dir: Path, rel: str) -> Path:
     return resolved
 
 
+def _current_pack(result: dict[str, Any]) -> dict[str, Any] | None:
+    pack = result.get("preset_pack")
+    if result.get("config", {}).get("strategy") == "progressive" and pack:
+        return build_preset_pack(result, quality_floor=saved_floor(result))
+    return None
+
+
+def _resume_config(result: dict[str, Any]) -> dict[str, Any] | None:
+    config = result.get("config", {})
+    budget = config.get("budget_minutes")
+    if (
+        result.get("strategy") != "progressive"
+        or config.get("strategy") != "progressive"
+        or result.get("status") not in ("running", "interrupted", "budget_exhausted")
+        or config.get("depth") not in DEPTHS
+        or type(budget) not in (int, float)
+        or not 0 < budget < float("inf")
+        or not config.get("samples")
+        or not config.get("variants")
+    ):
+        return None
+    try:
+        return _saved_config(result)
+    except KeyError, TypeError, ValueError:
+        return None
+
+
+def _saved_config(result: dict[str, Any], *, restore_variants: bool = True) -> dict[str, Any]:
+    config = result["config"].copy()
+    active = config.pop("active_variant_ids", None)
+    if restore_variants and active is not None:
+        policies = {v["id"]: v for v in config["variants"]}
+        if (
+            not isinstance(active, list)
+            or not active
+            or len(set(active)) != len(active)
+            or any(key not in policies for key in active)
+        ):
+            raise ValueError("Could not restore the selected formats")
+        config["variants"] = [policies[key] for key in active]
+    return config
+
+
 def _sanitize_result_for_ui(
-    result: dict[str, Any] | None, run_id: str | None
+    result: dict[str, Any] | None, run_id: str | None, root: Path | None
 ) -> dict[str, Any] | None:
     if result is None:
         return None
     cleaned = json.loads(json.dumps(result))
+    if pack := _current_pack(result):
+        cleaned["preset_pack"] = pack
+        cleaned["pareto_analysis"] = pack.get("pareto_analysis")
     cleaned["run_id"] = run_id
+    busy = benchmark_blocker(root) if root else None
+    # The run ID names a folder. Bind the click to the checkpoint the user actually saw.
+    cleaned["resume_checkpoint"] = (
+        core.fingerprint(result) if root and not busy and _resume_config(result) else None
+    )
+    cleaned["bench_notice"] = busy
+    if root and not busy and result.get("status") == "running":
+        cleaned["bench_notice"] = benchmark_blocker(root, "running")
     return cleaned
 
 
 def _slug_filename(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-") or "preset"
+
+
+def _checked_result(root: Path) -> dict[str, Any]:
+    result = json.loads((root / "results.json").read_bytes())
+    if reason := benchmark_blocker(root, result.get("status")):
+        raise ValueError(reason)
+    return result
+
+
+def _optimize(state: SessionState, body: dict[str, Any]) -> dict[str, Any]:
+    action = body.get("action", "analyze")
+    fields = {
+        "analyze": {"preferences"},
+        "load": {"purpose"},
+        "save": {"preferences", "purpose"},
+        "save-preset": {"preferences", "domain", "personal", "quality_floor", "identity"},
+    }
+    if action not in fields or body.keys() - {"action", "run_id"} - fields[action]:
+        raise ValueError("Unknown optimization action or field")
+    with state.lock:
+        root = state.completed_run(body["run_id"])
+        result = _checked_result(root)
+        values = (
+            optimization.load_preferences(body["purpose"])
+            if action == "load"
+            else body["preferences"]
+        )
+        if not isinstance(values, dict):
+            raise ValueError("Invalid optimization preferences")
+        analysis = optimization.analyze(result, **values)
+        if action == "save":
+            optimization.save_preferences(body["purpose"], analysis["preferences"])
+        if action != "save-preset":
+            return {"analysis": analysis}
+
+        point = body["personal"]
+        domain = body["domain"]
+        if not isinstance(point, dict) or domain not in ("validated", "exploration"):
+            raise ValueError("Select a current measured setting")
+        choices = analysis["variants"][point["variant"]][domain]["choices"]
+        if (
+            point != choices["personal"]
+            or body["quality_floor"] != analysis["quality_floor"]
+            or body["identity"] != result.get("identity")
+            or (analysis["frozen"] and domain != "validated")
+        ):
+            raise ValueError("The measured choice changed or did not qualify. Refresh the results.")
+        row = next(r for r in aggregate_configs(result) if _config_key(r) == _config_key(point))
+        slot = {
+            "id": "personal",
+            "label": "Personal choice"
+            if point["evidence_status"] == "validated"
+            else "Measured starting point",
+            "target_vmaf": analysis["quality_floor"],
+        }
+        slot["preset"] = make_slot_preset(result, row, slot)
+        saved = save_pack_to_library({"slots": [{**row, **slot}]}, state.preset_dir)
+        return {"saved": saved, "library": _list_presets(state)}
 
 
 def _is_local_host(header: str) -> bool:
@@ -368,9 +496,12 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
 
         def _run_dir(self, body: dict[str, Any]) -> Path:
             with state.lock:
+                if state.bench_running:
+                    raise ValueError("Wait for the benchmark to finish")
                 run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
             if run_dir is None:
                 raise ValueError("No benchmark run loaded")
+            _checked_result(run_dir)
             return run_dir
 
         def _check_csrf(self) -> bool:
@@ -388,6 +519,10 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
             boot_json = json.dumps(boot, ensure_ascii=True).replace("<", "\\u003c")
             return (
                 template.replace("__CSRF__", state.csrf_token)
+                .replace(
+                    "__OPTIMIZATION_CSS__",
+                    (ASSETS_DIR / "optimization.css").read_text(encoding="utf-8"),
+                )
                 .replace("__BOOT__", boot_json)
                 .encode("utf-8")
             )
@@ -429,6 +564,13 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
 
                 if path == "/api/state":
                     with state.lock:
+                        result = state.last_result
+                        root = None if state.bench_running else state.active_run_dir
+                        if root and (root / "results.json").is_file():
+                            # A separate benchmark process may have stopped or resumed since launch.
+                            result = json.loads((root / "results.json").read_bytes())
+                        else:
+                            root = None
                         payload = {
                             "hardware": None,
                             "preset_directory": str(state.preset_dir),
@@ -441,7 +583,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                             if state.active_run_dir
                             else None,
                             "last_result": _sanitize_result_for_ui(
-                                state.last_result, state.active_run_id
+                                result, state.active_run_id, root
                             ),
                             "last_archive_status": state.last_archive_status,
                             "depths": DEPTHS,
@@ -460,6 +602,16 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 if path == "/api/fs":
                     raw_path = query.get("path", [""])[0]
                     self._send_json(HTTPStatus.OK, _list_fs(raw_path))
+                    return
+
+                if path == "/api/bench/blind-clip":
+                    run_id = query.get("run", [""])[0]
+                    state.completed_run(run_id)
+                    data = state.blind.clip(
+                        query.get("session", [""])[0], run_id, query.get("view", [""])[0]
+                    )
+                    self._send_headers(HTTPStatus.OK, "video/mp4", len(data))
+                    self.wfile.write(data)
                     return
 
                 if path == "/api/run-asset":
@@ -579,6 +731,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 scenes = suggest_scenes(
                     raw_paths,
                     count=int(body.get("count", 3)),
+                    reserve_validation=bool(body.get("reserve_validation")),
                     sample_seconds=float(body.get("sample_seconds", 5.0)),
                 )
                 self._send_json(HTTPStatus.OK, {"scenes": scenes})
@@ -588,8 +741,35 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 self._start_bench(body, upgrade=False)
                 return
 
+            if path == "/api/bench/optimize":
+                self._send_json(HTTPStatus.OK, _optimize(state, body))
+                return
+
+            if path == "/api/bench/blind":
+                root = state.completed_run(body["run_id"])
+                self._send_json(HTTPStatus.OK, state.blind.request(root, body))
+                return
+
             if path == "/api/bench/upgrade":
                 self._start_bench(body, upgrade=True)
+                return
+
+            if path == "/api/bench/resume":
+                if body.keys() != {"run_id", "checkpoint"}:
+                    raise ValueError("Resume uses only the saved settings and budget")
+                with state.lock:
+                    root = state.completed_run(body["run_id"])
+                    if state.runs.get(body["run_id"]) != root:
+                        raise ValueError("The active run changed. Reload the results.")
+                    if reason := benchmark_blocker(root):
+                        raise ValueError(reason)
+                    saved = json.loads(safe(root / "results.json", root).read_bytes())
+                    cfg = _resume_config(saved)
+                    if not cfg or core.fingerprint(saved) != body["checkpoint"]:
+                        raise ValueError(
+                            "This checkpoint changed or cannot resume. Reload the results."
+                        )
+                    self._launch_bench(cfg, root, checkpoint=body["checkpoint"])
                 return
 
             if path == "/api/bench/stop":
@@ -640,7 +820,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         "quality": res.get("quality"),
                         "added_count": len(res.get("added", [])),
                         "note": res.get("note", ""),
-                        "result": _sanitize_result_for_ui(updated, run_id),
+                        "result": _sanitize_result_for_ui(updated, run_id, run_dir),
                     },
                 )
                 return
@@ -732,7 +912,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     {
                         **cal,
                         "run_id": run_id,
-                        "result": _sanitize_result_for_ui(updated, run_id),
+                        "result": _sanitize_result_for_ui(updated, run_id, run_dir),
                         "library": _list_presets(state),
                     },
                 )
@@ -765,16 +945,22 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     {
                         **res,
                         "run_id": run_id,
-                        "result": _sanitize_result_for_ui(updated, run_id),
+                        "result": _sanitize_result_for_ui(updated, run_id, run_dir),
                     },
                 )
                 return
 
             if path == "/api/presets/save-pack":
                 with state.lock:
-                    pack = body.get("preset_pack") or (
-                        state.last_result.get("preset_pack") if state.last_result else None
-                    )
+                    if state.bench_running:
+                        raise ValueError("Wait for the benchmark to finish before saving presets")
+                    if body.get("run_id") and body["run_id"] != state.active_run_id:
+                        raise ValueError("The active run changed. Reload before saving presets.")
+                    run_dir = state.active_run_dir
+                if not run_dir or not (run_dir / "results.json").is_file():
+                    raise ValueError("No benchmark run loaded")
+                result = _checked_result(run_dir)
+                pack = _current_pack(result)
                 if not pack:
                     raise ValueError("No Preset Pack available yet; run a benchmark first")
                 target_dir = (
@@ -1078,116 +1264,148 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 if state.bench_running:
                     self._send_json(HTTPStatus.CONFLICT, {"error": "Benchmark is already running"})
                     return
+                goal = body.get("goal")
+                if "search" in body or "min_improvement_pct" in body:
+                    if goal not in ("smallest", "fastest") or body.get("search") != "bayesian":
+                        raise ValueError("Bayesian search requires a smallest or fastest goal")
+                    if "min_improvement_pct" in body and body["min_improvement_pct"] is None:
+                        raise ValueError("Provide a numeric minimum expected improvement")
+                if goal and upgrade:
+                    raise ValueError("Start a new benchmark to change the goal")
+                depth = "thorough" if goal else str(body.get("depth", "quick"))
+                if depth not in DEPTHS:
+                    raise ValueError(f"Unsupported depth: {depth}")
+                budget = float(body.get("budget_minutes", DEPTHS[depth]["budget_minutes"]))
+                if not 0 < budget < float("inf"):
+                    raise ValueError("Set a positive finite time budget")
+                cfg: dict[str, Any] = {"version": 1, "strategy": "progressive", "scoring": "auto"}
                 if upgrade:
                     run_dir = Path(body["run_dir"]) if body.get("run_dir") else state.active_run_dir
                     if run_dir is None or not (run_dir / "results.json").is_file():
                         raise ValueError("No existing progressive run to upgrade")
+                    if reason := benchmark_blocker(run_dir):
+                        raise ValueError(reason)
                     prior = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
-                    cfg = dict(prior["config"])
-                    depth = str(body.get("depth", "quick"))
-                    if depth not in DEPTHS:
-                        raise ValueError(f"Unsupported depth: {depth}")
-                    cfg["depth"] = depth
-                    cfg["budget_minutes"] = float(
-                        body.get("budget_minutes", DEPTHS[depth]["budget_minutes"])
-                    )
-                    if body.get("samples"):
-                        cfg["samples"] = body["samples"]
-                    if body.get("variants"):
-                        cfg["variants"] = body["variants"]
-                    if body.get("encoders"):
-                        cfg["encoders"] = body["encoders"]
-                    if body.get("efforts"):
-                        cfg["efforts"] = body["efforts"]
-                    if body.get("scoring") in ("auto", "vmaf", "fast"):
-                        cfg["scoring"] = body["scoring"]
+                    cfg.update(_saved_config(prior, restore_variants=not body.get("variants")))
+                    if cfg.get("goal"):
+                        raise ValueError("Start a new benchmark for a different goal or depth")
                 else:
-                    depth = str(body.get("depth", "quick"))
-                    if depth not in DEPTHS:
-                        raise ValueError(f"Unsupported depth: {depth}")
-                    samples = list(body.get("samples", []))
-                    if not samples:
+                    if not body.get("samples"):
                         raise ValueError("Select at least one scene sample")
-                    variants = list(body.get("variants", []))
-                    if not variants:
+                    if not body.get("variants") and not (goal and body.get("preset_id")):
                         raise ValueError("Select at least one format lane")
-                    cfg = {
-                        "version": 1,
-                        "strategy": "progressive",
-                        "depth": depth,
-                        "scoring": str(body.get("scoring", "auto")),
-                        "budget_minutes": float(
-                            body.get("budget_minutes", DEPTHS[depth]["budget_minutes"])
-                        ),
-                        "variants": variants,
-                        "samples": samples,
-                    }
-                    if body.get("encoders"):
-                        cfg["encoders"] = list(body["encoders"])
-                    if body.get("efforts"):
-                        cfg["efforts"] = list(body["efforts"])
                     run_name = time.strftime("bench-%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6]
                     run_dir = (
                         Path(body["output_dir"])
                         if body.get("output_dir")
                         else (state.runs_root / run_name)
                     )
+                previous = DEPTHS.get(cfg.get("depth", ""), {})
+                # Older runs saved normalized defaults without marking explicit overrides.
+                overrides = list(cfg.get("depth_overrides", []))
+                for key in ("efforts", "predict_targets"):
+                    if key in body and (key != "efforts" or body[key]):
+                        cfg[key] = list(body[key])
+                        if key not in overrides:
+                            overrides.append(key)
+                    elif key not in overrides:
+                        if key not in cfg or cfg[key] == previous.get(key):
+                            cfg[key] = DEPTHS[depth][key]
+                        else:
+                            overrides.append(key)
+                cfg.update(depth=depth, budget_minutes=budget, depth_overrides=overrides)
+                for key in ("samples", "variants", "encoders"):
+                    if body.get(key):
+                        cfg[key] = list(body[key])
+                if body.get("scoring") in ("auto", "vmaf", "fast"):
+                    cfg["scoring"] = body["scoring"]
+                if goal:
+                    from .discovery import configure
+
+                    preset = None
+                    if preset_id := body.get("preset_id"):
+                        library = _list_presets(state)
+                        preset = next(
+                            (
+                                p["preset"]
+                                for p in library["user"] + library["starters"]
+                                if p["id"] == preset_id
+                            ),
+                            None,
+                        )
+                        if preset is None:
+                            raise ValueError("Choose a preset from the current library")
+                    if purpose := body.get("purpose"):
+                        if purpose not in ("keep", "edit", "client"):
+                            raise ValueError("Choose keep, edit or client")
+                        cfg["purpose"] = purpose
+                    limit = body.get("max_gib_hour")
+                    configure(
+                        cfg,
+                        goal=goal,
+                        floor=float(body["quality_floor"]),
+                        preset=preset,
+                        max_gib_hour=float(limit) if limit is not None else None,
+                        search=body.get("search"),
+                        min_improvement_pct=body.get("min_improvement_pct"),
+                    )
                 run_dir = safe(run_dir)
-                run_id = state.register_run(run_dir)
-                state.active_run_id = run_id
-                state.active_run_dir = run_dir
                 if not upgrade:
                     state.last_result = None
-                state.bench_running = True
-                state.bench_stop.clear()
+                self._launch_bench(cfg, run_dir)
+
+        def _launch_bench(
+            self, cfg: dict[str, Any], run_dir: Path, *, checkpoint: str | None = None
+        ) -> None:
+            # The caller holds state.lock from the eligibility checks through worker startup.
+            run_id = state.register_run(run_dir)
+            state.active_run_id = run_id
+            state.active_run_dir = run_dir
+            state.bench_running = True
+            state.bench_stop.clear()
+            # A reconnected tab may have missed the start. Carry the run identity
+            # with progress and results so it can discard the previous project.
+            started = {
+                "run_id": run_id,
+                "run_dir": str(run_dir),
+                "depth": cfg["depth"],
+                "budget_minutes": cfg["budget_minutes"],
+            }
 
             def worker() -> None:
                 try:
 
                     def on_event(event: dict[str, Any]) -> None:
-                        state.broadcast({"type": "bench_event", "run_id": run_id, "event": event})
+                        state.broadcast({"type": "bench_event", **started, "event": event})
 
                     res = run_progressive(
                         cfg,
                         run_dir,
                         on_event=on_event,
                         stop_requested=state.bench_stop.is_set,
+                        expected_checkpoint=checkpoint,
                     )
+                    event = {
+                        "type": "bench_finished",
+                        **started,
+                        "status": res["status"],
+                        "result": _sanitize_result_for_ui(res, run_id, run_dir),
+                    }
                     with state.lock:
                         state.last_result = res
-                    state.broadcast(
-                        {
-                            "type": "bench_finished",
-                            "run_id": run_id,
-                            "status": res["status"],
-                            "result": _sanitize_result_for_ui(res, run_id),
-                        }
-                    )
                 except Exception as error:
-                    state.broadcast(
-                        {
-                            "type": "bench_error",
-                            "run_id": run_id,
-                            "error": str(error),
-                        }
-                    )
-                finally:
-                    with state.lock:
-                        state.bench_running = False
+                    event = {"type": "bench_error", "run_id": run_id, "error": str(error)}
+                with state.lock:
+                    state.bench_running = False
+                    state.broadcast(event)
 
             thread = threading.Thread(target=worker, daemon=True)
-            with state.lock:
-                state.bench_thread = thread
+            state.bench_thread = thread
+            # Other tabs receive no POST response, and even the initiating tab
+            # can receive an immediate failure before it handles that response.
+            state.broadcast({"type": "bench_started", **started})
             thread.start()
-            self._send_json(
-                HTTPStatus.ACCEPTED,
-                {
-                    "status": "started",
-                    "run_id": run_id,
-                    "run_dir": str(run_dir),
-                    "depth": cfg["depth"],
-                },
-            )
+            self._send_json(HTTPStatus.ACCEPTED, {"status": "started", **started})
 
     return ArchiveBenchHandler
 

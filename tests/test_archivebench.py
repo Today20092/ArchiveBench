@@ -76,6 +76,11 @@ def test_unsupported_source_formats(monkeypatch):
     info["streams"][0]["avg_frame_rate"] = "29/1"
     with pytest.raises(ValueError, match="Variable"):
         core.inspect_source(Path("fixture.mov"), 0, 1, "ffprobe")
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        info["streams"][0].update(avg_frame_rate="30/1", r_frame_rate="30/1")
+        info["streams"][0][key] = "0/0"
+        with pytest.raises(ValueError, match="unknown frame rate"):
+            core.inspect_source(Path("fixture.mov"), 0, 1, "ffprobe")
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg integration test")

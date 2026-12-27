@@ -15,6 +15,14 @@ try {
  assert.match(await page.locator('#quality-levels').innerText(),/Measured starting/);
  assert.equal(await page.locator('#target').inputValue(),'0');
  assert.equal(await page.locator('#sample').inputValue(),'sample-1');
+ assert.match(await page.innerText('#optimization'),/Exploration only · measured starting point/);
+ await page.locator('#optimization [data-choice="exploration"]').press('Enter');
+ assert.equal(await page.locator('#sample').inputValue(),'');
+ await page.setViewportSize({width:320,height:850});
+ await page.locator('#optimization summary').first().press('Enter');
+ assert.ok(await page.locator('#optimization svg').count() >= 1);
+ assert.match(await page.innerText('#optimization'), /Quality vs. encoding time/);
+ assert.equal(await page.locator('#optimization').evaluate(el=>el.scrollWidth<=el.clientWidth+1),true);
  await page.locator('#export-preset').scrollIntoViewIfNeeded();
  const [download] = await Promise.all([page.waitForEvent('download'),page.locator('#export-preset').click()]);
  const preset = JSON.parse(await readFile(await download.path(),'utf8'));
@@ -32,6 +40,7 @@ try {
  await page.waitForFunction(()=>window.__archivebench);
  assert.match(await page.locator('#outcome').innerText(),/No measured starting point/);
  assert.equal(await page.locator('#handoff').isVisible(),false);
+ assert.equal(await page.isVisible('#optimization'),false);
  assert.match(await page.locator('#run-limit').innerText(),/Partial experiment/);
  assert.deepEqual(errors,[]);assert.deepEqual(requests,[]);
  console.log('Fixed report, starting preset export, responsive layout and offline checks passed');
