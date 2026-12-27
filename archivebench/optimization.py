@@ -98,6 +98,26 @@ def _name(row: Row) -> str:
     return f"{row['encoder']} {row['effort']} q{row['quality']}"
 
 
+def _number(value: float, *, signed: bool = False) -> str:
+    # Keep three significant digits for small differences without exponent notation.
+    places = 2 - math.floor(math.log10(abs(value))) if 0 < abs(value) < 1 else 3
+    prefix = "+" if signed and value > 0 else ""
+    return f"{prefix}{value:.{places}f}".rstrip("0").rstrip(".")
+
+
+def duration_text(seconds: float, *, signed: bool = False) -> str:
+    if abs(seconds) >= 60:
+        return f"{_number(seconds / 60, signed=signed)} min"
+    return f"{_number(seconds, signed=signed)} s"
+
+
+def size_text(size: float, *, signed: bool = False) -> str:
+    for scale, unit in ((_GIB, "GiB"), (2**20, "MiB"), (2**10, "KiB")):
+        if abs(size) >= scale:
+            return f"{_number(size / scale, signed=signed)} {unit}"
+    return f"{_number(size, signed=signed)} B"
+
+
 def _finite(n: Any) -> bool:
     return type(n) in (int, float) and math.isfinite(n)
 
@@ -332,9 +352,10 @@ def _curve(rows: list[Row], cost: str, domain: str) -> Row:
             nxt = frontier[i + 1]
             summary = (
                 f"{domain} {label} bend at {_name(knee)} (VMAF {knee['vmaf']:.2f}). "
-                f"The next setting, {_name(nxt)}, changes weakest VMAF by {nxt['delta_vmaf']:+.3g}, "
-                f"sample size by {nxt['delta_size_pct']:+.3g}% and sample encoding time by "
-                f"{nxt['delta_encode_seconds']:+.3g} s."
+                f"The next setting, {_name(nxt)}, changes weakest VMAF by "
+                f"{_number(nxt['delta_vmaf'], signed=True)}, sample size by "
+                f"{_number(nxt['delta_size_pct'], signed=True)}% and sample encoding time by "
+                f"{duration_text(nxt['delta_encode_seconds'], signed=True)}."
             )
     if not knee:
         summary = f"{domain} {label} curve has no clear bend. {reason}"
@@ -461,16 +482,17 @@ def _choices(picks: Row, priority: str, reason: str, *, validated: bool) -> Row:
     summary = (
         f"{priority.capitalize()} priority gives {_name(pick)} "
         f"({pick['evidence_status']}, weakest VMAF {pick['vmaf']:.3f}, "
-        f"{pick['encode_seconds']:.3g} s and {pick['bytes'] / _GIB:.3g} GiB on tuning samples)."
+        f"{duration_text(pick['encode_seconds'])} and {size_text(pick['bytes'])} on tuning samples)."
     )
     if choices["alternative"]:
         second = picks["alternative"]
         alternative = choices["alternative"]
         alternative.update(_delta(pick, second))
         summary += (
-            f" Next is {_name(second)} ({second['evidence_status']}) at {alternative['delta_vmaf']:+.3g} VMAF, "
-            f"{alternative['delta_encode_seconds']:+.3g} s and "
-            f"{alternative['delta_bytes'] / _GIB:+.3g} GiB."
+            f" Next is {_name(second)} ({second['evidence_status']}) at "
+            f"{_number(alternative['delta_vmaf'], signed=True)} VMAF, "
+            f"{duration_text(alternative['delta_encode_seconds'], signed=True)} and "
+            f"{size_text(alternative['delta_bytes'], signed=True)}."
         )
     elif not picks["alternative"]:
         summary += " No other eligible setting is within tolerance of the best VMAF."
@@ -757,7 +779,8 @@ def describe(analysis: Row) -> str:
                     low, high = change["ci95"]
                     lines.append(
                         f"Median weakest VMAF change across {paired['sources']} sources "
-                        f"{change['median']:+.3g} (95% interval {low:+.3g} to {high:+.3g})."
+                        f"{_number(change['median'], signed=True)} (95% interval "
+                        f"{_number(low, signed=True)} to {_number(high, signed=True)})."
                         + (" Inconclusive." if change["inconclusive"] else "")
                     )
     return "\n".join(lines)

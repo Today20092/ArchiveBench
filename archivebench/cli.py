@@ -1820,19 +1820,19 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                             f"  {attempt['encoder']} {attempt['effort']} q{attempt['quality']} — {attempt['status']} ({scores})"
                         )
                         if prediction := attempt.get("prediction"):
-                            objective = "bytes" if goal == "smallest" else "encode_seconds"
+                            if goal == "smallest":
+                                objective, cost = "bytes", optimization.size_text
+                            else:
+                                objective, cost = "encode_seconds", optimization.duration_text
                             estimate = prediction[objective]
-                            unit = "bytes" if goal == "smallest" else "encode seconds"
-                            actual = (
-                                f"{attempt[objective]:.5g}" if "vmaf" in attempt else "incomplete"
-                            )
+                            actual = cost(attempt[objective]) if "vmaf" in attempt else "incomplete"
                             print(
                                 f"    Expected {prediction['expected_improvement_pct']:.3g}% "
                                 f"({prediction['expected_improvement_pct_per_second']:.3g}%/s), "
-                                f"{estimate['mean']:.5g} ± {estimate['sd']:.3g} {unit} (measured {actual}), "
+                                f"{cost(estimate['mean'])} ± {cost(estimate['sd'])} (measured {actual}), "
                                 f"VMAF {prediction['vmaf']['mean']:.2f} ± {prediction['vmaf']['sd']:.2f}, "
-                                f"evaluation {prediction['evaluation_seconds']['mean']:.3g}s "
-                                f"(measured {attempt['evaluation_seconds']:.3g}s)"
+                                f"evaluation {optimization.duration_text(prediction['evaluation_seconds']['mean'])} "
+                                f"(measured {optimization.duration_text(attempt['evaluation_seconds'])})"
                             )
                         elif attempt.get("reason"):
                             print(f"    Starting point or fallback — {attempt['reason']}")

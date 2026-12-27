@@ -648,6 +648,69 @@ def test_payback_uses_readable_minutes_even_for_long_searches():
     assert "e+03" not in text
 
 
+def test_optimization_text_scales_costs_and_preserves_signed_differences():
+    result = run((90, 95, 95.25))
+    for i, trial in enumerate(result["trials"], 1):
+        trial.update(encode_seconds=1800 * i, bytes=i * GIB // 2)
+    text = describe(analyze(result, priority="quality"))
+    assert "90 min and 1.5 GiB on tuning samples" in text
+    assert "-30 min and -512 MiB" in text
+    assert "sample encoding time by +30 min" in text
+
+    result = run((95, 95.25))
+    result["trials"][1].update(encode_seconds=30.0000123, bytes=GIB - 15)
+    text = describe(analyze(result, priority="time"))
+    assert "+0.0000123 s and -15 B" in text
+
+
+@pytest.mark.parametrize(
+    "goal, expected",
+    [
+        ("smallest", "1.5 GiB ± 32 MiB (measured 768 MiB)"),
+        ("fastest", "30 min ± 0.125 s (measured 25 min)"),
+    ],
+)
+def test_bayesian_cli_formats_costs_only_in_text(tmp_path, monkeypatch, capsys, goal, expected):
+    scene = dict(path="clip.mov", label="clip", start=0, seconds=5)
+    monkeypatch.setattr(progressive, "suggest_scenes", lambda *a, **kw: [scene])
+    attempt = dict(
+        encoder="libx264",
+        effort="balanced",
+        quality=26,
+        status="passed tuning",
+        scores={"sample-1": 95},
+        vmaf=95,
+        bytes=768 * 2**20 + 7,
+        encode_seconds=1500.001,
+        evaluation_seconds=2100.001,
+        prediction=dict(
+            bytes=dict(mean=1.5 * GIB + 3, sd=32 * 2**20),
+            encode_seconds=dict(mean=1800.001, sd=0.125),
+            evaluation_seconds=dict(mean=2400.001),
+            vmaf=dict(mean=95, sd=0.1),
+            expected_improvement_pct=1.5,
+            expected_improvement_pct_per_second=0.000625,
+        ),
+    )
+    discovery = dict(
+        search="bayesian", status="validated", min_improvement_pct=0, attempts=[attempt]
+    )
+    original = deepcopy(discovery)
+    monkeypatch.setattr(
+        progressive, "run_progressive", lambda *_: dict(trials=[], discovery=discovery)
+    )
+    args = ["archivebench", "bench", str(tmp_path), "--output", str(tmp_path / "run")]
+    args += ["--goal", goal, "--search", "bayesian", "--encoder", "libx264"]
+    monkeypatch.setattr(sys, "argv", args)
+    main()
+    text = capsys.readouterr().out
+    assert expected in text
+    assert "evaluation 40 min (measured 35 min)" in text
+    monkeypatch.setattr(sys, "argv", [*args, "--json"])
+    main()
+    assert json.loads(capsys.readouterr().out)["discovery"] == original
+
+
 def test_extra_testing_without_a_faster_setting_has_no_break_even_point():
     result = fastest_run()
     result["discovery"]["attempts"].reverse()
