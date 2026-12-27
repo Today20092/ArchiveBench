@@ -1030,8 +1030,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     totals.add_argument("folders", type=Path, nargs="+", help="Archive folders")
     totals.add_argument(
-        "--redact", action="store_true", help="Leave out paths, file names and notes"
+        "--redact",
+        action="store_true",
+        help="Make a report for a client: counts, sizes and dates, no paths, names or notes",
     )
+    totals.add_argument(
+        "--clients", type=Path, help='JSON file that names a client per folder: {"folder": "name"}'
+    )
+    totals.add_argument("--client", help="Report on this client's folders only; needs --clients")
     matrix = commands.add_parser(
         "matrix",
         help="Inspect Hardware x Format compatibility matrix for footage",
@@ -1602,9 +1608,15 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             if value.get("ok") is False:
                 raise SystemExit(1)
         elif args.command == "overview":
-            report = archive_overview.overview(args.folders)
+            folders, client = args.folders, args.client
+            named = archive_overview.load_clients(args.clients) if args.clients else None
+            if client is not None and named is None:
+                raise ValueError("--client needs --clients")
+            if named is not None and (args.redact or client is not None):
+                folders, client = archive_overview.client_folders(folders, named, client)
+            report = archive_overview.overview(folders, named)
             if args.redact:
-                report = archive_overview.redacted(report)
+                report = archive_overview.redacted(report, client)
             if args.json:
                 emit(report)
             else:

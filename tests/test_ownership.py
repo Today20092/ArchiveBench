@@ -11,6 +11,7 @@ import pytest
 
 from archivebench.cli import build_parser, run_command
 from archivebench.ownership import GIB, calculate, format_text, load_assumptions, validate
+from archivebench.timing import PARTS
 
 # 100 GiB = 107,374,182,400 bytes = 107.3741824 GB; 10 GiB = 10,737,418,240 bytes.
 # Local watts 10 -> 10 * 730 / 1000 = 7.3 kWh a month; at 0.2 per kWh = 1.46 a month.
@@ -334,3 +335,31 @@ def test_cli_prints_json_and_text(tmp_path, capsys):
     assert "Replace originals after approval" in text
     assert "Break-even, add viewing copy against keeping: none under these inputs" in text
     assert format_text(seen[0]) == text.rstrip("\n")
+
+
+def test_next_hour_uses_recorded_times_and_given_prices():
+    # Runs like the latest one: encode 0.5 and verification 0.5 seconds per footage second, so one
+    # hour of work covers one hour of footage. The footage is 2 hours, so it covers half the set.
+    facts = dict.fromkeys(PARTS, "x")
+    runs = [
+        {"stage": stage, "seconds": 5, "source_seconds": 10, **facts}
+        for stage in ("encode", "verification")
+    ] * 3
+    other = {"stage": "verification", "seconds": 500, "source_seconds": 10, **facts, "tool": "y"}
+    result = calculate(base() | {"footage_hours": 2}, [other, *runs])
+    ahead = result["next_hour"]
+    plans = result["plans"]
+    assert ahead["status"] == "estimate" and ahead["footage_hours"] == 1
+    assert ahead["bytes_saved"] == 45 * GIB
+    keep, replace = (plans[name]["money"]["total_over_horizon"] for name in ("keep", "replace"))
+    assert ahead["money_saved_over_horizon"] == pytest.approx((keep - replace) / 2)
+    assert "Next hour of encoding: saves 48,318,382,080 bytes" in format_text(result)
+
+    no_price = base() | {"footage_hours": 2}
+    del no_price["operator_rate_per_hour"]
+    ahead = calculate(no_price, runs)["next_hour"]
+    assert ahead["bytes_saved"] == 45 * GIB and ahead["money_saved_over_horizon"] is None
+
+    for doc, observed in ((base(), runs), (base() | {"footage_hours": 2}, runs[:4])):
+        ahead = calculate(doc, observed)["next_hour"]
+        assert ahead["status"] == "unknown" and ahead["bytes_saved"] is None and ahead["reasons"]
