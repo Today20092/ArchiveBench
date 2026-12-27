@@ -48,7 +48,7 @@ $('run-limit').textContent = result.workflow_summary ?? [result.status !== 'comp
 $('run-limit').hidden = !$('run-limit').textContent;
 $('skip-title').textContent = `Skipped or failed configurations (${result.skipped.length})`;
 $('skips').textContent = JSON.stringify(result.skipped, null, 2);
-$('environment').textContent = JSON.stringify({environment:result.environment, identity:result.identity, config:result.config, tools:Object.fromEntries(Object.entries(result.tools).map(([name, value]) => [name, {version:value.version.split('\n')[0], sha256:value.sha256}]))}, null, 2);
+$('environment').textContent = JSON.stringify({environment:result.environment, identity:result.identity, config:result.config, tools:Object.fromEntries(Object.entries(result.tools).map(([name, value]) => [name, {version:value.version.split('\n')[0], sha256:value.sha256, identity_of:value.identity_of}]))}, null, 2);
 const savedRows = qualityTargets(result).flatMap(target => recommendations(configurations(result, 60, '', target), target));
 const savedSmallest = [...savedRows].sort((a,b) => a.gib-b.gib)[0];
 $('outcome').textContent = savedSmallest ? 'Validated settings are available. Compare size and time, then review the footage before exporting settings.' : 'No validated project recommendation yet. Explore the measurements; fresh-footage validation is absent, failed or incomplete.';

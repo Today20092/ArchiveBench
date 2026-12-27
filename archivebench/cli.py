@@ -5,6 +5,8 @@ import contextlib
 import difflib
 import errno
 import json
+import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -18,13 +20,15 @@ from .core import benchmark, primary, probe, run, save, validate_config
 from .encoders import discover
 from .hardware import DEFAULT_ENCODERS, availability, inventory, suggested_encoders
 from .report import comparison_summary, write_report
-from .formats import VARIANT_PRESETS, format_variants, output_video
+from .formats import RESOLUTIONS, VARIANT_PRESETS, format_variants, output_video
 from .locks import lock_owner, recoverable
 from .validation import quality_targets, validation_sections
 from .presets import inspect_preset, make_preset, resolve_settings, starter_paths
+from .programs import identified
 from .experiments import experiment_plan
 from .jobs import create_job, discover_job, plan_report, resume_destination, run_job
 from .selection import selected_job
+from .choices import OPTIONS, USES, job_parts, option_presets
 from .contents import contents_text, preview_contents, shorten
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
@@ -284,6 +288,144 @@ class BadArgument(DetailedError):
             valid=valid,
             closest=close[0] if close else None,
         )
+
+
+def add_policy_arguments(parser: argparse.ArgumentParser, prefix: str = "") -> None:
+    """What a copy keeps; the same options for the folder preview and the job."""
+    parser.add_argument(
+        "--container", choices=("mov", "mp4", "mkv"), help=prefix + "archive container"
+    )
+    parser.add_argument(
+        "--timecode",
+        choices=("preserve", "reject", "drop"),
+        help=prefix + "camera timecode: preserve (MOV/MP4, verified), reject keeps timecoded "
+        "originals, drop removes it",
+    )
+    parser.add_argument(
+        "--data",
+        choices=("preserve", "reject", "drop"),
+        help=prefix + "camera data such as Sony lens/gyro tracks: preserve (MOV, verified), "
+        "reject keeps those originals, drop removes it (and cover art)",
+    )
+    parser.add_argument(
+        "--audio",
+        choices=("copy", "aac", "none"),
+        help=prefix + "copy audio unchanged, convert to AAC, or remove it",
+    )
+    parser.add_argument(
+        "--drop-audio-track",
+        type=int,
+        action="append",
+        metavar="N",
+        help=prefix + "remove audio track N (1-based); repeat for more tracks",
+    )
+
+
+def add_choice_arguments(parser: argparse.ArgumentParser, prefix: str = "") -> None:
+    """What happens to each file; the same options for the folder preview and the job."""
+    options = ", ".join(OPTIONS)
+    parser.add_argument(
+        "--prefer",
+        choices=tuple(OPTIONS),
+        help=prefix + "choice for camera clips and finished exports; unknown files stay unchanged",
+    )
+    parser.add_argument(
+        "--group",
+        action="append",
+        metavar="GROUP=CHOICE",
+        help=prefix + "exception for camera_clips, finished_exports or unknown "
+        f"({options}); repeatable",
+    )
+    parser.add_argument(
+        "--pick",
+        action="append",
+        metavar="FILE=CHOICE",
+        help=prefix + "exception for one file, by its path inside the folder; repeatable",
+    )
+    parser.add_argument(
+        "--fewer-pixels",
+        metavar="PRESET|SIZE",
+        help=prefix
+        + "preset for fewer pixels, or "
+        + ", ".join(name for name, size in RESOLUTIONS.items() if size)
+        + " to limit --preset to that size",
+    )
+    parser.add_argument("--use", choices=USES, help=prefix + "what the copies are for")
+    parser.add_argument("--device", help=prefix + "device the copies must play on")
+    parser.add_argument(
+        "--playback-check",
+        action="append",
+        metavar="FORMAT=RESULT",
+        help=prefix + "what you saw on --device: CODEC/PIXEL_FORMAT/CONTAINER/WIDTHxHEIGHT=plays "
+        "or =fails, e.g. hevc/yuv420p10le/mov/3840x2160=fails; repeatable",
+    )
+    parser.add_argument(
+        "--playback-evidence",
+        help=prefix + "how and when you checked; required with --playback-check",
+    )
+
+
+def job_policies(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in (
+            ("container", args.container),
+            ("timecode_mode", args.timecode),
+            ("data_mode", args.data),
+            ("audio_mode", args.audio),
+            ("drop_audio_tracks", args.drop_audio_track),
+        )
+        if value is not None
+    }
+
+
+def choice_inputs(args: argparse.Namespace) -> dict[str, Any]:
+    """`preview_contents` arguments for the choices, shared by the preview and `job create`."""
+    policies = job_policies(args)
+    fewer: Any = args.fewer_pixels
+    if fewer and fewer not in RESOLUTIONS:
+        fewer = json.loads(Path(fewer).read_text(encoding="utf-8"))
+    smaller = json.loads(args.preset.read_text(encoding="utf-8")) if args.preset else None
+    if policies and smaller is None and not isinstance(fewer, dict):
+        raise ValueError("The container, timecode, data and audio options need a preset")
+    return {
+        "presets": option_presets(smaller, fewer, policies),
+        "prefer": args.prefer,
+        "group_choices": args.group,
+        "file_choices": args.pick,
+        "use": args.use,
+        "device": args.device,
+        "playback_checks": args.playback_check,
+        "playback_evidence": args.playback_evidence,
+    }
+
+
+def shell_join(words: list[str]) -> str:
+    """A command to paste into the user's shell: PowerShell on Windows, a POSIX shell elsewhere."""
+    if os.name != "nt":
+        return shlex.join(words)
+    # PowerShell also ends a quoted text at a curly quote, and splits a bare -option at a dot.
+    return " ".join(
+        word
+        if re.fullmatch(r"-[\w=-]+|[\w/:.][\w/:.=-]*", word, re.ASCII)
+        else "'" + re.sub("(['\u2018-\u201b])", r"\1\1", word) + "'"
+        for word in words
+    )
+
+
+def job_command(args: argparse.Namespace, selection_id: str) -> str:
+    """The `job create` command that saves the choices of a `contents` preview."""
+    command = ["archivebench", "job", "create", "JOB.json", "--output", "ARCHIVE"]
+    # One word per option, because a file name may start with a dash.
+    command += [f"--source={args.source}"]
+    names = ("preset", "prefer", "group", "pick", "fewer_pixels", "container", "timecode", "data")
+    names += ("audio", "drop_audio_track", "use", "device", "playback_check", "playback_evidence")
+    for name in names:
+        value = getattr(args, name)
+        for item in value if isinstance(value, list) else [value]:
+            if item is not None:
+                command += [f"--{name.replace('_', '-')}={item}"]
+    return shell_join([*command, f"--preview-id={selection_id}"])
 
 
 def with_commands(value: dict[str, Any]) -> dict[str, Any]:
@@ -560,17 +702,11 @@ def build_parser() -> argparse.ArgumentParser:
     contents.add_argument(
         "--destination", type=Path, help="Existing folder on the drive that would hold the copy"
     )
-    contents.add_argument("--device", help="Playback device the checks below were made on")
     contents.add_argument(
-        "--playback-check",
-        action="append",
-        metavar="FORMAT=RESULT",
-        help="What you saw on --device: CODEC/PIXEL_FORMAT/CONTAINER=plays or =fails, "
-        "e.g. hevc/yuv420p10le/mov=fails; repeatable",
+        "--preset", type=Path, help="Preset for smaller files with the same size in pixels"
     )
-    contents.add_argument(
-        "--playback-evidence", help="How and when you checked; required with --playback-check"
-    )
+    add_choice_arguments(contents)
+    add_policy_arguments(contents)
     contents.add_argument(
         "--files", action="store_true", help="List every file with its group and reason"
     )
@@ -664,30 +800,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="create: JSON list of {path, action: keep-original|stronger-setting} file exceptions",
     )
-    job.add_argument("--container", choices=("mov", "mp4", "mkv"), help="create: archive container")
+    add_policy_arguments(job, "create: ")
+    add_choice_arguments(job, "create: ")
     job.add_argument(
-        "--timecode",
-        choices=("preserve", "reject", "drop"),
-        help="create: camera timecode: preserve (MOV/MP4, verified), reject keeps timecoded "
-        "originals, drop removes it",
-    )
-    job.add_argument(
-        "--data",
-        choices=("preserve", "reject", "drop"),
-        help="create: camera data such as Sony lens/gyro tracks: preserve (MOV, verified), "
-        "reject keeps those originals, drop removes it (and cover art)",
-    )
-    job.add_argument(
-        "--audio",
-        choices=("copy", "aac", "none"),
-        help="create: copy audio unchanged, convert to AAC, or remove it",
-    )
-    job.add_argument(
-        "--drop-audio-track",
-        type=int,
-        action="append",
-        metavar="N",
-        help="create: remove audio track N (1-based); repeat for more tracks",
+        "--preview-id",
+        help="create: ID of the contents preview you chose from; refuses if its files changed",
     )
     job.add_argument(
         "--files",
@@ -1254,6 +1371,10 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
         elif args.command == "job":
             create_flags = ("source", "output", "preset", "exceptions", "container")
             create_flags += ("timecode", "data", "audio", "drop_audio_track")
+            choice_flags = ("prefer", "group", "pick")
+            choice_flags += ("fewer_pixels", "use", "device", "playback_check", "playback_evidence")
+            choice_flags += ("preview_id",)
+            create_flags += choice_flags
             unused = (
                 ("execute", "files", "accept_uncertain_suitability")
                 if args.operation == "create"
@@ -1274,25 +1395,38 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             if args.operation == "create":
                 if args.config.exists():
                     raise FileExistsError(errno.EEXIST, "Job file exists", str(args.config))
-                if not all((args.source, args.output, args.preset)):
+                choosing = bool(args.prefer or args.group or args.pick)
+                if not choosing and any(getattr(args, name) for name in choice_flags):
+                    raise ValueError("Choose files with --prefer, --group or --pick first")
+                if choosing and args.exceptions:
+                    raise ValueError("Use --pick FILE=keep instead of --exceptions with choices")
+                if not all((args.source, args.output, args.preset or choosing)):
                     raise ValueError("Supply --source, --output and --preset")
                 exceptions = (
                     json.loads(args.exceptions.read_text(encoding="utf-8"))
                     if args.exceptions
                     else []
                 )
-                policies = {
-                    key: value
-                    for key, value in (
-                        ("container", args.container),
-                        ("timecode_mode", args.timecode),
-                        ("data_mode", args.data),
-                        ("audio_mode", args.audio),
-                        ("drop_audio_tracks", args.drop_audio_track),
+                policies = job_policies(args)
+                if choosing:
+                    # The preview decides, so the job holds exactly the files it showed.
+                    inputs = choice_inputs(args)
+                    preview = preview_contents(args.source, **inputs)
+                    if preview["status"] == "interrupted":
+                        raise KeyboardInterrupt
+                    if args.preview_id and args.preview_id != preview["selection_id"]:
+                        raise ValueError(
+                            "The chosen files or their settings changed since the preview; run "
+                            "archivebench contents again, check it and use its new command"
+                        )
+                    main, files, others = job_parts(preview, inputs["presets"])
+                    seen = {row["path"]: row.get("identity") for row in preview["files"]}
+                    value = selected_job(
+                        *(args.source, args.output, main, files, {}, others),
+                        choices=preview["choices"],
+                        identities=seen,
                     )
-                    if value is not None
-                }
-                if policies:
+                elif policies:
                     # Same job the desktop app builds: every candidate file, the chosen policies.
                     root = args.source.resolve()
                     files = [p.relative_to(root).as_posix() for p in candidates(root)]
@@ -1312,7 +1446,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 if args.json:
                     inspect = ["archivebench", "--json", "job", "inspect", str(args.config)]
                     created = {"job": str(args.config), "resumed": resumed, "warnings": ignored}
-                    emit({**created, "next": [shlex.join(inspect)]})
+                    emit({**created, "next": [shell_join(inspect)]})
                 else:
                     print(args.config)
             else:
@@ -1496,26 +1630,40 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 )
         elif args.command == "contents":
             require_sources([args.source])
+            if os.name == "nt" and any('"' in word for word in sys.argv):
+                raise ValueError(
+                    "Write the note or device without a double quote: Windows PowerShell 5.1 "
+                    "would drop it from the printed command and change your record"
+                )
             contents = preview_contents(
                 args.source,
                 copy_gb=args.copy_gb,
                 copy_of=args.copy_of,
                 destination=args.destination,
-                device=args.device,
-                playback_checks=args.playback_check,
-                playback_evidence=args.playback_evidence,
+                **choice_inputs(args),
             )
+            steps = []
             if not args.files:
-                every = ["archivebench", *sys.argv[1:], "--files"]
-                contents = {**shorten(contents), "next": [shlex.join(every)]}
+                steps.append(shell_join(["archivebench", *sys.argv[1:], "--files"]))
+                contents = shorten(contents)
+            if contents["choices"] and contents["options"] and contents["storage"]["copied_files"]:
+                steps.append(job_command(args, contents["selection_id"]))
+                contents["next_needs_values"] = ["JOB.json", "ARCHIVE"]
+            if steps:
+                contents["next"] = steps
             if args.json:
                 emit(contents)
             else:
                 print(contents_text(contents))
+                if "next_needs_values" in contents:
+                    print(
+                        "\nNext: create the job with these choices. It encodes nothing and "
+                        f"approves no deletion.\n  {steps[-1]}"
+                    )
             if contents["status"] == "interrupted":
                 raise KeyboardInterrupt
         elif args.command == "benchmark":
-            with recoverable(args.output):
+            with recoverable(args.output), identified(args.output):
                 result = benchmark(args.config, args.output)
             fixed = result["config"].get("strategy") == "fixed"
             page = args.output / "report.html" if fixed else write_report(result, args.output)
