@@ -64,7 +64,9 @@ try {
   const consoleErrors = [];
   const pageErrors = [];
   const externalRequests = [];
+  let staleResume = false;
   page.on('console', (msg) => {
+    if (staleResume && msg.location().url.endsWith('/api/bench/resume') && /\b400\b/.test(msg.text())) return;
     if (msg.type() === 'error') consoleErrors.push(msg.text());
   });
   page.on('pageerror', (err) => pageErrors.push(err.stack || err.message));
@@ -639,7 +641,7 @@ try {
     resumes.push(route.request().postDataJSON());
     return route.fulfill({status:202,json:{run_id:'saved',run_dir:'synthetic'}});
   });
-  await page.route('**/api/state', route => route.fulfill({json:{
+  const checkpointState = {
     active_run_id:'saved',active_run_dir:'synthetic',bench_running:false,
     last_result:{
       status:'running',bench_notice:'The benchmark stopped.',resume_checkpoint:'snapshot',
@@ -647,7 +649,8 @@ try {
         samples:[{}],variants:[{id:'source',pixel_format:'source',resolution:'original'}]},
       trials:[],discovery:{frozen:true,winner:{encoder:'libx265',effort:'compact',quality:21}},
     },
-  }}));
+  };
+  await page.route('**/api/state', route => route.fulfill({json:checkpointState}));
   await page.reload();
   const resume = page.getByRole('button',{name:'Resume benchmark'});
   await resume.waitFor();
@@ -661,6 +664,64 @@ try {
   assert.deepEqual(resumes, [{run_id:'saved',checkpoint:'snapshot'}]);
   assert.equal(await resume.isVisible(), false);
   assert.match(await page.innerText('#global-status'), /7\.25 min budget/);
+
+  // The worker failed before writing a checkpoint. Restore the full saved pack and allowance.
+  const measured = {variant:'source',encoder:'libx265',effort:'balanced',quality:24,
+    vmaf:94,stage:'validation',bytes:2048,encode_seconds:1};
+  const interrupted = {
+    run_id:'saved',status:'interrupted',resume_checkpoint:'interrupted',
+    config:{depth:'quick',budget_minutes:9,variants:[{id:'source'}]},
+    trials:[{...measured,id:'first',sample:'a'},{...measured,id:'second',sample:'b'}],
+    preset_pack:{quality_floor:91,slots:[{...measured,id:'balanced',label:'Balanced'}]},
+  };
+  checkpointState.last_result = interrupted;
+  const sendBenchEvent = event => page.evaluate(value => window.benchEvents.dispatchEvent(
+    new MessageEvent('message', {data:JSON.stringify(value)})), event);
+  await sendBenchEvent({type:'bench_error',run_id:'saved',error:'The source changed.'});
+  await resume.waitFor();
+  assert.match(await page.innerText('#global-status'), /The source changed/);
+  assert.match(await page.innerText('#bench-resume-note'), /9 min at Quick/);
+  assert.equal(await page.inputValue('#bench-budget'), '12');
+  for (const id of ['save-pack-btn','open-calibrate-btn','quality-floor-apply-btn','refine-btn']) {
+    assert.equal(await page.isEnabled('#' + id), true, id);
+  }
+
+  // Preparing a comparison changes the checkpoint even when the dialog is simply closed.
+  await page.route('**/api/bench/review-prepare', route => {
+    interrupted.resume_checkpoint = 'prepared';
+    const still = 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg"/%3E';
+    return route.fulfill({json:{run_id:'saved',moments:[{original_url:still,encoded_url:still}]}});
+  });
+  const compare = page.locator('[data-review-trial="first"]');
+  await compare.click();
+  await page.waitForSelector('#review-accept-btn');
+  await page.click('#review-close-btn');
+  // A conflicting edit after the review must be shown before a person can retry.
+  await page.route('**/api/bench/resume', route => {
+    resumes.push(route.request().postDataJSON());
+    interrupted.resume_checkpoint = 'changed';
+    interrupted.config.budget_minutes = 14;
+    interrupted.preset_pack.quality_floor = 95;
+    return route.fulfill({status:400,json:{error:'This checkpoint changed.'}});
+  }, {times:1});
+  staleResume = true;
+  await resume.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#bench-resume-note').textContent.includes('14 min'));
+  staleResume = false;
+  assert.match(await page.innerText('#global-status'), /This checkpoint changed/);
+  assert.equal(await page.inputValue('#quality-floor-range'), '95');
+  assert.deepEqual(resumes.slice(1), [{run_id:'saved',checkpoint:'prepared'}]);
+
+  await page.route('**/api/bench/review-record', route => {
+    interrupted.resume_checkpoint = 'recorded';
+    return route.fulfill({json:{record:{}}});
+  });
+  await compare.click();
+  await page.click('#review-reject-btn');
+  await page.waitForSelector('#review-dialog', {state:'hidden'});
+  await resume.press('Enter');
+  await page.waitForSelector('#bench-stop-btn');
+  assert.deepEqual(resumes.slice(2), [{run_id:'saved',checkpoint:'recorded'}]);
 
   // Project length is a local estimate, independent of saved limits and the run.
   const first = {encoder:'libx265',effort:'<compact>',quality:23,vmaf:96,bytes:2048,sample_seconds:8,encode_seconds:3};

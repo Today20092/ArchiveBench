@@ -743,9 +743,11 @@ function upgradeBudget(depth) {
   return state.customBudget ? $('bench-budget').valueAsNumber : state.depths[depth].budget_minutes;
 }
 
+let pendingReviews = 0;
+
 function syncUpgrades() {
   if (!state.result) return;
-  const resume = state.result.resume_checkpoint && !state.benchRunning;
+  const resume = state.result.resume_checkpoint && !state.benchRunning && !pendingReviews;
   $('bench-resume').hidden = !resume;
   if (resume) {
     const {depth, budget_minutes} = state.result.config;
@@ -806,11 +808,12 @@ function startBenchmark(depthOverride = null, upgrade = false) {
 }
 
 async function launchBenchmark(action, body, {depth, budget_minutes} = body) {
-  const ticket = clearOptimization();
+  const ticket = beginBenchAction();
   $('bench-resume-btn').disabled = true;
   try {
     const data = await apiPost(`/api/bench/${action}`, body);
-    if (action === 'resume' && state.result?.resume_checkpoint !== body.checkpoint) return;
+    // The worker may already have sent its terminal event before the POST reply arrives.
+    if (ticket !== benchAction) return;
     state.activeRunId = data.run_id;
     state.activeRunDir = data.run_dir;
     state.benchRunning = true;
@@ -829,12 +832,15 @@ async function launchBenchmark(action, body, {depth, budget_minutes} = body) {
     $('bench-progress').hidden = false;
     $('bench-progress-stage').textContent = `Running ${depth} benchmark…`;
     $('bench-progress-meta').textContent = '';
-    setStatus(`Benchmark (${depth}) started with a ${budget_minutes} min budget.`);
-    if (action === 'resume') $('bench-stop-btn').focus();
+    if (!$('panel-bench').hidden) {
+      setStatus(`Benchmark (${depth}) started with a ${budget_minutes} min budget.`);
+      if (action === 'resume') $('bench-stop-btn').focus();
+    }
   } catch (err) {
-    restoreOptimization(ticket);
-    setStatus(err.message, true);
+    if (ticket !== benchAction) return;
+    if (!$('panel-bench').hidden) setStatus(err.message, true);
     showToast(err.message);
+    await refreshRun(state.activeRunId, ticket);
   } finally {
     $('bench-resume-btn').disabled = false;
   }
@@ -843,13 +849,17 @@ async function launchBenchmark(action, body, {depth, budget_minutes} = body) {
 $('bench-start-btn').addEventListener('click', () => startBenchmark(null, false));
 $('bench-resume-btn').addEventListener('click', () => {
   const checkpoint = state.result?.resume_checkpoint;
-  if (checkpoint && !state.benchRunning) {
+  if (checkpoint && !state.benchRunning && !pendingReviews) {
     launchBenchmark('resume', {run_id: state.activeRunId, checkpoint}, state.result.config);
   }
 });
 $('bench-stop-btn').addEventListener('click', async () => {
-  await apiPost('/api/bench/stop');
-  showToast('Stop requested; finishing current encode cleanly.');
+  try {
+    await apiPost('/api/bench/stop');
+    showToast('Stop requested; finishing current encode cleanly.');
+  } catch (err) {
+    showToast(err.message);
+  }
 });
 $('upgrade-quick-btn').addEventListener('click', () => startBenchmark('quick', true));
 $('upgrade-standard-btn').addEventListener('click', () => startBenchmark('standard', true));
@@ -1371,14 +1381,36 @@ function clearOptimization() {
   $('blind-dialog').close();
   output.replaceChildren();
   $('opt-section').hidden = true;
-  return optRequest;
 }
 
-function restoreOptimization(ticket) {
-  if (ticket !== optRequest || readOnlyRun() || !optRun || optRun !== state.activeRunId || !state.result) return;
-  checkBlindEvidence();
-  $('opt-section').hidden = false;
-  optimize();
+let benchAction = 0;
+let runRefresh = 0;
+
+function beginBenchAction() {
+  clearOptimization();
+  return ++benchAction;
+}
+
+async function refreshRun(runId, action = benchAction) {
+  const result = state.result;
+  const current = () => action === benchAction && runId === state.activeRunId &&
+    result === state.result && !state.benchRunning;
+  if (!runId || !current()) return;
+  const request = ++runRefresh;
+  const saved = await apiGet('/api/state').catch(() => null);
+  if (request !== runRefresh || !current()) return;
+  if (saved && (saved.active_run_id !== runId || saved.bench_running ||
+      (saved.last_result?.run_id && saved.last_result.run_id !== runId))) return;
+  if (!saved?.last_result?.config) {
+    if (result) {
+      state.result = {...result, resume_checkpoint:null, bench_notice:'Reload to check the current benchmark results.'};
+      renderResults();
+    }
+    return;
+  }
+  // A checkpoint describes the whole saved result, including its time allowance and choice.
+  state.result = saved.last_result;
+  renderResults();
 }
 
 async function optimize(action = 'analyze', selection = {}) {
@@ -1597,7 +1629,7 @@ $('refine-btn').addEventListener('click', async () => {
   const target = Number($('refine-target').value) || 94;
   if (!variant || !encoder) return;
   setStatus(`Refining ${encoder} (${effort})…`);
-  const ticket = clearOptimization();
+  const ticket = beginBenchAction();
   try {
     const res = await apiPost('/api/bench/refine', {
       run_dir: state.activeRunDir,
@@ -1607,23 +1639,48 @@ $('refine-btn').addEventListener('click', async () => {
       quality: qRaw === '' ? null : Number(qRaw),
       target_vmaf: qRaw === '' ? target : null,
     });
-    state.activeRunId = res.run_id;
+    if (ticket !== benchAction || state.benchRunning || state.activeRunId !== res.run_id) return;
     state.result = res.result;
     state.packSaved = false;
     renderResults();
     showToast(res.note || `Added Q${res.quality} measurement.`);
   } catch (err) {
-    restoreOptimization(ticket);
+    if (ticket !== benchAction) return;
+    if (!$('panel-bench').hidden) setStatus(err.message, true);
     showToast(err.message);
+    await refreshRun(state.activeRunId, ticket);
   }
 });
 
+let reviewRequest = 0;
+
 async function openReviewDialog(trialId) {
+  const request = ++reviewRequest;
+  const runId = state.activeRunId;
+  const runDir = state.activeRunDir;
+  const ticket = benchAction;
+  const dialog = $('review-dialog');
+  const current = () => request === reviewRequest && dialog.open && runId === state.activeRunId;
+  async function review(action, fields = {}) {
+    if (!current() || ticket !== benchAction || readOnlyRun()) throw new Error('The run changed. Reopen the comparison.');
+    ++pendingReviews;
+    syncUpgrades();
+    try {
+      return await apiPost(`/api/bench/review-${action}`, {trial_id:trialId, run_dir:runDir, ...fields});
+    } finally {
+      // Preparing stills can save the checkpoint even when writing the report then fails.
+      await refreshRun(runId, ticket);
+      --pendingReviews;
+      syncUpgrades();
+    }
+  }
   $('review-dialog-meta').textContent = `Generating native comparison stills for ${trialId}…`;
   $('review-body').innerHTML = '<p class="note">Please wait…</p>';
-  $('review-dialog').showModal();
+  dialog.showModal();
   try {
-    const data = await apiPost('/api/bench/review-prepare', { trial_id: trialId, run_dir: state.activeRunDir });
+    const data = await review('prepare');
+    if (!current()) return;
+    if (data.run_id !== runId || ticket !== benchAction || readOnlyRun()) throw new Error('The run changed. Reopen the comparison.');
     const moment = data.moments[0];
     if (!moment?.original_url || !moment?.encoded_url) {
       $('review-dialog-meta').textContent = trialId;
@@ -1647,20 +1704,28 @@ async function openReviewDialog(trialId) {
       $('modal-wipe-orig').style.clipPath = `inset(0 ${100 - Number(e.target.value)}% 0 0)`;
     });
     const record = async (decision) => {
-      await apiPost('/api/bench/review-record', {
-        trial_id: trialId,
-        decision,
-        reviewer: 'User',
-        note: `Recorded from Web UI stills review (${decision}).`,
-        method: 'browser',
-      });
-      showToast(`Recorded visual ${decision} for ${trialId}.`);
-      $('review-dialog').close();
+      const buttons = [$('review-accept-btn'), $('review-reject-btn')];
+      buttons.forEach(btn => { btn.disabled = true; });
+      try {
+        await review('record', {
+          decision,
+          reviewer: 'User',
+          note: `Recorded from Web UI stills review (${decision}).`,
+          method: 'browser',
+        });
+        if (!current()) return;
+        showToast(`Recorded visual ${decision} for ${trialId}.`);
+        dialog.close();
+      } catch (err) {
+        if (current()) $('review-dialog-meta').textContent = err.message;
+      } finally {
+        buttons.forEach(btn => { btn.disabled = false; });
+      }
     };
-    $('review-accept-btn').addEventListener('click', () => record('accept').catch((e) => showToast(e.message)));
-    $('review-reject-btn').addEventListener('click', () => record('reject').catch((e) => showToast(e.message)));
+    $('review-accept-btn').addEventListener('click', () => record('accept'));
+    $('review-reject-btn').addEventListener('click', () => record('reject'));
   } catch (err) {
-    $('review-body').innerHTML = `<p class="danger-text">${esc(err.message)}</p>`;
+    if (current()) $('review-body').innerHTML = `<p class="danger-text">${esc(err.message)}</p>`;
   }
 }
 
@@ -1678,14 +1743,14 @@ $('quality-floor-range').addEventListener('input', (e) => {
 });
 
 async function applyFloorValue(floor, saveProfile = false) {
-  const ticket = clearOptimization();
+  const ticket = beginBenchAction();
   try {
     const res = await apiPost('/api/bench/pack-floor', {
       run_dir: state.activeRunDir,
       quality_floor: floor,
       save_profile: saveProfile,
     });
-    state.activeRunId = res.run_id;
+    if (ticket !== benchAction || state.benchRunning || state.activeRunId !== res.run_id) return;
     state.result = res.result;
     state.packSaved = false;
     renderResults();
@@ -1695,8 +1760,9 @@ async function applyFloorValue(floor, saveProfile = false) {
         : `Updated Preset Pack for personal floor VMAF ${Number(floor).toFixed(1)}.`,
     );
   } catch (err) {
-    restoreOptimization(ticket);
+    if (ticket !== benchAction) return;
     showToast(err.message);
+    await refreshRun(state.activeRunId, ticket);
   }
 }
 
@@ -1872,7 +1938,7 @@ async function saveEyeChoice(btn, stop) {
   const done = $('eye-done-btn');
   buttons.forEach((b) => { b.disabled = true; });
   status.textContent = 'Saving…';
-  const ticket = clearOptimization();
+  const ticket = beginBenchAction();
   try {
     const res = await apiPost('/api/bench/calibrate-submit', {
       run_dir: state.activeRunDir,
@@ -1880,7 +1946,7 @@ async function saveEyeChoice(btn, stop) {
       stop: stop.id,
       purpose: btn.dataset.eyePurpose,
     });
-    state.activeRunId = res.run_id;
+    if (ticket !== benchAction || state.benchRunning || state.activeRunId !== res.run_id) return;
     state.result = res.result;
     state.library = res.library;
     state.packSaved = false;
@@ -1892,8 +1958,9 @@ async function saveEyeChoice(btn, stop) {
     done.hidden = false;
     done.focus();
   } catch (err) {
-    restoreOptimization(ticket);
+    if (ticket !== benchAction) return;
     status.textContent = err.message;
+    await refreshRun(state.activeRunId, ticket);
   } finally {
     buttons.forEach((b) => { b.disabled = b.dataset.saved === 'true'; });
   }
@@ -2464,20 +2531,16 @@ function connectEvents() {
           renderResults();
         }
       } else if (event.type === 'bench_updated' && state.activeRunId === event.run_id && state.result) {
-        // Another tab's refinement broadcasts only the pack, without its new trials.
-        if (previousTolerance !== undefined || $('blind-dialog').open) {
-          const ticket = clearOptimization();
-          const current = await apiGet('/api/state').catch(() => null);
-          if (ticket !== optRequest || event.run_id !== state.activeRunId) return;
-          if (current?.active_run_id === event.run_id && current.last_result) {
-            state.result = current.last_result;
-          } else {
-            resetBlind();
-            state.result.preset_pack = event.preset_pack;
-          }
-        } else state.result.preset_pack = event.preset_pack;
-        renderResults();
+        // Another tab's refinement broadcasts only the pack, without new trials or checkpoint.
+        if (state.result.resume_checkpoint || previousTolerance !== undefined || $('blind-dialog').open) {
+          clearOptimization();
+          await refreshRun(event.run_id);
+        } else {
+          state.result.preset_pack = event.preset_pack;
+          renderResults();
+        }
       } else if (event.type === 'bench_finished') {
+        ++benchAction;
         state.benchRunning = false;
         state.packSaved = false;
         state.activeRunId = event.run_id;
@@ -2488,15 +2551,16 @@ function connectEvents() {
         renderResults();
         showToast(`Benchmark ${event.status}.`);
       } else if (event.type === 'bench_error') {
-        const ticket = clearOptimization();
+        if (event.run_id !== state.activeRunId) return;
+        const ticket = beginBenchAction();
         state.benchRunning = false;
-        if (event.run_id === state.activeRunId) restoreOptimization(ticket);
         $('bench-start-btn').disabled = false;
         $('bench-stop-btn').hidden = true;
         $('bench-progress').hidden = true;
         syncBench();
-        setStatus(event.error || 'Benchmark failed', true);
+        if (!$('panel-bench').hidden) setStatus(event.error || 'Benchmark failed', true);
         showToast(event.error || 'Benchmark failed');
+        await refreshRun(event.run_id, ticket);
       } else if (event.type === 'archive_log') {
         const box = $('archive-log-box');
         box.textContent += `${event.message}\n`;
