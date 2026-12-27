@@ -597,6 +597,123 @@ def synthetic_thorough(tmp_path, monkeypatch):
     return config
 
 
+@pytest.fixture
+def cached_run(monkeypatch, synthetic_thorough, tmp_path):
+    """Exercise real trial lookup, hashing, rescoring and checkpoints without media."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    inputs = {"fresh": 98, "encodes": [], "scores": []}
+    target = dict(width=320, height=240, pix_fmt="yuv420p")
+    monkeypatch.setattr(progressive, "output_video", lambda *a: target)
+    monkeypatch.setattr(progressive, "anchor_qualities", lambda enc, count: [20, 30])
+    monkeypatch.setattr(
+        progressive, "TelemetrySampler", lambda **kw: nullcontext(SimpleNamespace(summary={}))
+    )
+    monkeypatch.setattr(progressive.core, "validate_output", lambda *a: None)
+    monkeypatch.setattr(progressive.core, "encode_args", lambda *a, **kw: a[4])
+    monkeypatch.setattr(
+        progressive.core, "sample_reference_with_sha", lambda path, *a: (path, path.name)
+    )
+
+    def encode(path, timeout):
+        inputs["encodes"].append(path.parent.name)
+        path.write_bytes(b"fixture")
+
+    def score(ffmpeg, encoded, ref, video, pix_fmt, directory, step, *a, **kw):
+        inputs["scores"].append((ref.name, encoded.parent.name, step))
+        vmaf = 97 if encoded.parent.name.endswith("q20") else 70
+        if ref.name.startswith("validation"):
+            vmaf = inputs["fresh"]
+        return dict(
+            scoring_backend="libvmaf",
+            vmaf=vmaf,
+            vmaf_p5=vmaf,
+            ssim=0.99 if kw["include_ssim"] else None,
+        )
+
+    def run(depth, *, folder="a", both=False, **kwargs):
+        encoders = ["libx264", "libx265"] if both else ["libx264"]
+        return run_progressive(
+            {**synthetic_thorough, "encoders": encoders, "depth": depth},
+            tmp_path / folder,
+            cache_dir=tmp_path / "cache",
+            **kwargs,
+        )
+
+    monkeypatch.setattr(progressive.core, "run", encode)
+    monkeypatch.setattr(progressive.core, "score", score)
+    return run, inputs
+
+
+@pytest.mark.parametrize("same_folder", [False, True])
+@pytest.mark.parametrize(
+    "first, second", [("standard", "quick"), ("thorough", "standard"), ("quick", "standard")]
+)
+def test_cache_keeps_all_encoders_comparable(cached_run, first, second, same_folder):
+    run, inputs = cached_run
+    run(first)
+    inputs["encodes"].clear()
+    inputs["scores"].clear()
+    result = run(second, folder="a" if same_folder else "b", both=True)
+    cadence = progressive.DEPTHS[second]["subsample"]
+    if same_folder:
+        cadence = min(cadence, progressive.DEPTHS[first]["subsample"])
+    assert result["config"]["subsample"] == cadence
+    assert {t["subsample"] for t in result["trials"] if t["stage"] == "tuning"} == {cadence}
+    assert "Excluded" not in result["pareto_analysis"]["summary"]
+    assert all(name.startswith("libx265") for name in inputs["encodes"])
+    assert {s[-1] for s in inputs["scores"]} == {cadence}
+    # Another folder can now reuse both exact scores without invoking the scorer.
+    inputs["scores"].clear()
+    if not same_folder:
+        run(second, folder="c", both=True)
+        assert inputs["scores"] == []
+
+
+@pytest.mark.parametrize("fresh, status", [(98, "validated"), (70, "failed")])
+@pytest.mark.parametrize("restart", ["quick", "stop", "before validation"])
+def test_restart_retains_passed_and_failed_fresh_checks(
+    cached_run, tmp_path, fresh, status, restart
+):
+    run, inputs = cached_run
+    inputs["fresh"] = fresh
+    first = run("thorough")
+    initial = []
+    stopped = restart == "stop"
+
+    def observe(event):
+        nonlocal stopped
+        if event.get("stage") == "initialization":
+            initial.append(json.loads((tmp_path / "a/results.json").read_text()))
+        if restart == "before validation" and event.get("stage") == "validation":
+            stopped = True
+
+    second = run(
+        "quick" if restart == "quick" else "thorough",
+        stop_requested=lambda: stopped,
+        on_event=observe,
+    )
+    assert len(initial) == 1
+    for saved in [first, *initial, second]:
+        assert saved["config"]["validation_samples"] == first["config"]["validation_samples"]
+        assert saved["validation_shortlist"] == first["validation_shortlist"]
+        assert [t for t in saved["trials"] if t["stage"] == "validation"]
+        assert {s["evidence_status"] for s in build_preset_pack(saved)["slots"]} == {status}
+    assert second["status"] == ("completed" if restart == "quick" else "interrupted")
+
+
+def test_tuning_cannot_reuse_a_fresh_section(cached_run, synthetic_thorough, tmp_path):
+    run, _ = cached_run
+    first = run("thorough")
+    checkpoint = tmp_path / "a/results.json"
+    before = checkpoint.read_bytes()
+    synthetic_thorough["samples"].extend(first["config"]["validation_samples"])
+    with pytest.raises(ValueError, match="new output folder"):
+        run("quick")
+    assert checkpoint.read_bytes() == before
+
+
 @pytest.mark.parametrize(
     "error", [KeyboardInterrupt, RuntimeError, KeyError, TypeError, ZeroDivisionError]
 )
@@ -1082,7 +1199,9 @@ def test_bayesian_cli_seeds_from_tuning_only_and_freezes_before_validation(
         progressive.prior_suggestion(old, original)
 
 
-@pytest.mark.parametrize("upgrade", ["one scene", "two scenes", "stop and resume"])
+@pytest.mark.parametrize(
+    "upgrade", ["one scene", "two scenes", "stop and resume", "stop thorough and resume"]
+)
 def test_standard_keeps_a_quick_prediction_near_the_target(
     synthetic_thorough, tmp_path, monkeypatch, upgrade
 ):
@@ -1091,7 +1210,6 @@ def test_standard_keeps_a_quick_prediction_near_the_target(
     calls = []
 
     def measure(result, stage, sample_id, variant, encoder, quality, subsample, **kw):
-        assert stage == "tuning"
         calls.append((quality, sample_id, subsample))
         scores = {20: 96.47, 26: 93.24, 30: 89}
         trials = result["trials"]
@@ -1099,6 +1217,7 @@ def test_standard_keeps_a_quick_prediction_near_the_target(
         trial = {
             "variant": variant["id"],
             "sample": sample_id,
+            "stage": stage,
             "quality": quality,
             "encoder": encoder,
             "subsample": subsample,
@@ -1118,12 +1237,14 @@ def test_standard_keeps_a_quick_prediction_near_the_target(
     assert (26, "sample-1", 4) in calls
     # The old score is close enough for the predictor to decline another guess.
     monkeypatch.setattr(progressive, "predict_quality", lambda *a, **kw: None)
-    standard = {**cfg, "depth": "standard"}
+    thorough = upgrade == "stop thorough and resume"
+    step = 1 if thorough else 2
+    standard = {**cfg, "depth": "thorough" if thorough else "standard"}
     if upgrade == "two scenes":
         standard["samples"] = [*cfg["samples"], {**cfg["samples"][0], "start": 10}]
-    if upgrade == "stop and resume":
+    if upgrade.startswith("stop"):
         partial = run_progressive(
-            standard, output, stop_requested=lambda: any(step == 2 for _, _, step in calls)
+            standard, output, stop_requested=lambda: any(s == step for _, _, s in calls)
         )
         assert partial["status"] == "interrupted"
         balanced = partial["preset_pack"]["slots"][1]
@@ -1131,12 +1252,15 @@ def test_standard_keeps_a_quick_prediction_near_the_target(
         assert "every 4 frames" in partial["pareto_analysis"]["summary"]
     finished = run_progressive(standard, output)
     assert finished["status"] == "completed"
-    assert calls.count((26, "sample-1", 2)) == 1
+    assert calls.count((26, "sample-1", step)) == 1
     if upgrade == "two scenes":
         assert calls.count((26, "sample-2", 2)) == 1
     balanced = finished["preset_pack"]["slots"][1]
     assert balanced["quality"] == 26 and balanced["coverage"] == len(standard["samples"])
-    assert "every 2 frames" in finished["pareto_analysis"]["summary"]
+    frequency = "every frame" if thorough else "every 2 frames"
+    assert frequency in finished["pareto_analysis"]["summary"]
+    if thorough:
+        assert balanced["evidence_status"] == "validated"
 
 
 def test_thorough_rescores_previous_prediction_before_fresh_check(

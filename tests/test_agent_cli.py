@@ -16,6 +16,21 @@ def cli_json(monkeypatch, capsys, *args):
     return json.loads(capsys.readouterr().out)
 
 
+@pytest.mark.parametrize("progress_file", [False, True])
+def test_status_gives_progressive_restart_command(tmp_path, monkeypatch, capsys, progress_file):
+    checkpoint = {"status": "running", "stage": "scoring"}
+    if progress_file:
+        save(tmp_path / "progress.json", checkpoint)
+    save(
+        tmp_path / "results.json",
+        {**checkpoint, "strategy": "progressive", "config": {"strategy": "progressive"}},
+    )
+    status = cli_json(monkeypatch, capsys, "status", str(tmp_path))
+    assert status["activity"] == "unknown"
+    assert "archivebench bench " in status["next_step"]
+    assert "same --output folder" in status["next_step"]
+
+
 def test_job_commands_print_one_json_document(tmp_path, monkeypatch, capsys):
     card = tmp_path / "card"
     card.mkdir()
