@@ -807,6 +807,37 @@ function startBenchmark(depthOverride = null, upgrade = false) {
   return launchBenchmark(upgrade ? 'upgrade' : 'start', body);
 }
 
+// Either the start event or the POST reply can arrive first. Only the latter has the full plan.
+function benchmarkStarted({run_id, run_dir}, config) {
+  const sameRun = run_id === state.activeRunId;
+  const alreadyRunning = sameRun && state.benchRunning && $('bench-start-btn').disabled;
+  state.activeRunId = run_id;
+  state.activeRunDir = run_dir;
+  state.benchRunning = true;
+  state.packSaved = false;
+  if (!sameRun || !state.result) {
+    state.result = {status:'running', config, trials:[]};
+    state.selectedPackSlots = new Set(['max_quality', 'balanced', 'smallest', 'fastest']);
+    $('bench-results-section').hidden = true;
+    $('review-dialog').close();
+    $('calibrate-dialog').close();
+  } else {
+    state.result = {...state.result, config:{...state.result.config, ...config},
+      status:'running', bench_notice:null, resume_checkpoint:null};
+    if (!$('bench-results-section').hidden) renderResults();
+    if (alreadyRunning) return;
+  }
+  syncBench();
+  $('bench-start-btn').disabled = true;
+  $('bench-stop-btn').hidden = false;
+  $('bench-progress').hidden = false;
+  $('bench-progress-stage').textContent = `Running ${config.depth} benchmark…`;
+  $('bench-progress-meta').textContent = '';
+  if (!$('panel-bench').hidden) {
+    setStatus(`Benchmark (${config.depth}) started with a ${config.budget_minutes} min budget.`);
+  }
+}
+
 async function launchBenchmark(action, body, {depth, budget_minutes} = body) {
   const ticket = beginBenchAction();
   $('bench-resume-btn').disabled = true;
@@ -814,28 +845,8 @@ async function launchBenchmark(action, body, {depth, budget_minutes} = body) {
     const data = await apiPost(`/api/bench/${action}`, body);
     // The worker may already have sent its terminal event before the POST reply arrives.
     if (ticket !== benchAction) return;
-    state.activeRunId = data.run_id;
-    state.activeRunDir = data.run_dir;
-    state.benchRunning = true;
-    state.packSaved = false;
-    if (action === 'start') {
-      state.result = {status:'running', config:body, trials:[]};
-      state.selectedPackSlots = new Set(['max_quality', 'balanced', 'smallest', 'fastest']);
-      $('bench-results-section').hidden = true;
-    } else if (action === 'resume') {
-      state.result = {...state.result, status:'running', bench_notice:null, resume_checkpoint:null};
-      renderResults();
-    }
-    syncBench();
-    $('bench-start-btn').disabled = true;
-    $('bench-stop-btn').hidden = false;
-    $('bench-progress').hidden = false;
-    $('bench-progress-stage').textContent = `Running ${depth} benchmark…`;
-    $('bench-progress-meta').textContent = '';
-    if (!$('panel-bench').hidden) {
-      setStatus(`Benchmark (${depth}) started with a ${budget_minutes} min budget.`);
-      if (action === 'resume') $('bench-stop-btn').focus();
-    }
+    benchmarkStarted(data, action === 'start' ? body : {depth, budget_minutes});
+    if (action === 'resume' && !$('panel-bench').hidden) $('bench-stop-btn').focus();
   } catch (err) {
     if (ticket !== benchAction) return;
     if (!$('panel-bench').hidden) setStatus(err.message, true);
@@ -867,11 +878,12 @@ $('upgrade-thorough-btn').addEventListener('click', () => startBenchmark('thorou
 
 function renderLiveCharts() {
   const result = state.result;
-  if (!result?.trials?.length || result.config?.goal) return;
-  const rows = result.trials.filter((t) => (t.stage || 'tuning') === 'tuning').map((t) => ({
+  if (result?.config?.goal) return;
+  const rows = (result?.trials || []).filter((t) => (t.stage || 'tuning') === 'tuning').map((t) => ({
     ...t,
     mib: t.bytes / 1024 ** 2,
   }));
+  $('bench-plots').hidden = !rows.length;
   if (!rows.length) return;
   const theme = {
     foreground: cssVar('--fg'),
@@ -1401,8 +1413,15 @@ async function refreshRun(runId, action = benchAction) {
   if (request !== runRefresh || !current()) return;
   if (saved && (saved.active_run_id !== runId || saved.bench_running ||
       (saved.last_result?.run_id && saved.last_result.run_id !== runId))) return;
+  if (saved && !saved.last_result) {
+    // A new worker can fail before it writes its first checkpoint.
+    state.result = null;
+    $('bench-results-section').hidden = true;
+    syncBench();
+    return;
+  }
   if (!saved?.last_result?.config) {
-    if (result) {
+    if (result && !$('bench-results-section').hidden) {
       state.result = {...result, resume_checkpoint:null, bench_notice:'Reload to check the current benchmark results.'};
       renderResults();
     }
@@ -2506,7 +2525,10 @@ function connectEvents() {
   source.onmessage = async (msg) => {
     try {
       const event = JSON.parse(msg.data);
-      if (event.type === 'bench_event') {
+      if (event.type === 'bench_started') {
+        clearOptimization();
+        benchmarkStarted(event, {depth:event.depth, budget_minutes:event.budget_minutes});
+      } else if (event.type === 'bench_event') {
         if (!state.benchRunning) {
           state.benchRunning = true;
           syncBench();

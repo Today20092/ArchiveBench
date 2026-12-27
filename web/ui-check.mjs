@@ -719,9 +719,30 @@ try {
   await compare.click();
   await page.click('#review-reject-btn');
   await page.waitForSelector('#review-dialog', {state:'hidden'});
+  const balancedPick = page.locator('[data-slot-ids="balanced"]');
+  await balancedPick.uncheck();
   await resume.press('Enter');
   await page.waitForSelector('#bench-stop-btn');
   assert.deepEqual(resumes.slice(2), [{run_id:'saved',checkpoint:'recorded'}]);
+  const benchStarted = {type:'bench_started',run_id:'saved',run_dir:'synthetic',depth:'quick',budget_minutes:14};
+  await sendBenchEvent(benchStarted);
+  assert.equal(await balancedPick.isChecked(), false);
+  await sendBenchEvent({type:'bench_finished',run_id:'saved',status:'interrupted',result:interrupted});
+  await resume.waitFor();
+
+  // Another tab starts a different project. Its worker fails before a checkpoint or POST reply.
+  Object.assign(checkpointState, {active_run_id:'new',active_run_dir:'other',last_result:null});
+  await sendBenchEvent({...benchStarted,run_id:'new',run_dir:'other'});
+  assert.equal(await page.isVisible('#bench-results-section'), false);
+  assert.equal(await page.isDisabled('#bench-start-btn'), true);
+  const afterFailure = page.waitForResponse('**/api/state');
+  await sendBenchEvent({type:'bench_error',run_id:'new',error:'Failed before the first trial.'});
+  await (await afterFailure).finished();
+  assert.match(await page.innerText('#global-status'), /Failed before the first trial/);
+  assert.equal(await page.isEnabled('#bench-start-btn'), true);
+  for (const id of ['bench-progress','bench-stop-btn','bench-results-section','bench-resume-btn','bench-report-link','save-pack-btn']) {
+    assert.equal(await page.isVisible('#' + id), false, id);
+  }
 
   // Project length is a local estimate, independent of saved limits and the run.
   const first = {encoder:'libx265',effort:'<compact>',quality:23,vmaf:96,bytes:2048,sample_seconds:8,encode_seconds:3};
