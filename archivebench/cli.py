@@ -254,6 +254,7 @@ EXAMPLES = {
     "contents": "archivebench contents D:/Projects/Finished --copy-gb 150 --destination E:/Archive",
     "copies": "archivebench copies D:/Projects/Finished --records E:/Archive",
     "selections": "archivebench selections D:/Projects/Finished --edit D:/Edits/film.otio",
+    "reframe": "archivebench --json reframe D:/Footage --delivery 1080x1920 --compare 1080p",
     "benchmark": "archivebench benchmark local-config.json --output runs/my-test",
     "plan": "archivebench plan local-config.json",
     "status": "archivebench status runs/my-test",
@@ -743,6 +744,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     marked.add_argument(
         "--edit", type=Path, metavar="EDIT.otio", help="OpenTimelineIO export of one edit"
+    )
+    reframing = commands.add_parser(
+        "reframe",
+        help="Show what room each picture size leaves to crop for a delivery size; changes nothing",
+    )
+    reframing.add_argument("source", type=Path, help="One clip or a folder (read only)")
+    reframing.add_argument(
+        "--delivery",
+        required=True,
+        metavar="WxH",
+        help="Delivery size in pixels, such as 1080x1920",
+    )
+    reframing.add_argument(
+        "--position",
+        nargs=2,
+        type=float,
+        metavar=("X", "Y"),
+        help="Crop centre as shares of the picture as played, each between 0 and 1",
+    )
+    reframing.add_argument(
+        "--compare",
+        nargs="+",
+        default=[],
+        metavar="SIZE",
+        help="Also show these smaller sizes: 2160p 1440p 1080p 720p (default: source only)",
+    )
+    reframing.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Protected original, as a path inside the folder; repeatable",
     )
     bench = commands.add_parser("benchmark", help="Run or resume a saved experiment")
     bench.add_argument("config", type=Path, help="Saved configuration from setup")
@@ -1681,6 +1714,11 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         "next": [shlex.join(every)] if cut else [],
                     }
                 )
+        elif args.command == "reframe":
+            from .reframe import reframe
+
+            require_sources([args.source])
+            emit(reframe(args.source, args.delivery, args.position, args.compare, args.keep))
         elif args.command == "contents":
             require_sources([args.source])
             if os.name == "nt" and any('"' in word for word in sys.argv):
