@@ -176,7 +176,12 @@ export function renderOptimization(root, analysis, config, action, choose) {
     const hours = content.querySelector('#payback-hours');
     if (hours) {
       const result = content.querySelector('output');
-      hours.oninput = () => { result.textContent = paybackResult(payback, hours.valueAsNumber); };
+      // A change to the limits can briefly hide the estimate. Retain the example for this run.
+      if (root.dataset.paybackHours !== undefined) hours.value = root.dataset.paybackHours;
+      hours.oninput = () => {
+        root.dataset.paybackHours = hours.value;
+        result.textContent = paybackResult(payback, hours.valueAsNumber);
+      };
       hours.oninput();
     }
     for (const button of content.querySelectorAll('[data-choice]')) {

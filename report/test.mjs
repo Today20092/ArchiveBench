@@ -12,9 +12,13 @@ test('Fastest search compares tuning settings and recovers the extra test time o
   const analysis = {preferences:{},uncertainty:{},variants:{source:{exploration:domain,validated:domain}}};
   globalThis.Option = class { constructor(text) { this.text = text; } };
   t.after(() => { delete globalThis.Option; });
-  function render(search_payback, goal = 'fastest') {
+  function render(search_payback, goal = 'fastest', dataset = {}) {
     const select = {parentElement:{},value:'source',options:[],add(option){ this.options.push(option); }};
-    const input = {valueAsNumber:4}, output = {};
+    const input = {
+      value:'4',
+      get valueAsNumber() { return this.value === '' ? NaN : Number(this.value); },
+      set valueAsNumber(n) { this.value = String(n); },
+    }, output = {};
     const content = {
       querySelectorAll:() => [],
       querySelector(key) {
@@ -22,7 +26,7 @@ test('Fastest search compares tuning settings and recovers the extra test time o
         return this.innerHTML.includes('id="payback-hours"') ? input : null;
       },
     };
-    renderOptimization({querySelector:() => select,lastElementChild:content}, {...analysis,search_payback}, {goal});
+    renderOptimization({dataset,querySelector:() => select,lastElementChild:content}, {...analysis,search_payback}, {goal});
     return {html:content.innerHTML,input,output};
   }
   for (const missing of [undefined,null,{}, {...payback,extra_search_seconds:null}, {...payback,break_even_source_seconds:null}]) {
@@ -37,6 +41,15 @@ test('Fastest search compares tuning settings and recovers the extra test time o
   assert.match(html,/7.5 min per source hour.*Break-even at 40 min/);
   assert.match(html,/5 min after the first complete tuning pass.*excludes the fresh check/);
   assert.equal(output.textContent,'30 min saved on encoding · 25 min saved overall');
+  const project = {};
+  const example = render(payback,'fastest',project);
+  example.input.value = '20';
+  example.input.oninput();
+  render(null,'fastest',project);
+  const refreshed = render(payback,'fastest',project);
+  assert.equal(refreshed.input.value,'20');
+  assert.match(refreshed.output.textContent,/145 min saved overall/);
+  assert.equal(render(payback).input.value,'4');
   for (const [hours,expected] of [[0.5,/1.25 min lost overall/],[2/3,/Break-even/],[NaN,/Enter a positive/],[-1,/Enter a positive/]]) {
     input.valueAsNumber = hours;
     input.oninput();

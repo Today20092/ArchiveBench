@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from archivebench import core, fixed
 from archivebench.budget import deadline
 from archivebench.core import benchmark, digest, run, save
 from archivebench.experiments import experiment_plan
@@ -47,6 +48,33 @@ def test_deadline_bounds_hash_and_command(tmp_path):
             run(["not-started"])
     finally:
         deadline.reset(token)
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, KeyError, ZeroDivisionError])
+def test_fixed_aborts_leave_a_coherent_checkpoint(tmp_path, monkeypatch, error):
+    source = tmp_path / "source"
+    source.write_bytes(b"sample")
+    folder = tmp_path / "run"
+    plan = config(source)
+    monkeypatch.setattr(core, "toolchain", lambda *a: {})
+    monkeypatch.setattr(core, "machine", lambda *a: {})
+    monkeypatch.setattr(fixed, "inventory", lambda *a: {})
+
+    def fail(*args, **kwargs):
+        raise error("stopped at capabilities")
+
+    monkeypatch.setattr(fixed, "availability", fail)
+    with pytest.raises(error, match="stopped at capabilities"):
+        fixed.benchmark_fixed(plan, folder)
+    checkpoint = folder / "results.json"
+    saved = checkpoint.read_bytes()
+    status = "interrupted" if error is KeyboardInterrupt else "failed"
+    assert json.loads(saved)["status"] == status
+    assert json.loads((folder / "progress.json").read_text())["status"] == status
+    source.write_bytes(b"different")
+    with pytest.raises(ValueError, match="Source/toolchain changed"):
+        fixed.benchmark_fixed(plan, folder)
+    assert checkpoint.read_bytes() == saved
 
 
 def test_frontier_does_not_mix_formats():

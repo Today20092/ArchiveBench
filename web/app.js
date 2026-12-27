@@ -1475,6 +1475,7 @@ function renderResults() {
       optForm.reset();
       optRun = runId;
       $('opt-purpose').value = result.config.purpose ?? 'keep';
+      delete output.dataset.paybackHours;
       output.replaceChildren();
     } else checkBlindEvidence();
     const floor = pack.quality_floor ?? result.config.quality_floor ?? '';

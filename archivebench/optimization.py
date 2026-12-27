@@ -124,7 +124,7 @@ def vmaf_backend(trial: Row) -> str | None:
     """Older cache hits omitted the scorer. Only CPU libvmaf ever ran with SSIM."""
     backend = trial.get("scoring_backend")
     ssim = trial.get("ssim")
-    if backend is None and _finite(ssim) and -1 <= ssim <= 1:
+    if backend is None and ssim is not None and _finite(ssim) and -1 <= ssim <= 1:
         return "libvmaf"
     return backend
 

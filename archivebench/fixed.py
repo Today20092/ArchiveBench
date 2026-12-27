@@ -467,10 +467,15 @@ def benchmark_fixed(config: dict[str, Any], output: Path) -> dict[str, Any]:
             result["budget_overrun_seconds"] = max(0, result["session_seconds"] - budget)
             core.save(result_path, result)
             return result
-        except (ValueError, RuntimeError, OSError, KeyboardInterrupt) as error:
+        except (Exception, KeyboardInterrupt) as error:
             result["status"] = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
             progress["error"] = str(error)
-            # A failed identity check must never rewrite prior canonical evidence.
+            # Only update the last saved checkpoint. A failed identity check must
+            # never rewrite a previous run or publish half-finished measurements.
+            if can_save and result_path.is_file():
+                checkpoint = json.loads(result_path.read_text(encoding="utf-8"))
+                checkpoint["status"] = result["status"]
+                core.save(result_path, checkpoint)
             core.save(output / "progress.json", {**progress, "status": result["status"]})
             raise
         finally:

@@ -664,6 +664,12 @@ try {
   await hours.fill('8');
   assert.match(await estimate.innerText(),/55 min saved overall/);
   assert.equal(await floor.inputValue(),'93');
+  if (!await floor.isVisible()) await page.locator('#opt-controls > summary').press('Enter');
+  const beforeRefresh = await hours.elementHandle();
+  await floor.fill('94');
+  await page.waitForFunction(el => !el.isConnected, beforeRefresh);
+  assert.equal(await hours.inputValue(),'8');
+  assert.match(await estimate.innerText(),/55 min saved overall/);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
 
   assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`);
