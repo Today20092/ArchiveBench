@@ -9,7 +9,10 @@ Portable encoder settings with their explanation and any historical measurement 
 A project-specific snapshot of a preset, source/output folders and per-file exceptions. Execution records verification and actual savings without changing the portable preset.
 
 **Contents preview**:
-A read-only account of a finished project folder: suggested file groups, uncertain files and storage choices. It selects, approves and deletes nothing.
+A read-only account of a finished project folder: suggested file groups, uncertain files and storage choices. It approves and deletes nothing, and saves no choice.
+
+**Project choices**:
+One option for a project (keep unchanged, a smaller file with the same size in pixels, or fewer pixels) with exceptions per group or file. They become fixed when an archive job is created, and never approve deletion.
 
 **Potential savings**:
 Bytes that would be freed if verified copies replaced their originals. Reclaimed bytes are those already freed by an approved cleanup; an extra copy reclaims none.

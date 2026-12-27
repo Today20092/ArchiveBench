@@ -444,8 +444,9 @@ def archive(
     validate_settings(settings)
     files = [path for path in candidates(source_root) if not path.is_relative_to(output_root)]
     if job is not None and "selected_files" in job:
-        selected = {p.casefold() for p in job["selected_files"]}
-        files = [p for p in files if p.relative_to(source_root).as_posix().casefold() in selected]
+        # Exact names: on Linux, another letter case is another file.
+        selected = set(job["selected_files"])
+        files = [p for p in files if p.relative_to(source_root).as_posix() in selected]
     planned = {row["source"]: row for row in (plan or {}).get("files", [])}
     if job is not None and set(planned) != {str(path) for path in files}:
         raise ValueError("Job preflight does not match current source selection")
@@ -575,6 +576,10 @@ def archive(
                         continue
                 elif output.exists():
                     raise ValueError("Output exists without a manifest record; refusing overwrite")
+                if job is not None:
+                    from .jobs import require_same_sources
+
+                    require_same_sources(job, [path])
                 if not record:
                     record = {
                         "source": str(path),

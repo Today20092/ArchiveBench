@@ -13,8 +13,20 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .archive import EXTENSIONS, MINIMUM_SAVING, meets_minimum_saving, safe
-from .core import primary, probe
+from .archive import EXTENSIONS, MINIMUM_SAVING, candidates, meets_minimum_saving, safe
+from .choices import (
+    KEEP,
+    OPTIONS,
+    SELECTABLE,
+    decide,
+    effects,
+    grouped_reasons,
+    make_choices,
+    options_report,
+    other_sizes,
+    require_presets,
+)
+from .core import fingerprint, primary, probe
 
 GROUPS = {
     "camera_clips": "Camera clips",
@@ -204,8 +216,9 @@ def _read_video(
     try:
         info = probe(path, ffprobe)
         video = primary(info)
+        size = f"{video['width']}x{video['height']}" if "width" in video else "unknown"
         row["format"] = "/".join(
-            (video["codec_name"], video.get("pix_fmt", "unknown"), path.suffix.lower()[1:])
+            (video["codec_name"], video.get("pix_fmt", "unknown"), path.suffix.lower()[1:], size)
         )
         return info, ""
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
@@ -219,7 +232,10 @@ def _read_video(
         return None, row["probe_error"]
 
 
-def _classify(root: Path, rows: list[dict], ffprobe: str, problems: list[dict]) -> None:
+def _classify(
+    root: Path, rows: list[dict], ffprobe: str, problems: list[dict]
+) -> dict[str, dict[str, Any]]:
+    """Group every row; returns ffprobe's result for each readable video."""
     # Proxies are matched against readable clips, so every video is read before any is grouped.
     read = {
         row["path"]: _read_video(root, row, ffprobe, problems)
@@ -273,6 +289,43 @@ def _classify(root: Path, rows: list[dict], ffprobe: str, problems: list[dict]) 
         for row in same:
             if row is not counted:
                 row["same_data_as"] = counted["path"]
+    return {name: info for name, (info, _) in read.items() if info}
+
+
+def _choose(rows: list[dict], choices: dict[str, Any], found: dict[str, dict]) -> None:
+    """Give each row its option, or the reason it stays unchanged despite the choice."""
+    for row in rows:
+        option, chosen_by = decide(choices, row["path"], row["group"])
+        effect = found.get(row["path"], {}).get(option, {})
+        reason = None
+        if option != KEEP:
+            if first := row.get("same_data_as"):
+                reason = f"Shares its data with {first}"
+            elif row["path"] not in found:
+                reason = f"The archive runner cannot encode it ({row['reason']})"
+            else:
+                reason = effect.get("kept_because")
+        row.update(
+            choice=option,
+            chosen_by=chosen_by,
+            kept_because=reason,
+            in_copy=option != KEEP and reason is None,
+            copy_bytes=effect.get("output_bytes"),
+            copy_format=effect.get("format"),
+        )
+
+
+def _identify(root: Path, rows: list[dict], problems: list[dict]) -> None:
+    """Remember which data each chosen file held, so that a job can refuse a replacement."""
+    from .progressive import fast_source_fingerprint
+
+    for row in rows:
+        if row["in_copy"]:
+            try:
+                row["identity"] = fast_source_fingerprint(root / row["path"])
+            except OSError as error:
+                detail = error.strerror or str(error)
+                problems.append({"path": row["path"], "problem": "unreadable", "detail": detail})
 
 
 def _recheck(root: Path, rows: list[dict], problems: list[dict]) -> None:
@@ -308,6 +361,7 @@ def _storage(
     known: int,
     complete: bool,
     output: int | None,
+    basis: str,
     copy_of: list[str],
     destination: Path | None,
 ) -> dict[str, Any]:
@@ -382,11 +436,7 @@ def _storage(
         "untouched_files": len(untouched),
         "untouched_bytes": sum(row["bytes"] for row in untouched if "same_data_as" not in row),
         "output_bytes": output,
-        "output_basis": "not applicable"
-        if nothing
-        else "given with --copy-gb"
-        if output is not None
-        else "unknown",
+        "output_basis": "not applicable" if nothing else basis if output is not None else "unknown",
         "extra_copy": {
             "projected_project_bytes": together,
             "peak_bytes": together,
@@ -410,20 +460,23 @@ def _storage(
 
 
 def _playback(
-    rows: list[dict], device: str | None, checks: dict[str, str], evidence: str | None
+    rows: list[dict], use: str, device: str | None, checks: dict[str, str], evidence: str | None
 ) -> dict[str, Any]:
     formats = Counter(row["format"] for row in rows if "format" in row)
     return {
+        "use": use,
         "device": device,
         "formats": [
             {
                 "codec": (parts := name.split("/"))[0],
                 "pixel_format": parts[1],
                 "container": parts[2],
+                "size": parts[3],
                 "format": name,
                 "files": formats[name],
                 "result": checks.get(name, "unknown"),
                 "evidence": evidence if name in checks else None,
+                "other_sizes": other_sizes(name, checks),
             }
             for name in sorted(formats.keys() | checks.keys())
         ],
@@ -441,10 +494,18 @@ def preview_contents(
     device: str | None = None,
     playback_checks: list[str] | None = None,
     playback_evidence: str | None = None,
+    use: str | None = None,
+    prefer: str | None = None,
+    group_choices: list[str] | None = None,
+    file_choices: list[str] | None = None,
+    presets: dict[str, dict[str, Any]] | None = None,
     ffprobe: str = "ffprobe",
 ) -> dict[str, Any]:
     """Every file under `source` with a suggested group, and what each storage choice would leave.
 
+    `prefer` is the project's option, `group_choices` and `file_choices` its NAME=OPTION
+    exceptions, and `presets` one preset per option (`choices.option_presets`). Without them
+    the copy covers `copy_of`. The choices stay in the result until a job is created.
     Ctrl+C returns what was seen so far with `status` "interrupted" and unknown totals.
     """
     output = None if copy_gb is None else copy_gb * 1e9
@@ -453,19 +514,41 @@ def preview_contents(
     checks = {}
     for check in playback_checks or []:
         name, _, result = check.partition("=")
-        if (
-            len(name.split("/")) != 3
-            or not all(name.split("/"))
-            or result not in ("plays", "fails")
+        if not re.fullmatch(r"[^/]+/[^/]+/[^/]+/\d+x\d+", name.lower()) or result not in (
+            "plays",
+            "fails",
         ):
             raise ValueError(
-                f"Playback check {check!r} must be CODEC/PIXEL_FORMAT/CONTAINER=plays or =fails, "
-                "for example hevc/yuv420p10le/mov=fails; `playback.formats` lists this folder's"
+                f"Playback check {check!r} must be CODEC/PIXEL_FORMAT/CONTAINER/WIDTHxHEIGHT=plays "
+                "or =fails, for example hevc/yuv420p10le/mov/3840x2160=fails; `playback.formats` "
+                "lists this folder's"
             )
         if checks.setdefault(name.lower(), result) != result:
             raise ValueError(f"Playback checks disagree about {name}")
     if checks and not (device and playback_evidence):
         raise ValueError("A playback check needs --device and --playback-evidence")
+    chosen = bool(prefer or group_choices or file_choices)
+    if chosen and copy_of:
+        raise ValueError("Use --copy-of or the --prefer, --group and --pick choices, not both")
+    choices = make_choices(
+        prefer,
+        group_choices,
+        file_choices,
+        use=use,
+        device=device,
+        playback=[
+            {"format": name, "result": result, "evidence": str(playback_evidence)}
+            for name, result in sorted(checks.items())
+        ],
+    )
+    # A copy that is only stored does not have to play on the device.
+    failed = {
+        name: f"{name} does not play on {device}: {playback_evidence}"
+        for name, result in checks.items()
+        if result == "fails" and choices["use"] != "store"
+    }
+    presets = presets or {}
+    require_presets(choices, presets)
     copy_of = list(dict.fromkeys(copy_of or ["camera_clips"]))
     root = safe(source)
     if not root.is_dir():
@@ -473,23 +556,54 @@ def preview_contents(
 
     rows: list[dict] = []
     problems: list[dict] = []
+    # What each option would do to every video the archive runner accepts.
+    found: dict[str, dict[str, dict[str, Any]]] = {}
     interrupted = False
     try:
         _scan(root, rows, problems)
-        _classify(root, rows, ffprobe, problems)
+        videos = _classify(root, rows, ffprobe, problems)
+        eligible = {path.relative_to(root).as_posix() for path in candidates(root)}
+        for row in rows:
+            name = row["path"]
+            if (
+                name in videos
+                and name in eligible
+                and row["group"] in SELECTABLE
+                and "same_data_as" not in row
+            ):
+                found[name] = effects(
+                    root / name, row["bytes"], videos[name], presets, failed, ffprobe
+                )
+        if chosen:
+            _choose(rows, choices, found)
+            _identify(root, rows, problems)
         _recheck(root, rows, problems)
     except KeyboardInterrupt:
         interrupted = True
     complete = not interrupted and not problems
-    for row in rows:
-        # Only formats the archive runner accepts can be copied smaller.
-        row["in_copy"] = (
-            row["group"] in copy_of
-            and Path(row["path"]).suffix.lower() in EXTENSIONS
-            and row["bytes"] > 0
-            and not row["_archive"]
-            and "same_data_as" not in row
-        )
+    if unknown := set(choices["files"]) - {row["path"] for row in rows}:
+        if not interrupted:
+            raise ValueError(f"No file {sorted(unknown)[0]!r} in this folder; see --files")
+    rounded = None if output is None else round(output)
+    basis = "given with --copy-gb"
+    if chosen:
+        _choose(rows, choices, found)
+        copied = [row for row in rows if row["in_copy"]]
+        copy_of = [group for group in GROUPS if any(row["group"] == group for row in copied)]
+        sizes = [row["copy_bytes"] for row in copied]
+        if rounded is None and None not in sizes:
+            rounded = sum(sizes)
+            basis = "estimated from the presets' own measurements, not from this footage"
+    else:
+        for row in rows:
+            # Only formats the archive runner accepts can be copied smaller.
+            row["in_copy"] = (
+                row["group"] in copy_of
+                and Path(row["path"]).suffix.lower() in EXTENSIONS
+                and row["bytes"] > 0
+                and not row["_archive"]
+                and "same_data_as" not in row
+            )
     counted = [row for row in rows if "same_data_as" not in row]
     known = sum(row["bytes"] for row in counted)
     report = {
@@ -517,16 +631,34 @@ def preview_contents(
             rows,
             known,
             complete,
-            None if output is None else round(output),
+            rounded,
+            basis,
             copy_of,
             destination,
         ),
-        "playback": _playback(rows, device, checks, playback_evidence),
+        # Nothing saves these; creating a job from the same options does.
+        "choices": choices if chosen else None,
+        "chosen_but_kept": grouped_reasons(
+            [(row["bytes"], row["kept_because"]) for row in rows if row.get("kept_because")]
+        ),
+        "selection_id": fingerprint(
+            {
+                "files": sorted([r["path"], r["choice"], r.get("identity")] for r in copied),
+                # The same presets that `job_parts` puts into the job.
+                "settings": {r["choice"]: presets[r["choice"]]["settings"] for r in copied},
+            }
+        )[:16]
+        if chosen
+        else None,
+        "options": options_report(rows, found, presets, choices),
+        "playback": _playback(rows, choices["use"], device, checks, playback_evidence),
         "files": rows,
         # Names come from the folder, which anyone could have written.
         "untrusted_fields": [
             *("files[].path", "files[].reason", "review[].path", "review[].reason"),
-            "problems[].path",
+            *("problems[].path", "files[].kept_because", "chosen_but_kept[].example"),
+            *("options.*.excluded_because", "options.*.groups.*.stay_unchanged[].example"),
+            "options.*.playback[].short_check",
         ],
     }
     for row in rows:
@@ -557,6 +689,67 @@ def _size(value: int | None) -> str:
 def _line(text: str) -> str:
     """A file name on one terminal line; names may hold control characters."""
     return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def _choices_text(report: dict[str, Any]) -> list[str]:
+    """Each option on its own, then the user's choices."""
+    lines = []
+    for option in report["options"].values():
+        lines.append(f"\nOption: {option['label']} (preset {_line(option['preset'])})")
+        if option["excluded_because"]:
+            lines.append(f"  Excluded: {_line(option['excluded_because'])}")
+        for group, value in option["groups"].items():
+            if value["files"]:
+                lines.append(
+                    f"  {GROUPS[group]}: {value['files']} files, {_size(value['source_bytes'])} -> "
+                    f"{_size(value['output_bytes'])}, possible saving "
+                    f"{_size(value['potential_savings_bytes'])}; "
+                    f"{value['fewer_pixels_files']} files lose pixels"
+                )
+                if value["output_bytes"] is not None and value["unmeasured_footage_files"]:
+                    lines.append(
+                        f"    {value['unmeasured_footage_files']} of these files do not match "
+                        "footage the preset was measured on"
+                    )
+            for kept in value["stay_unchanged"]:
+                fix = f" Fix: {kept['fix']}." if kept["fix"] else ""
+                lines.append(
+                    f"  {GROUPS[group]}: {kept['files']} files, {_size(kept['bytes'])} would stay "
+                    f"unchanged: {_line(kept['example'])}.{fix}"
+                )
+        lines += [
+            f"  {name.replace('_', ' ').capitalize()}: {fact}."
+            for name, fact in option["keeps"].items()
+        ]
+        for item in option["playback"]:
+            device = _line(item["device"] or "unknown device")
+            lines.append(
+                f"  Plays as {item['format']} on {device}: {item['result']}"
+                + (f" ({item['other_sizes']})" if item["other_sizes"] else "")
+            )
+            if item["short_check"]:
+                lines.append(
+                    f"    Short check: {_line(item['short_check']['how'])} "
+                    f"Then add {item['short_check']['record']}"
+                )
+        lines += [f"  Note: {note['message']} {note['action']}" for note in option["editor_notes"]]
+        lines.append(f"  {option['basis']}")
+    choices = report["choices"]
+    if choices:
+        lines.append("\nYour choices (not saved; change them freely until you create a job):")
+        lines.append(f"  Project: {OPTIONS[choices['project']]}")
+        lines += [
+            f"  {GROUPS[group]}: {OPTIONS[option]}" for group, option in choices["groups"].items()
+        ]
+        lines += [
+            f"  {_line(name)}: {OPTIONS[option]}" for name, option in choices["files"].items()
+        ]
+        lines += [
+            f"  {kept['files']} chosen files, {_size(kept['bytes'])}, stay unchanged: "
+            f"{_line(kept['example'])}"
+            for kept in report["chosen_but_kept"]
+        ]
+    return lines
 
 
 def contents_text(report: dict[str, Any]) -> str:
@@ -593,13 +786,20 @@ def contents_text(report: dict[str, Any]) -> str:
     )
     if report["probe_errors"]:
         lines.append(f"\nffprobe gave no video details for {report['probe_errors']} files.")
-    names = ", ".join(GROUPS[group].lower() for group in storage["copy_of"])
+    lines += _choices_text(report)
+    names = ", ".join(GROUPS[group].lower() for group in storage["copy_of"]) or "nothing"
     not_applicable = extra["not_applicable_because"]
     lines += [
         "\nStorage choices (nothing has been changed or approved):",
         f"  Smaller copy of: {names}: {storage['copied_files']} files, "
         f"{_size(storage['copied_source_bytes'])}; copy size "
-        + ("not applicable" if not_applicable else _size(storage["output_bytes"])),
+        + (
+            "not applicable"
+            if not_applicable
+            else f"{_size(storage['output_bytes'])} ({storage['output_basis']})"
+            if storage["output_bytes"] is not None
+            else "unknown"
+        ),
         f"  Left untouched: {storage['untouched_files']} files, {_size(storage['untouched_bytes'])}",
         f"  1. Keep everything and add the copy: {_size(extra['projected_project_bytes'])} "
         f"occupied, peak {_size(extra['peak_bytes'])}, reclaimed "
@@ -623,10 +823,14 @@ def contents_text(report: dict[str, Any]) -> str:
         )
     lines.append(f"  {storage['basis']}")
     playback = report["playback"]
-    lines.append(f"\nPlayback on {_line(playback['device'] or 'unknown device')}:")
+    lines.append(
+        f"\nPlayback on {_line(playback['device'] or 'unknown device')} "
+        f"(intended use: {playback['use']}):"
+    )
     lines += [
         f"  {item['format']}: {item['files']} files, {item['result']}"
         + (f" ({_line(item['evidence'])})" if item["evidence"] else "")
+        + (f" ({item['other_sizes']})" if item["other_sizes"] else "")
         for item in playback["formats"]
     ] or ["  unknown"]
     if "files" in report:
@@ -635,6 +839,8 @@ def contents_text(report: dict[str, Any]) -> str:
             _line(
                 f"  {r['path']} | {r['bytes']} B | {GROUPS[r['group']]} | {r['reason']}"
                 + (f" | same data as {r['same_data_as']}" if "same_data_as" in r else "")
+                + (f" | {OPTIONS[r['choice'] if r['in_copy'] else KEEP]}" if "choice" in r else "")
+                + (f": {r['kept_because']}" if r.get("kept_because") else "")
             )
             for r in report["files"]
         ]
