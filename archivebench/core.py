@@ -343,6 +343,9 @@ def sample_reference_with_sha(
     temporary.replace(reference)
     before = file_version(reference)
     sha = digest(reference)
+    # Never publish the digest of a replacement as proof for the next resume.
+    if before != file_version(reference):
+        raise ValueError(f"Reference changed during preparation: {directory.name}")
     save(reference.with_name("reference.json"), {"sha256": sha})
     if before != file_version(reference):
         raise ValueError(f"Reference changed during preparation: {directory.name}")
