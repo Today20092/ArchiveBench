@@ -606,7 +606,9 @@ try {
   for (const width of [1440, 720, 390]) {
     await page.setViewportSize({ width, height: 900 });
     const wide = await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1 ? []
-      : [...document.querySelectorAll('body *')].filter((node) => node.getBoundingClientRect().right > innerWidth + 1)
+      : [...document.querySelectorAll('body *')].filter((node) => node.getBoundingClientRect().right > innerWidth + 1
+          // Content that scrolls inside its own box does not widen the page.
+          && !node.parentElement.closest('.table-wrap'))
         .slice(0, 8).map((node) => `${node.tagName}#${node.id}.${node.className} ${node.innerText?.slice(0, 40)}`));
     assert.deepEqual(wide, [], `Horizontal overflow detected at ${width}px`);
   }

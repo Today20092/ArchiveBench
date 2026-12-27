@@ -304,7 +304,7 @@ td.will-run .st { color: var(--fg); }
 .depth-meter i { width: 16px; height: 4px; border-radius: 2px; background: var(--line-strong); opacity: 0.5; }
 .depth-meter i.on { opacity: 1; background: var(--fg); }
 .depth-card[aria-pressed="true"] .depth-meter i.on { background: var(--accent); }
-.depth-title { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; width: 100%; font-weight: 650; font-size: 16px; }
+.depth-title { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 0 8px; width: 100%; font-weight: 650; font-size: 16px; }
 .depth-title span { font-size: 14px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
 .depth-desc { font-size: 12px; line-height: 16px; color: var(--muted); }
 .progress-strip { display: flex; flex-direction: column; gap: 8px; padding: 16px 24px; border-radius: var(--radius); background: var(--surface); }
@@ -585,7 +585,7 @@ dialog::backdrop { background: var(--scrim); }
 
   .lane-note { display: none; }
   dialog { padding: 24px 16px; }
-  .depth-grid { grid-template-columns: 1fr 1fr; }
+  .depth-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (prefers-reduced-motion: no-preference) {
   button, .tab, .scene-card, .pack-card { transition: background-color 120ms ease-out, color 120ms ease-out; }
