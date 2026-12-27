@@ -63,10 +63,10 @@ archivebench evidence correct --scope "Client A" DOCUMENT_ID facts.purpose unkno
 archivebench evidence retract --scope "Client A" DOCUMENT_ID CORRECTION_ID
 ```
 
-A correction is a separate record beside the fact. The stored fact, your run folder and your jobs stay as they were. `inspect` and `export` list the corrections of each document under `corrections`, with the observation and field each one points to and the time it was recorded.
+A correction is a separate record beside the fact. The stored fact, your run folder and your jobs stay as they were. `inspect` and `export` list the corrections of each document under `corrections`, with the observation and field each one points to, the `original` value and the time it was recorded. `list --scope` counts the corrections of each document that are not withdrawn.
 
 - The field is a path in what `inspect` shows: `status`, or a name under `facts`, such as `facts.values.vmaf`. Add `--reference` for one observation; without it the field belongs to the document.
-- The value is a number, `true`, `false`, a technical word that ArchiveBench knows, or `unknown`. It must be the same kind as the recorded value. Identities, hashes, times and free text cannot be entered.
+- The value is a number, `true`, `false`, a technical word that ArchiveBench knows, or `unknown`. It must be the field's own kind, also when the record says unknown: an encoder name for `encoder`, a number for `quality`. Identities, hashes, times and free text cannot be entered.
 - A new correction of the same field withdraws the earlier one. `retract` withdraws one without a replacement. A withdrawn correction stays listed with `retracted_at`.
 - Nothing applies a correction for you. No recommendation reads the index yet, and a tool that reads the export must look at `corrections` itself.
 
@@ -105,11 +105,12 @@ archivebench --json evidence rebuild --execute --preview-id ID_FROM_THE_PREVIEW
 
 A rebuild empties the index and keeps the forget list and your corrections. Import each scope again afterwards. A damaged index, or one from another ArchiveBench version, is reported and left alone until you approve a rebuild. A busy or unreadable file stops the rebuild.
 
-The forget list is a separate file beside the index, `evidence-forgotten.json`. Deleting or rebuilding the index does not touch it. An index from the version that held the list inside is moved to this layout by the first command that reads it; nothing needs to be imported again. An older ArchiveBench then refuses the index and asks you to update.
+The forget list is a separate file beside the index, `evidence-forgotten.json`. Deleting or rebuilding the index does not touch it. An index from the version that held the list inside is moved to this layout by the first command that reads it; nothing needs to be imported again. An older ArchiveBench then refuses the index and asks you to update. **Do not rebuild it with that older version.** It does not know the list file, so it accepts forgotten evidence again, and the next upgrade drops the corrections.
 
 Some cases need care:
 
-- **Keep `evidence-forgotten.json`.** If you delete it, forgotten evidence is accepted again. If it cannot be read, imports and `forget` stop without changing it: restore it, or move it away and forget those scopes again.
+- **Keep `evidence-forgotten.json`.** If it is missing or cannot be read, imports and `forget` stop and change nothing. Restore it. If it is lost, move any unreadable file away, approve a rebuild (its preview says `"forget_list": "missing"`), and forget those scopes again. If you delete both the list and the index, nothing remembers what you forgot.
+- A rebuild empties the index, including what links a client to its footage. If you forget a client before importing it again, only its name is refused, not the same runs under another client. To block those too, import the client again first, then forget it.
 - If the preview says `"forget_list": "unreadable"`, a damaged older index held the list and it is lost. Forget those scopes again before you import anything.
 - If the file is empty or not recognizably an ArchiveBench index, no command changes it. Move it away yourself.
 - If the preview says `"forget_list": "scope names only"`, the index comes from another version. Forgotten names stay refused, but their evidence is no longer recognized under another scope name.

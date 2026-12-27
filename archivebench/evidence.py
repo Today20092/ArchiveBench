@@ -18,7 +18,7 @@ import sqlite3
 import tempfile
 import unicodedata
 from collections import Counter
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
@@ -78,7 +78,7 @@ CREATE TABLE observation (
     facts TEXT NOT NULL
 );
 CREATE INDEX observation_document ON observation (document_id);
-CREATE TABLE secret (salt BLOB NOT NULL)
+CREATE TABLE secret (salt BLOB NOT NULL, listed INTEGER NOT NULL DEFAULT 0)
 """
 
 # A correction is not tied to a document row, so a rebuild keeps it for the next import. `scope` is
@@ -167,7 +167,9 @@ def _word(value: Any) -> str | None:
 
 
 def _number(value: Any) -> int | float | None:
-    known = type(value) in (int, float) and math.isfinite(value)
+    known = (type(value) is int and abs(value) < 2**63) or (
+        type(value) is float and math.isfinite(value)
+    )
     return value if known else None
 
 
@@ -772,16 +774,29 @@ def _upgrade(db: sqlite3.Connection) -> None:
     # On disk before the table goes: an interruption leaves it in both places, never in neither.
     _add_forgotten(_salt(db), rows)
     db.execute("DROP TABLE forgotten")
+    db.execute("ALTER TABLE secret ADD COLUMN listed INTEGER NOT NULL DEFAULT 0")
+    _mark_listed(db)
+    # Only an older version's rebuild leaves this table here, and it always makes a new salt, so
+    # no row in it can belong to any scope again.
+    db.execute("DROP TABLE IF EXISTS correction")
     db.execute(CORRECTIONS)
     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 @contextmanager
-def _transaction(path: Path, write: bool = False) -> Generator[sqlite3.Connection]:
-    """One consistent view of a usable index; a write commits as a whole or not at all."""
+def _transaction(
+    path: Path, write: bool = False, then: Callable[[], None] | None = None
+) -> Generator[sqlite3.Connection]:
+    """One consistent view of a usable index; a write commits as a whole or not at all.
+
+    `then` runs after a successful commit, while no other process can use the index.
+    """
     version = _recognize(path)
     try:
         with _connect(path) as db:
+            if then:
+                # Keeps the lock of the commit until the connection closes.
+                db.execute("PRAGMA locking_mode = EXCLUSIVE")
             if version == IN_INDEX_VERSION:
                 with db:
                     db.execute("BEGIN IMMEDIATE")
@@ -790,6 +805,8 @@ def _transaction(path: Path, write: bool = False) -> Generator[sqlite3.Connectio
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 _refuse(path, _state(db))
                 yield db
+            if then:
+                then()
     except sqlite3.Error as error:
         if _proves_damage(error):
             _refuse(path, "damaged")
@@ -802,7 +819,8 @@ def _create(db: sqlite3.Connection, salt: bytes, corrections: list[tuple]) -> No
         db.execute(statement)
     db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-    db.execute("INSERT INTO secret VALUES (?)", (salt,))
+    db.execute("INSERT INTO secret (salt) VALUES (?)", (salt,))
+    _mark_listed(db)
     db.executemany("INSERT INTO correction VALUES (?, ?, ?, ?, ?, ?, ?, ?)", corrections)
 
 
@@ -896,6 +914,32 @@ def _add_forgotten(salt: bytes, rows: list[tuple[str, str]]) -> None:
         _write_forgotten(salts)
 
 
+def _mark_listed(db: sqlite3.Connection) -> None:
+    if forgotten_path().exists():
+        db.execute("UPDATE secret SET listed = 1")
+
+
+def _list_missing(db: sqlite3.Connection) -> bool:
+    """Whether a list was written and is gone. An index that cannot say counts as one that was."""
+    if forgotten_path().exists():
+        return False
+    try:
+        [listed] = db.execute("SELECT listed FROM secret").fetchone()
+    except sqlite3.Error, TypeError:
+        return True
+    return bool(listed)
+
+
+def _require_list(db: sqlite3.Connection) -> None:
+    if _list_missing(db):
+        raise DetailedError(
+            "The list of forgotten evidence is missing. Nothing was changed. Restore that file. "
+            "If it is lost, preview `evidence rebuild`, approve it, then forget those scopes again.",
+            cause="forget_list_missing",
+            forget_list=str(forgotten_path()),
+        )
+
+
 def _new_salt() -> bytes:
     """The salt the forget list already uses, so that a new index adds no other."""
     known = next(iter(_forgotten()), None)
@@ -974,7 +1018,20 @@ def import_evidence(scope: str, sources: list[Path], readd: bool = False) -> dic
     path = index_path()
     if not path.exists():
         _install(path, _new_salt(), None)
-    with _transaction(path, write=True) as db:
+    readded: dict[str, set[str]] = {}
+
+    def shorten() -> None:
+        # Interrupted before this, the list still refuses what was imported: too much, not less.
+        if readded:
+            salts = _forgotten()
+            for salt, digests in readded.items():
+                for digest in digests:
+                    salts.get(salt, {}).pop(digest, None)
+            _write_forgotten(salts)
+
+    with _transaction(path, write=True, then=shorten if readd else None) as db:
+        _require_list(db)
+        _mark_listed(db)
         salt = _salt(db)
         # The content itself is a mark too: a record may hold no hash at all. Keep the order of
         # its keys: `source-1` means the first of the source fingerprints.
@@ -983,15 +1040,14 @@ def import_evidence(scope: str, sources: list[Path], readd: bool = False) -> dic
             for document in documents
         ]
         # Each salt in the list recognizes what was forgotten under it.
-        forgotten, refused, readded = _forgotten(), set(), False
-        for other, group in forgotten.items():
+        refused = set()
+        for other, group in _forgotten().items():
             key_salt = bytes.fromhex(other)
             wanted = {_scope_digest(key_salt, key)}
             wanted |= {_digest(key_salt, value) for _, values in found for value in values}
             for digest in wanted & group.keys():
                 if readd:
-                    del group[digest]
-                    readded = True
+                    readded.setdefault(other, set()).add(digest)
                 else:
                     refused.add(group[digest])
         if refused:
@@ -1011,9 +1067,6 @@ def import_evidence(scope: str, sources: list[Path], readd: bool = False) -> dic
         for document, values in found:
             marks = {_digest(salt, value) for value in values}
             stored.append(_store(db, scope_id, document, _digest(salt, values[0]), marks))
-        # Last, so that an import that fails takes nothing off the list.
-        if readded:
-            _write_forgotten(forgotten)
     results = dict(Counter(row["result"] for row in stored))
     return {"scope": name, "index": str(path), "results": results, "documents": stored}
 
@@ -1049,6 +1102,15 @@ def _with_observations(db: sqlite3.Connection, document: Row, scope: str) -> Row
     if document["kind"] == "benchmark":
         document["facts"].setdefault("rec709_policy", None)
     corrections = _corrections(db, scope, document["document"])
+    shown = {**document, "observations": observations}
+    for correction in corrections:
+        targets = [shown]
+        if correction["reference"] is not None:
+            targets = [row for row in observations if row["reference"] == correction["reference"]]
+        correction["original"] = None
+        if len(targets) == 1:
+            with suppress(ValueError):
+                correction["original"] = _recorded(targets[0], correction["field"])
     return {**document, "observations": observations, "corrections": corrections}
 
 
@@ -1086,10 +1148,12 @@ def list_documents(scope: str) -> dict[str, Any]:
     """The documents of one scope, in the order of their import."""
     with _transaction(_existing()) as db:
         rows = db.execute(
-            "SELECT d.key AS document, d.kind, d.status, imported_at, COUNT(o.id) AS observations "
+            "SELECT d.key AS document, d.kind, d.status, imported_at, COUNT(o.id) AS observations, "
+            "(SELECT COUNT(*) FROM correction c WHERE c.scope = ? AND c.document = d.key "
+            "AND c.retracted_at IS NULL) AS corrections "
             "FROM document d LEFT JOIN observation o ON o.document_id = d.id "
             "WHERE scope_id = ? GROUP BY d.id ORDER BY d.id",
-            (_scope_id(db, scope),),
+            (_scope_key_digest(db, scope), _scope_id(db, scope)),
         )
         return {"scope": _scope_name(scope)[0], "documents": [dict(row) for row in rows]}
 
@@ -1136,28 +1200,50 @@ def _recorded(target: Row, field: str) -> Any:
     return node
 
 
+# The kind of each correctable fact by its name, so an unknown one cannot take any other.
+NUMBERS = set(
+    "quality width height minimum_saving score_every_nth_frame start_seconds seconds "
+    "source_seconds frames original_bits_per_second session_seconds logical_cpus files "
+    "files_selected unmet_requirements".split()
+)
+CHOICES = {
+    "encoder": {*SPECS},
+    "effort": {*EFFORTS},
+    "pixel_format": {*PIXEL_FORMATS},
+    "resolution": {*RESOLUTIONS},
+    "depth": {*DEPTHS},
+    "purpose": {*PURPOSES},
+    "strategy": {"fixed", "tune", "progressive"},
+    "stage": {"tuning", "validation", "capability", "screen"},
+    "method": {"native", "browser", "editor"},
+    "codec": set("h264 hevc av1 vp9 prores dnxhd mjpeg mpeg2video mpeg4 ffv1".split()),
+    "container": {"mov", "mp4", "mkv"},
+    "scoring_backend": {"libvmaf", "libvmaf_cuda"},
+}
 # Statuses that this module writes itself, beside the words it copies from records.
 STATUSES = {"measured", "skipped"}
 
 
-def _check_correction(current: Any, value: Any) -> None:
-    """Only a number, a known word or unknown, of the kind the record holds; never typed text."""
+def _check_correction(name: str, current: Any, value: Any) -> None:
+    """Only unknown or a value of this field's own kind; never typed text."""
     words = WORDS | STATUSES
-    if isinstance(current, str) and current not in words | {"other"}:
+    policy = name == "rec709_policy"
+    if isinstance(current, str) and not policy and current not in words | {"other"}:
         raise ValueError("That fact is an identity or a time, which cannot be corrected")
     if value is None:
         return
-    if isinstance(value, bool):
-        fits = current is None or isinstance(current, bool)
-    elif isinstance(value, str):
-        fits = value in words and (current is None or isinstance(current, str))
+    if policy:
+        fits = _match(r"native-samples-v\d{1,3}", value) is not None
+    elif name in CHOICES:
+        fits = isinstance(value, str) and value in CHOICES[name]
+    elif name in NUMBERS or type(current) in (int, float):
+        fits = _number(value) is not None
+    elif name == "final" or isinstance(current, bool):
+        fits = isinstance(value, bool)
     else:
-        number = current is None or type(current) in (int, float)
-        fits = number and _number(value) is not None
+        fits = isinstance(current, str) and isinstance(value, str) and value in words
     if not fits:
-        raise ValueError(
-            "Give a number for a number, a technical word ArchiveBench knows for a word, or unknown"
-        )
+        raise ValueError("That is not a value of this fact's kind; give one that is, or unknown")
 
 
 def correct(
@@ -1175,7 +1261,8 @@ def correct(
             targets = [row for row in shown["observations"] if row["reference"] == reference]
         if len(targets) != 1:
             raise ValueError("That reference does not name one observation of this document")
-        _check_correction(_recorded(targets[0], field), value)
+        current = _recorded(targets[0], field)
+        _check_correction(field.rsplit(".", 1)[-1], current, value)
         same = [
             row
             for row in shown["corrections"]
@@ -1195,6 +1282,7 @@ def correct(
             (digest, document, reference, field, json.dumps(value), now),
         ).lastrowid
     record = {"id": made, "reference": reference, "field": field, "value": value}
+    record["original"] = current
     return {**record, "recorded_at": now, "retracted_at": None, "result": "corrected"}
 
 
@@ -1255,9 +1343,13 @@ def forget(scope: str, preview_id: str | None = None) -> dict[str, Any]:
                 "exports you already made",
                 "the run folders, archive folders and jobs themselves",
                 "backups or synced copies of the index file",
+                "the same runs under another client, for what a rebuild emptied and you did not "
+                "import again",
             ],
         }
         if plan["executed"]:
+            # A new list would stand in for the missing one, and the loss would go unnoticed.
+            _require_list(db)
             marks = db.execute(
                 "SELECT digest FROM mark m JOIN document d ON d.id = m.document_id "
                 "JOIN scope s ON s.id = d.scope_id WHERE s.key = ?",
@@ -1266,6 +1358,7 @@ def forget(scope: str, preview_id: str | None = None) -> dict[str, Any]:
             forgotten = [(mark["digest"], "evidence") for mark in marks]
             # The list first: if the removal then fails, too much is refused, never too little.
             _add_forgotten(_salt(db), [*forgotten, (digest, "scope")])
+            _mark_listed(db)
             db.execute("DELETE FROM correction WHERE scope = ?", (digest,))
             db.execute("DELETE FROM scope WHERE key = ?", (key,))
     return plan
@@ -1325,6 +1418,8 @@ def rebuild(preview_id: str | None = None) -> dict[str, Any]:
             state, old = _state(db), core.digest(path)
             scopes = _scopes(db) if state == "ready" else None
             forget_list, salt, held = _index_forget_list(db, state, _version(db))
+            if forget_list == "kept" and not held and _list_missing(db):
+                forget_list = "missing"
             # None when they cannot be read, or are of a format this version does not know.
             corrections = None
             if state == "ready":
@@ -1346,7 +1441,9 @@ def rebuild(preview_id: str | None = None) -> dict[str, Any]:
         if not _proves_damage(error):
             raise OSError(f"The evidence index could not be read: {error}") from error
         old = core.digest(path)
-        kept = "kept" if version >= SCHEMA_VERSION else "unreadable"
+        kept = "unreadable"
+        if version >= SCHEMA_VERSION:
+            kept = "kept" if forgotten_path().exists() else "missing"
         plan = _rebuild_plan(path, preview_id, "damaged", None, kept, None, old)
     if plan["executed"] and plan["state"] == "damaged":
         _install(path, salt or fallback, old)

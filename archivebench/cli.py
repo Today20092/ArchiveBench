@@ -1266,6 +1266,12 @@ def run_evidence(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     "forgotten with it would be accepted again. Run `evidence forget` for each of "
                     "them after the rebuild."
                 )
+            elif value["forget_list"] == "missing":
+                warnings.append(
+                    "The forget list file is not there. If you forgot scopes, restore it before "
+                    "you approve. Otherwise forgotten evidence is accepted again until you run "
+                    "`evidence forget` for each of them after the rebuild."
+                )
             elif value["forget_list"] != "kept":
                 warnings.append(
                     "Forgotten scope names stay refused, but this version cannot recognize their "

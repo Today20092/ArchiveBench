@@ -214,6 +214,7 @@ def in_index_forget_list():
         [salt] = db.execute("SELECT salt FROM secret").fetchone()
         db.executemany("INSERT INTO forgotten VALUES (?, ?)", salts[salt.hex()].items())
         db.execute("DROP TABLE correction")
+        db.execute("ALTER TABLE secret DROP COLUMN listed")
         db.execute("PRAGMA user_version = 4")
     listed.unlink()
 
@@ -320,7 +321,14 @@ def test_import_is_idempotent_for_duplicates_moves_and_upgrades(tmp_path, run_a)
     assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["unchanged"]
     listed = evidence.list_documents(CLIENT_A)["documents"]
     assert [row["observations"] for row in listed] == [3, 4]
-    assert set(listed[0]) == {"document", "kind", "status", "imported_at", "observations"}
+    assert set(listed[0]) == {
+        "document",
+        "kind",
+        "status",
+        "imported_at",
+        "observations",
+        "corrections",
+    }
     [scope] = evidence.list_scopes()["scopes"]
     assert scope == {"scope": CLIENT_A, "benchmarks": 2, "archive_jobs": 0}
 
@@ -558,7 +566,7 @@ def test_a_damaged_index_is_reported_and_rebuilt(run_a):
             command()
         assert error.value.details["cause"] == "index_damaged"
     plan = evidence.rebuild()
-    assert (plan["state"], plan["forget_list"]) == ("damaged", "kept")
+    assert (plan["state"], plan["forget_list"]) == ("damaged", "missing")
     assert path.read_bytes()[100:104] == b"\xff" * 4
     evidence.rebuild(plan["preview_id"])
     assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["imported"]
@@ -1546,3 +1554,146 @@ def test_correct_and_retract_commands(run_a, monkeypatch, capsys):
     assert unknown["value"] is None
     removed = cli_json(monkeypatch, capsys, "retract", *target, made["id"])
     assert removed["result"] == "retracted"
+
+
+# --- Second review of PR #127.
+
+
+def test_a_readd_that_cannot_commit_keeps_the_client_forgotten(run_a, monkeypatch):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    forget(CLIENT_A)
+    listed = evidence.forgotten_path().read_bytes()
+    monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, timeout=0))
+    with closing(sqlite3.connect(evidence.index_path(), isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM scope").fetchall()
+        with pytest.raises(OSError):
+            evidence.import_evidence(CLIENT_A, [run_a], readd=True)
+    assert evidence.forgotten_path().read_bytes() == listed
+    with pytest.raises(ValueError, match="asked ArchiveBench to forget"):
+        evidence.import_evidence(CLIENT_A, [run_a])
+
+
+def test_a_readd_shortens_the_list_only_while_the_index_is_locked(run_a, monkeypatch):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    forget(CLIENT_A)
+    write, seen = evidence._write_forgotten, []
+
+    def while_writing(salts):
+        with closing(sqlite3.connect(evidence.index_path(), timeout=0)) as other:
+            # The import is committed, and no other process can forget until the list is written.
+            with pytest.raises(sqlite3.OperationalError):
+                other.execute("SELECT * FROM scope").fetchall()
+        seen.append(True)
+        write(salts)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(evidence, "_write_forgotten", while_writing)
+    with pytest.raises(KeyboardInterrupt):
+        evidence.import_evidence(CLIENT_A, [run_a], readd=True)
+    assert seen and exported(CLIENT_A)
+
+
+def test_an_index_rebuilt_by_an_older_version_is_upgraded(run_a):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    key = only_document(CLIENT_A)["document"]
+    evidence.correct(CLIENT_A, key, "facts.purpose", "client")
+    forget_me = write_run(run_a.parent / "gone", run_record([trial("g", 8.5)], footage="gone"))
+    evidence.import_evidence(CLIENT_B, [forget_me])
+    forget(CLIENT_B)
+    # An older rebuild leaves the table it does not know, under a new salt.
+    with closing(sqlite3.connect(evidence.index_path())) as db, db:
+        db.execute("CREATE TABLE forgotten (digest TEXT PRIMARY KEY, what TEXT) WITHOUT ROWID")
+        db.execute("ALTER TABLE secret DROP COLUMN listed")
+        db.execute("UPDATE secret SET salt = ?", (b"n" * 32,))
+        db.execute("PRAGMA user_version = 4")
+    assert forget(CLIENT_A)["corrections"] == 0
+    with closing(sqlite3.connect(evidence.index_path())) as db:
+        assert db.execute("SELECT COUNT(*) FROM correction").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("index", ["kept", "deleted then used", "upgraded"])
+def test_a_missing_forget_list_is_not_an_empty_one(run_a, index):
+    other = write_run(run_a.parent / "other", run_record([trial("o", 6.5)], footage="card two"))
+    evidence.import_evidence(CLIENT_A, [run_a])
+    evidence.import_evidence(CLIENT_B, [other])
+    forget(CLIENT_A)
+    if index == "upgraded":
+        in_index_forget_list()
+        evidence.list_scopes()
+    elif index == "deleted then used":
+        evidence.index_path().unlink()
+        evidence.import_evidence(CLIENT_B, [other])
+    evidence.forgotten_path().unlink()
+    preview = evidence.forget(CLIENT_B)["preview_id"]
+    for command in (
+        lambda: evidence.import_evidence(CLIENT_A, [run_a]),
+        lambda: evidence.forget(CLIENT_B, preview),
+    ):
+        with pytest.raises(evidence.DetailedError) as error:
+            command()
+        assert error.value.details["cause"] == "forget_list_missing"
+    plan = evidence.rebuild()
+    assert plan["forget_list"] == "missing"
+    # The approved rebuild is how to go on without it.
+    evidence.rebuild(plan["preview_id"])
+    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["imported"]
+
+
+def test_list_counts_corrections_and_each_repeats_the_original(run_a):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    key = only_document(CLIENT_A)["document"]
+    made = evidence.correct(CLIENT_A, key, "facts.settings.quality", 22, "trials/1")
+    evidence.correct(CLIENT_A, key, "facts.purpose", "client")
+    [listed] = evidence.list_documents(CLIENT_A)["documents"]
+    assert listed["corrections"] == 2
+    evidence.retract(CLIENT_A, key, made["id"])
+    assert evidence.list_documents(CLIENT_A)["documents"][0]["corrections"] == 1
+    assert [row["original"] for row in exported(CLIENT_A)[0]["corrections"]] == [24, None]
+    assert made["original"] == 24
+
+
+@pytest.mark.parametrize(
+    "field, wrong, right, reference",
+    [
+        ("facts.rec709_policy", "libx265", "native-samples-v3", None),
+        ("facts.rec709_policy", 13055551234, None, None),
+        ("facts.purpose", "libx265", "client", None),
+        ("facts.purpose", 3, "client", None),
+        ("facts.logical_cpus", "client", 8, None),
+        ("facts.settings.effort", "client", "balanced", "trials/1"),
+        ("facts.settings.quality", True, 22, "trials/1"),
+        ("facts.run_identity", 3, None, None),
+    ],
+)
+def test_an_unknown_fact_takes_only_its_own_kind(tmp_path, field, wrong, right, reference):
+    record = run_record([trial("a", 1.5)])
+    del record["environment"]["logical_cpus"], record["trials"][0]["effort"], record["identity"]
+    del record["trials"][0]["quality"]
+    record["config"]["efforts"] = ["fast", "quality"]
+    evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "run", record)])
+    key = only_document(CLIENT_A)["document"]
+    with pytest.raises(ValueError):
+        evidence.correct(CLIENT_A, key, field, wrong, reference)
+    assert evidence.correct(CLIENT_A, key, field, right, reference)["original"] is None
+
+
+def test_a_number_too_large_to_hold_is_an_ordinary_error(run_a, monkeypatch, capsys):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    key = only_document(CLIENT_A)["document"]
+    huge = "9" * 400
+    with pytest.raises(SystemExit):
+        cli_json(
+            monkeypatch,
+            capsys,
+            "correct",
+            "--scope",
+            CLIENT_A,
+            key,
+            "facts.values.vmaf",
+            huge,
+            "--reference",
+            "trials/1",
+        )
+    error = json.loads(capsys.readouterr().err.splitlines()[-1])
+    assert error["reason"] == "invalid_input"
