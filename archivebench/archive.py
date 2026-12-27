@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 
+from . import timing
 from .core import (
     crop,
     color_args,
@@ -607,6 +608,8 @@ def archive(
                 gaps = stream_gaps(info, settings)
                 if gaps:
                     raise ValueError("; ".join(gaps))
+                length = float(info["format"]["duration"])
+                facts = timing.context(video, settings, hardware, path, output_root)
                 output.parent.mkdir(parents=True, exist_ok=True)
 
                 def check_storage() -> None:
@@ -624,21 +627,24 @@ def archive(
                         output_root,
                     )
                     args = encode_command(ffmpeg, path, info, video, settings, temporary)
+                    log(timing.prediction_text(timing.predict(facts, length)), flush=True)
                     log(f"Encoding: {path.name}", flush=True)
                     try:
                         from .progress import encode_progress
 
-                        encode_progress(
-                            args,
-                            float(info["format"]["duration"]),
-                            stop_requested,
-                            check_storage=check_storage,
-                            visible=bool(job and job.get("progress")),
-                            log=log,
-                        )
+                        with timing.measured("encode", facts, length, log):
+                            encode_progress(
+                                args,
+                                length,
+                                stop_requested,
+                                check_storage=check_storage,
+                                visible=bool(job and job.get("progress")),
+                                log=log,
+                            )
                         restore_boxes(path, temporary, settings)
                         log("Verifying complete output...", flush=True)
-                        verify_archive(temporary, path, settings, ffmpeg, ffprobe)
+                        with timing.measured("verification", facts, length, log):
+                            verify_archive(temporary, path, settings, ffmpeg, ffprobe)
                     except (RuntimeError, ValueError) as error:
                         record.update(status="failed", error=str(error))
                         save(manifest_path, manifest)
