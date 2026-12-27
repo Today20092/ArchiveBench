@@ -1,5 +1,6 @@
 """One chain on a source and its encode, on generated clips."""
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -153,3 +154,25 @@ def test_a_shorter_encode_cannot_be_compared(tmp_path: Path) -> None:
 
     assert result["comparison"] == "cannot_compare"
     assert result["reason"].startswith("frame count differs")
+
+
+def test_views_hold_every_aid_under_the_same_chain(tmp_path: Path) -> None:
+    source = make(tmp_path / "source.mkv", NEAR_BLACK)
+    encoded = copy_with(source, "crushed.mkv", "lutyuv=y=16:enable='eq(n\\,3)'")
+    lut = cube(tmp_path / "look.cube", 0.8)
+    folder, saved = tmp_path / "views", tmp_path / "values.json"
+
+    result = check(source, encoded, lut=lut, lut_kind="look", views=folder, save=saved)
+
+    # One row per step that differs: saturation changes nothing on a grey picture.
+    assert result["views"]["moments_shown"] == len(STEPS) - 1
+    page = (folder / "index.html").read_text(encoding="utf-8")
+    for word in ("A person has to look", "false colour", "detail", "histogram", digest(lut)):
+        assert word in page
+    assert page.count("not a") >= 4 and "shadow_lift: frame 3" in page
+    # 4 moments, 4 views, 2 sides.
+    assert len(list(folder.glob("*.png"))) == 32
+    record = json.loads(saved.read_text(encoding="utf-8"))
+    assert record["chain"]["lut"]["sha256"] == digest(lut)
+    assert record["source"]["sha256"] == digest(source)
+    assert record["views"]["filters"]["picture"] == "null"

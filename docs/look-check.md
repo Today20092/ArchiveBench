@@ -8,7 +8,26 @@
 archivebench --json look clip.mov encode.mkv --start 12 --seconds 10 --lut my.cube --lut-kind technical --source-state original
 ```
 
-`encode.mkv` must hold exactly the source section that begins at `--start`, as for [`defects`](added-defects.md). The command is **read-only**. It writes nothing into a run, changes no score, quality floor, approval or cleanup, and gives no verdict. It does not say how far a later grade can go. Keep the original if the footage will be graded.
+`encode.mkv` must hold exactly the source section that begins at `--start`, as for [`defects`](added-defects.md). The command writes nothing into a run, changes no score, quality floor, approval or cleanup, and gives no verdict. It does not say how far a later grade can go. Keep the original if the footage will be graded.
+
+## Pictures and saved values
+
+```powershell
+archivebench look clip.mov encode.mkv --views review-pictures --save values.json
+```
+
+`--views` names a **new** folder for an offline page like the one [`defects`](added-defects.md#pictures-of-the-worst-moments) writes. Each step's worst moments show source and encode under that same conversion, LUT and step, four ways:
+
+| View | What it is | What it is not |
+| --- | --- | --- |
+| picture | native-size crop | proof that nothing was lost |
+| false colour | FFmpeg `pseudocolor` turbo map of luma | an exposure verdict |
+| detail | `sobel` luma edges, 4 times | a focus or sharpness verdict |
+| histogram | 8-bit luma of the whole frame | a grading verdict or bit-depth check |
+
+The page holds at most 12 moments, and takes each step's worst before any step's second. **A person still has to look at them.**
+
+`--save` names a **new** file with the values, the chain, the LUT's SHA-256, the source and encode SHA-256 and the tool versions. It holds full paths. Nothing reads it back, and it is never an input to scores, floors, approvals or cleanup.
 
 ## The chain `look-check-1`
 
@@ -45,4 +64,4 @@ Each step gives `rms_difference` (the mean over the frames, in RGB code values a
 
 ## Not included
 
-False colour, histogram, focus and detail views, native-size crops, banding (CAMBI) under the look, OpenColorIO configs and viewing transforms, a saved record, tests on real V-Log footage and human review.
+Focus peaking over the picture, banding (CAMBI) under the look, OpenColorIO configs and viewing transforms, tests on real V-Log footage and human review.

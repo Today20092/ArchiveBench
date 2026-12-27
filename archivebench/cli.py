@@ -1362,6 +1362,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Apply a technical LUT to a source you stated as graded",
     )
+    for command in (defects, look):
+        command.add_argument(
+            "--views",
+            type=Path,
+            help="New folder for an offline page of source and encode at the worst moments",
+        )
+        command.add_argument(
+            "--save", type=Path, help="New file for the values, with file hashes and tool versions"
+        )
     ui = commands.add_parser(
         "ui",
         help="Launch the local ArchiveBench Web UI",
@@ -2626,7 +2635,16 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
         elif args.command == "defects":
             from .defects import compare
 
-            emit(compare(args.source, args.encode, args.start, args.seconds))
+            emit(
+                compare(
+                    args.source,
+                    args.encode,
+                    args.start,
+                    args.seconds,
+                    views=args.views,
+                    save=args.save,
+                )
+            )
         elif args.command == "look":
             from .looks import check
 
@@ -2643,6 +2661,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     args.matrix,
                     args.range,
                     args.allow_double_transform,
+                    views=args.views,
+                    save=args.save,
                 )
             )
         elif args.command == "ownership":

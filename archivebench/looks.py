@@ -11,7 +11,18 @@ from typing import Any
 
 from .budget import capture
 from .core import digest, primary, probe, run
-from .defects import _frames, _refusal, _stream, mismatch
+from .defects import (
+    _frames,
+    _refusal,
+    _stream,
+    check_new,
+    mismatch,
+    save_record,
+    stamp,
+    tool_versions,
+    worst_moments,
+    write_views,
+)
 
 CHAIN = "look-check-1"
 NOTICE = (
@@ -42,6 +53,24 @@ STEPS = {
     "contrast": _rgb("clip((val-maxval/2)*1.5+maxval/2,0,maxval)"),
     "saturation": _SATURATION,
     "exposure": _rgb("clip(val*2,0,maxval)"),
+}
+
+
+# What the views page shows of each side: label to (filters, whether it takes the whole frame).
+VIEWS = {
+    "picture": ("null", False),
+    "false colour of luma (turbo): a view, not an exposure verdict": (
+        "format=gray,format=gbrp,pseudocolor=preset=turbo",
+        False,
+    ),
+    "detail (luma edges, 4 times): a view, not a focus or sharpness verdict": (
+        "format=gray,sobel=scale=4",
+        False,
+    ),
+    "8-bit luma histogram of the whole frame: a view, not a grading verdict": (
+        "format=gray,histogram=level_height=200:scale_height=12",
+        True,
+    ),
 }
 
 
@@ -89,11 +118,14 @@ def check(
     allow_double_transform: bool = False,
     ffmpeg: str = "ffmpeg",
     ffprobe: str = "ffprobe",
+    views: Path | None = None,
+    save: Path | None = None,
 ) -> dict[str, Any]:
     """Compare the source section [start, start + seconds) with its encode under one chain.
 
     `transfer`, `matrix` and `color_range` are the person's word for facts the file does not
-    carry. Writes nothing outside a temporary folder.
+    carry. Writes nothing outside a temporary folder unless asked: `views` is a new folder for
+    the pictures of the worst moments, `save` a new file for the values.
     """
     if start < 0 or (seconds is not None and seconds <= 0):
         raise ValueError("--start must not be negative and --seconds must be positive")
@@ -104,6 +136,8 @@ def check(
     for path in (source, encoded, *([lut] if lut else [])):
         if not path.is_file():
             raise FileNotFoundError(f"Not a file: {path}")
+    check_new(views, save)
+    stamps = [stamp(source), stamp(encoded)]
     streams = [_stream(source, ffprobe), _stream(encoded, ffprobe)]
     video = streams[0]
     # `_stream` reads untagged YUV as limited range; ask here instead of relying on that.
@@ -146,6 +180,7 @@ def check(
         "colour": {**colour, "gamut": video["color_primaries"]},
         "source_state": source_state or "not stated",
         "chain": chain,
+        "method": tool_versions(ffmpeg, ffprobe),
         "frames": None,
         "steps": {},
         "limits": [
@@ -155,9 +190,15 @@ def check(
         ],
         "untrusted_fields": ["source.file", "encode.file", "chain.lut.file"],
     }
+
+    def done() -> dict[str, Any]:
+        if save:
+            save_record(result, save, stamps)
+        return result
+
     if refused := _refusal(*streams):
         result["comparison"], result["reason"] = refused
-        return result
+        return done()
     flags = {"transfer": "--transfer", "matrix": "--matrix", "range": "--range"}
     result["questions"] = [
         f"The source has no {name} tag. Which is it ({flags[name]})? A camera or brand tag "
@@ -171,7 +212,7 @@ def check(
         )
     if result["questions"]:
         result["comparison"], result["reason"] = "needs_input", "Answer the questions and rerun"
-        return result
+        return done()
     if (
         lut_kind == "technical"
         and source_state in ("baked-look", "finished-export")
@@ -182,17 +223,17 @@ def check(
             f"The source is stated as {source_state}, so a technical LUT would transform it "
             "twice. Pass --allow-double-transform to do it anyway."
         )
-        return result
+        return done()
     if colour["matrix"]["value"] not in MATRICES:
         result["comparison"] = "unsupported"
         result["reason"] = f"No RGB conversion for matrix {colour['matrix']['value']}"
-        return result
+        return done()
     available = set(run([ffmpeg, "-hide_banner", "-filters"]).split())
     needed = {"signalstats", "psnr", "lutrgb", "colorchannelmixer", *(["lut3d"] if lut else [])}
     if missing := sorted(needed - available):
         result["comparison"] = "unsupported"
         result["reason"] = f"This FFmpeg has no {', '.join(missing)}"
-        return result
+        return done()
 
     conversion = (
         f"scale=in_color_matrix={MATRICES[colour['matrix']['value']]}"
@@ -200,7 +241,6 @@ def check(
         ":flags=accurate_rnd+full_chroma_int+bitexact,format=gbrp16le"
     )
     chain["conversion"] = conversion
-    result["method"] = {"ffmpeg": run([ffmpeg, "-version"]).splitlines()[0]}
     cut = ["-ss", str(start), *([] if seconds is None else ["-t", str(seconds)])]
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temporary:
         work = Path(temporary)
@@ -234,11 +274,45 @@ def check(
         sides = {side: _frames(work / f"{side}.txt") for side in "se"}
         if reason := mismatch(sides["s"], sides["e"]):
             result["comparison"], result["reason"] = "cannot_compare", reason
-            return result
+            return done()
         result["frames"] = len(sides["s"])
         seconds_of = [start + frame["pts_time"] for frame in sides["s"]]
         result["steps"] = {
             name: _difference(work / f"{name}.log", facts["bit_depth"], seconds_of)
             for name in STEPS
         }
-    return result
+        if views:
+            worst = {name: step["worst"] for name, step in result["steps"].items()}
+            rows = [
+                {
+                    "frame": item["frame"],
+                    "chain": f"{look},{STEPS[name]}",
+                    "title": f"{name}: frame {item['frame']}, source {item['source_seconds']} s, "
+                    f"RMS difference {item['rms_difference']}",
+                }
+                for name, item in worst_moments(worst)
+            ]
+            written = write_views(
+                views.resolve(),
+                work,
+                [(source, streams[0]), (encoded, streams[1])],
+                cut,
+                rows,
+                VIEWS,
+                [
+                    f"Chain {CHAIN}. Both sides: {conversion}"
+                    + (
+                        f", then the LUT {lut.name} (SHA-256 {lut_fact['sha256']})"
+                        if lut and lut_fact
+                        else ", no LUT"
+                    )
+                    + ", then the step named above each moment.",
+                    "Native size at 100% browser and screen zoom. Rotation and crop tags are "
+                    "not applied. RGB PNG conversions cannot certify source chroma or bit depth.",
+                    "The crop is where the luma of the two differs most after the step, so "
+                    "damage elsewhere in the frame or in colour alone can be outside it.",
+                ],
+                ffmpeg,
+            )
+            result["views"] = {**written, "filters": {k: v[0] for k, v in VIEWS.items()}}
+    return done()
