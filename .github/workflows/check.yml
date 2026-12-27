@@ -103,20 +103,27 @@ jobs:
   tests:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
+        os: [windows-latest, ubuntu-latest]
         part: [0, 1, 2]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      - name: Start a virtual display for the Tk window tests
+        if: runner.os == 'Linux'
+        run: |
+          Xvfb :99 -screen 0 1280x1024x24 &
+          echo DISPLAY=:99 >> "$GITHUB_ENV"
       - name: Run every third test file
         shell: pwsh
         run: |
           $all = @(Get-ChildItem tests/test_*.py | Sort-Object Name)
           $files = @(0..($all.Count - 1) | Where-Object { $_ % 3 -eq ${{ matrix.part }} } | ForEach-Object { $all[$_].FullName })
-          uv run pytest -q @files
+          uv run pytest -q -rsx @files
   ci-ok:
     if: always()
     needs: [changes, source, linux-install, tests]
