@@ -188,8 +188,10 @@ def hold_folder(root: Path) -> int | None:
     """Keep other runs on this Linux machine out of the folder until the handle closes.
 
     The kernel drops the hold with its process. It need not reach other computers on a network
-    drive: only the machine that wrote `.lock` can prove its owner gone. None when the drive
-    cannot do this.
+    drive: only the machine that wrote `.lock` can prove its owner gone. NFS and SMB pass on locks
+    on files, with limits on how they are opened, but leave a folder's to this kernel.
+    None when the drive refuses. The caller then writes no owner record, so the lock reads as
+    uncertain and the user is told to check it, not that it clears itself.
     """
     assert sys.platform == "linux"
     import fcntl

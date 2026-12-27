@@ -175,7 +175,7 @@ After an interruption, check `archivebench --json status RUN`. `checkpoint_statu
 
 Only one writer may use a run or archive folder at a time. A `.lock` file records the process ID and `.lock-owner` identifies the computer. The next writer can clear a lock if it confirms that a local process has stopped. If `folder_locked` reports `running: null`, the owner is uncertain. Check every computer and container sharing the folder before removing a lock.
 
-On Linux, a lock is also cleared after its process ID went to another program, and after a restart of the same machine. It stays, with `running: null`, when another container or computer wrote it, when a container or WSL wrote it before a restart, or when an older version wrote it. If nothing uses the folder, delete `.lock` yourself.
+On Linux, a lock is also cleared after its process ID went to another program, and after a restart of the same machine. It stays, with `running: null`, when another container or computer wrote it, when a container or WSL wrote it before a restart, when an older version wrote it, or when the drive refuses the folder lock that recovery needs. If nothing uses the folder, delete `.lock` yourself.
 
 ## Share a report
 

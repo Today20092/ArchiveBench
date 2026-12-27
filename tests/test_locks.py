@@ -223,6 +223,26 @@ def test_a_nested_call_keeps_the_owner_record(tmp_path):
 
 
 @linux
+def test_a_drive_that_refuses_folder_locks_keeps_the_lock(tmp_path, monkeypatch):
+    import fcntl
+
+    refuse = "import fcntl\ndef no(*_): raise OSError(9, 'unsupported')\nfcntl.flock = no\n"
+    subprocess.run([sys.executable, "-c", refuse + HOLD_AND_CRASH, str(tmp_path)], check=False)
+
+    def unsupported(*_):
+        raise OSError(9, "unsupported")
+
+    monkeypatch.setattr(fcntl, "flock", unsupported)
+    with pytest.raises(FileExistsError) as refused:
+        with locked(tmp_path):
+            pass
+    assert (tmp_path / ".lock").exists()
+    error = cli.failure(refused.value, ["benchmark"])
+    assert error["running"] is None and "delete it only after checking" in error["hint"]
+    assert f"delete {tmp_path / '.lock'}" in (locks.benchmark_blocker(tmp_path) or "")
+
+
+@linux
 def test_a_clock_change_does_not_release_a_running_owner(tmp_path):
     with locked(tmp_path):
         for moved in (-1e8, 1e8):

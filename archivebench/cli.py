@@ -382,8 +382,9 @@ def failure(error: BaseException, argv: list[str]) -> dict[str, Any]:
         hint = (
             "Another ArchiveBench run holds this folder; wait for it to exit, then retry. "
             "A run that crashed on this computer is cleared automatically. When the lock stays (`running` is null), "
-            "an older version, another computer or another container may have written the lock: "
-            "delete it only after checking that no run uses this folder."
+            "an older version, another computer or another container may have written the lock, or "
+            "the drive cannot support automatic recovery: delete it only after checking that no "
+            "run uses this folder."
         )
         next_steps = ["archivebench " + shlex.join(retry)]
     elif reason in ("interrupted", "timeout"):
