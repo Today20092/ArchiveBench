@@ -4,6 +4,8 @@ For human-driven archival, launch `archivebench ui` (or `archivebench-ui`) with 
 
 For interactive Windows selection, use `archivebench-desktop --root PROJECT`. It selects an Original Footage subtree by default, proposes Archived Footage, and exposes explicit MOV/MP4/MKV, audio, data and timecode policies. Review the selected file list and chroma statement. The GUI saves an immutable shared job; preflight and a typed ARCHIVE confirmation precede full encoding. Use the CLI for automation. Desktop jobs display encode progress and continue individual encode/verification failures while preserving originals; identity conflicts and storage problems stop the batch. Legacy Proxy Watcher jobs remain with their old runner.
 
+To explain what a finished folder holds or what space a copy would free, run `archivebench --json contents SOURCE --copy-gb GB --destination FOLDER`. It is read-only. Present `groups` as suggestions and ask about the `review` list. Totals are null unless `status` is `complete`. `potential_savings_bytes` is never reclaimed space or permission to delete. Pass `--copy-gb` only with a size the user or a measurement gave you.
+
 Use the shared reusable job commands. A job snapshots its preset and keeps paths, exceptions and resume state separate from historical preset evidence:
 
 ```powershell

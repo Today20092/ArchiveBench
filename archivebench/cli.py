@@ -25,6 +25,7 @@ from .presets import inspect_preset, make_preset, resolve_settings, starter_path
 from .experiments import experiment_plan
 from .jobs import create_job, discover_job, plan_report, resume_destination, run_job
 from .selection import selected_job
+from .contents import contents_text, preview_contents, shorten
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
 from .hardware_limits import check_capability, LAYOUTS
@@ -242,6 +243,7 @@ EXAMPLES = {
     "setup": "archivebench setup --config local-config.json",
     "doctor": "archivebench doctor",
     "scan": "archivebench --json scan D:/Footage",
+    "contents": "archivebench contents D:/Projects/Finished --copy-gb 150 --destination E:/Archive",
     "benchmark": "archivebench benchmark local-config.json --output runs/my-test",
     "plan": "archivebench plan local-config.json",
     "status": "archivebench status runs/my-test",
@@ -380,6 +382,9 @@ def failure(error: BaseException, argv: list[str]) -> dict[str, Any]:
             "that no run uses this folder."
         )
         next_steps = ["archivebench " + shlex.join(retry)]
+    elif command == "contents" and reason == "interrupted":
+        hint = "The result on stdout is partial. Rerun to scan the whole folder."
+        next_steps = ["archivebench " + shlex.join(retry)]
     elif reason in ("interrupted", "timeout"):
         hint = "Rerun the same command; completed work is rechecked and reused."
         next_steps = ["archivebench " + shlex.join(retry)]
@@ -502,6 +507,41 @@ def build_parser() -> argparse.ArgumentParser:
         "--limit",
         type=int,
         help="List at most N clips, as {clips, count, truncated, next} instead of a bare array",
+    )
+    contents = commands.add_parser(
+        "contents",
+        help="Preview what a finished project folder holds and what a smaller copy would free; "
+        "changes nothing",
+    )
+    contents.add_argument("source", type=Path, help="Project folder (read only)")
+    contents.add_argument(
+        "--copy-gb",
+        type=float,
+        metavar="GB",
+        help="Total size of the smaller copy (1 GB = 1,000,000,000 bytes); unknown when omitted",
+    )
+    contents.add_argument(
+        "--copy-of",
+        action="append",
+        choices=("camera_clips", "finished_exports"),
+        help="Group whose video the copy covers, repeatable (default: camera_clips)",
+    )
+    contents.add_argument(
+        "--destination", type=Path, help="Existing folder on the drive that would hold the copy"
+    )
+    contents.add_argument("--device", help="Playback device the checks below were made on")
+    contents.add_argument(
+        "--playback-check",
+        action="append",
+        metavar="FORMAT=RESULT",
+        help="What you saw on --device: CODEC/PIXEL_FORMAT/CONTAINER=plays or =fails, "
+        "e.g. hevc/yuv420p10le/mov=fails; repeatable",
+    )
+    contents.add_argument(
+        "--playback-evidence", help="How and when you checked; required with --playback-check"
+    )
+    contents.add_argument(
+        "--files", action="store_true", help="List every file with its group and reason"
     )
     bench = commands.add_parser("benchmark", help="Run or resume a saved experiment")
     bench.add_argument("config", type=Path, help="Saved configuration from setup")
@@ -1150,6 +1190,26 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         "next": [shlex.join(every)] if cut else [],
                     }
                 )
+        elif args.command == "contents":
+            require_sources([args.source])
+            contents = preview_contents(
+                args.source,
+                copy_gb=args.copy_gb,
+                copy_of=args.copy_of,
+                destination=args.destination,
+                device=args.device,
+                playback_checks=args.playback_check,
+                playback_evidence=args.playback_evidence,
+            )
+            if not args.files:
+                every = ["archivebench", *sys.argv[1:], "--files"]
+                contents = {**shorten(contents), "next": [shlex.join(every)]}
+            if args.json:
+                emit(contents)
+            else:
+                print(contents_text(contents))
+            if contents["status"] == "interrupted":
+                raise KeyboardInterrupt
         elif args.command == "benchmark":
             with recoverable(args.output):
                 result = benchmark(args.config, args.output)

@@ -1,0 +1,591 @@
+"""Read-only preview of a finished project folder: what it holds and what each choice would free.
+
+Groups are suggestions. Nothing here selects, encodes, approves or deletes a file.
+"""
+
+import math
+import re
+import shutil
+import stat
+import subprocess
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+from .archive import EXTENSIONS, safe
+from .core import primary, probe
+
+GROUPS = {
+    "camera_clips": "Camera clips",
+    "finished_exports": "Finished exports",
+    "proxies": "Proxies",
+    "audio": "Audio",
+    "subtitles": "Subtitles",
+    "project_files": "Project files",
+    "luts": "LUTs",
+    "unknown": "Unknown",
+}
+# File types that settle the group without opening the file.
+TYPES = {
+    "camera_clips": ".braw .r3d .crm",
+    "proxies": ".lrv .lrf",
+    "audio": ".wav .flac .mp3 .aac .m4a .aif .aiff .ogg",
+    "subtitles": ".srt .vtt .scc .ass .itt .ttml",
+    "project_files": ".drp .drt .prproj .aep .fcpxml .edl .aaf .veg .kdenlive .otio",
+    "luts": ".cube .3dl .lut .look .dctl .cdl",
+}
+BY_TYPE = {suffix: group for group, types in TYPES.items() for suffix in types.split()}
+COMPANIONS = {".thm", ".xml", ".xmp", ".cpi", ".bim"}
+ARCHIVE_MARKERS = {
+    "archive-manifest.json",
+    "archive-job.json",
+    ".archive-reencoder.json",
+    "results.json",
+}
+CAMERA_NAME = re.compile(
+    r"C\d{4}|IMG_\d{4}|MVI_\d{4}|DJI_\d{4}.*|DJI_\d{14}_\d{4}.*|G[XHL]\d{6}|DSC_?\d{4,5}|P\d{7}|[A-Z]\d{3}_?C\d{3}.*",
+    re.IGNORECASE,
+)
+CAMERA_FOLDERS = {"dcim", "m4root", "xdroot", "avchd"}
+CAMERA_DATA = {"rtmd", "gpmd", "ctmd", "djmd", "dbgi"}
+CAMERA_TAGS = {"make", "com.apple.quicktime.make", "com.android.manufacturer"}
+EXPORT_FOLDERS = {"export", "exports", "render", "renders", "deliverables", "masters"}
+EXPORT_NAME = re.compile(r"(?:^|[^a-z])(?:final|master|export|render)(?:[^a-z]|$)", re.IGNORECASE)
+EDITORS = ("DaVinci Resolve", "Premiere", "Final Cut", "Media Encoder")
+CONVERTERS = ("lavf", "handbrake")
+# FILE_ATTRIBUTE_OFFLINE, RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS: opening one downloads it.
+ONLINE_ONLY = 0x1000 | 0x40000 | 0x400000
+SHOWN = 20
+
+
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def _scan(root: Path, rows: list[dict], problems: list[dict]) -> None:
+    """Append every regular file under `root` to `rows`, and everything not counted to `problems`."""
+
+    def problem(path: Path, kind: str, detail: str) -> None:
+        problems.append(
+            {"path": path.relative_to(root).as_posix(), "problem": kind, "detail": detail}
+        )
+
+    def unreadable(error: OSError) -> None:
+        problem(Path(error.filename or root), "unreadable", error.strerror or str(error))
+
+    seen: dict[tuple[int, int], str] = {}
+    archives: list[Path] = []
+    for folder, directories, files in root.walk(on_error=unreadable):
+        if ARCHIVE_MARKERS.intersection(name.lower() for name in files):
+            archives.append(folder)
+        for name in sorted(directories):
+            if _is_link(folder / name):
+                problem(folder / name, "link", "Linked folder; not followed or counted")
+                directories.remove(name)
+        directories.sort()
+        for name in sorted(files):
+            path = folder / name
+            try:
+                entry = path.lstat()
+            except OSError as error:
+                problem(path, "unreadable", error.strerror or str(error))
+                continue
+            if _is_link(path):
+                problem(path, "link", "Linked file; not followed or counted")
+            elif not stat.S_ISREG(entry.st_mode):
+                problem(path, "not_a_file", "Special file; not counted")
+            elif getattr(entry, "st_file_attributes", 0) & ONLINE_ONLY:
+                problem(path, "online_only", "Stored online, not on this drive; not opened")
+            else:
+                relative = path.relative_to(root).as_posix()
+                first = seen.setdefault((entry.st_dev, entry.st_ino), relative)
+                rows.append(
+                    {
+                        "path": relative,
+                        "bytes": entry.st_size,
+                        "group": "unknown",
+                        "reason": "Not examined; the scan stopped first",
+                        "review": "unrecognized",
+                        # A second name for the same data takes no extra space.
+                        **({"same_data_as": first} if first != relative else {}),
+                        "_links": entry.st_nlink,
+                        "_modified": entry.st_mtime_ns,
+                        "_archive": any(folder.is_relative_to(a) for a in archives),
+                    }
+                )
+
+
+def _tags(info: dict[str, Any]) -> dict[str, str]:
+    return {
+        str(key).lower(): str(value)
+        for part in (*info.get("streams", []), info.get("format", {}))
+        for key, value in part.get("tags", {}).items()
+    }
+
+
+def _is_proxy_of(path: Path, videos: list[Path]) -> bool:
+    """A full-size clip with the same name exists outside any proxy folder."""
+    stem = re.sub(r"[ _.-]?proxy$|S\d\d$", "", path.stem, flags=re.IGNORECASE).casefold()
+    return any(
+        other.stem.casefold() in (stem, path.stem.casefold()) and not _in_proxies(other)
+        for other in videos
+    )
+
+
+def _in_proxies(path: Path) -> bool:
+    return any(part.casefold() in ("proxy", "proxies") for part in path.parts[:-1])
+
+
+def _video_group(path: Path, info: dict[str, Any] | None, videos: list[Path]) -> tuple[str, str]:
+    """Suggested group and reason. One recorded fact or two agreeing name hints; else unknown."""
+    if _in_proxies(path):
+        if _is_proxy_of(path, videos):
+            return "proxies", "In a proxy folder and named after a clip outside it"
+        return "unknown", "In a proxy folder, but no matching full-size clip was found"
+    folders = {part.casefold() for part in path.parts[:-1]}
+    camera, export, written_by = [], [], ""
+    if CAMERA_NAME.fullmatch(path.stem):
+        camera.append("camera-style file name")
+    if folders & CAMERA_FOLDERS:
+        camera.append("camera card folder")
+    if folders & EXPORT_FOLDERS:
+        export.append("export folder")
+    if EXPORT_NAME.search(path.stem):
+        export.append("export-style file name")
+    recorded_camera = recorded_export = False
+    if info:
+        tags = _tags(info)
+        written_by = " ".join(
+            tags.get(key, "") for key in ("encoder", "software", "com.apple.quicktime.software")
+        ).lower()
+        data = {s.get("codec_tag_string", "").lower() for s in info["streams"]}
+        if CAMERA_TAGS & tags.keys() or data & CAMERA_DATA:
+            recorded_camera = True
+            camera.append("camera details recorded in the file")
+        if editor := next((name for name in EDITORS if name.lower() in written_by), None):
+            recorded_export = True
+            export.append(f"written by {editor}")
+    if camera and export:
+        return "unknown", "Mixed signs: " + ", ".join(camera + export)
+    if camera and any(name in written_by for name in CONVERTERS):
+        return "unknown", "Mixed signs: " + ", ".join([*camera, "written by a converter"])
+    if recorded_camera or len(camera) > 1:
+        return "camera_clips", ", ".join(camera).capitalize()
+    if recorded_export or len(export) > 1:
+        return "finished_exports", ", ".join(export).capitalize()
+    if hints := camera + export:
+        return "unknown", f"Only one weak sign: {hints[0]}"
+    return "unknown", "Video with no sign of its role"
+
+
+def _classify(root: Path, rows: list[dict], ffprobe: str) -> None:
+    videos = [Path(row["path"]) for row in rows if Path(row["path"]).suffix.lower() in EXTENSIONS]
+    clips: dict[tuple[Path, str], dict] = {}
+    companions = []
+    for row in rows:
+        path = Path(row["path"])
+        suffix = path.suffix.lower()
+        if row["_archive"]:
+            group, reason = "unknown", "Inside an ArchiveBench run or archive folder"
+        elif row["bytes"] == 0:
+            group, reason = "unknown", "Empty file"
+        elif suffix in BY_TYPE:
+            group, reason = BY_TYPE[suffix], f"{suffix} file type"
+        elif suffix in EXTENSIONS:
+            info, failure = None, ""
+            try:
+                info = probe(root / path, ffprobe)
+                video = primary(info)
+                row["format"] = "/".join(
+                    (video["codec_name"], video.get("pix_fmt", "unknown"), suffix[1:])
+                )
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                KeyError,
+                subprocess.TimeoutExpired,
+            ) as error:
+                failure = (
+                    "no single video stream"
+                    if info
+                    else "ffprobe is missing"
+                    if isinstance(error, FileNotFoundError)
+                    else "ffprobe could not read it"
+                )
+                row["probe_error"] = failure
+                info = None
+            group, reason = _video_group(path, info, videos)
+            reason += f" ({failure})" if failure else ""
+            clips[path.parent, path.stem.casefold()] = row
+        else:
+            group, reason = "unknown", f"No group for {suffix or 'files without an extension'}"
+            if suffix in COMPANIONS:
+                companions.append((row, path))
+        ambiguous = suffix in EXTENSIONS and row["bytes"] and not row["_archive"]
+        row.update(
+            group=group,
+            reason=reason,
+            review=None if group != "unknown" else "ambiguous" if ambiguous else "unrecognized",
+        )
+    for row, path in companions:
+        # Sony names the sidecar of C0001.MP4 C0001M01.XML.
+        stem = path.stem.casefold()
+        clip = clips.get((path.parent, stem)) or clips.get(
+            (path.parent, re.sub(r"m\d\d$", "", stem))
+        )
+        if clip:
+            row.update(
+                group=clip["group"],
+                reason=f"Companion of {Path(clip['path']).name}",
+                review=clip["review"],
+            )
+
+
+def _recheck(root: Path, rows: list[dict], problems: list[dict]) -> None:
+    for row in rows:
+        try:
+            entry = (root / row["path"]).lstat()
+            changed = (entry.st_size, entry.st_mtime_ns) != (row["bytes"], row["_modified"])
+        except OSError:
+            changed = True
+        if changed:
+            problems.append(
+                {
+                    "path": row["path"],
+                    "problem": "changed",
+                    "detail": "Changed or disappeared during the scan; the first size is shown",
+                }
+            )
+
+
+def _drive(path: Path | None) -> dict[str, Any]:
+    """Free space at an existing folder. A missing one is never mapped to a parent drive."""
+    if path is None:
+        return {"path": None, "status": "not_chosen", "available_bytes": None}
+    try:
+        return {
+            "path": str(path),
+            "status": "available",
+            "available_bytes": shutil.disk_usage(path).free,
+        }
+    except OSError:
+        return {"path": str(path), "status": "offline_or_missing", "available_bytes": None}
+
+
+def _storage(
+    root: Path,
+    rows: list[dict],
+    known: int,
+    complete: bool,
+    output: int | None,
+    copy_of: list[str],
+    destination: Path | None,
+) -> dict[str, Any]:
+    def plus(*values: int | None) -> int | None:
+        return None if None in values else sum(value for value in values if value is not None)
+
+    project = known if complete else None
+    copied = [row for row in rows if row["in_copy"]]
+    source = sum(row["bytes"] for row in copied)
+    untouched = [row for row in rows if not row["in_copy"]]
+    linked = any(row["_links"] > 1 for row in copied)
+    if not complete:
+        blocked = "The scan is incomplete"
+    elif not copied:
+        blocked = "No video files are in the groups to copy"
+    elif linked:
+        blocked = "Some originals share data with another file name; deleting one may free nothing"
+    elif output is None:
+        blocked = "The size of the smaller copy is unknown; pass --copy-gb"
+    else:
+        blocked = None
+    freed = None if blocked else source
+    together = plus(project, output)
+
+    here, there = _drive(root), _drive(destination)
+    same = (
+        root.stat().st_dev == destination.stat().st_dev
+        if destination and there["status"] == "available"
+        else None
+    )
+    less = None if output is None else -output
+    if same:
+        drives = [
+            {
+                "holds": "project and copy",
+                **here,
+                "copy_path": there["path"],
+                "available_after_copy_bytes": plus(here["available_bytes"], less),
+                "available_after_replacement_bytes": plus(here["available_bytes"], less, freed),
+            }
+        ]
+    else:
+        # Until the copy has a known drive, what remains here after it is unknown too.
+        free = here["available_bytes"] if same is False else None
+        drives = [
+            {
+                "holds": "project",
+                **here,
+                "available_after_copy_bytes": free,
+                "available_after_replacement_bytes": plus(free, freed),
+            },
+            {
+                "holds": "copy",
+                **there,
+                "available_after_copy_bytes": plus(there["available_bytes"], less),
+                "available_after_replacement_bytes": plus(there["available_bytes"], less),
+            },
+        ]
+    return {
+        "copy_of": copy_of,
+        "copied_files": len(copied),
+        "copied_source_bytes": source,
+        "untouched_files": len(untouched),
+        "untouched_bytes": sum(row["bytes"] for row in untouched if "same_data_as" not in row),
+        "output_bytes": output,
+        "output_basis": "given with --copy-gb" if output is not None else "unknown",
+        "extra_copy": {
+            "projected_project_bytes": together,
+            "peak_bytes": together,
+            "actual_reclaimed_bytes": 0,
+        },
+        "replacement": {
+            "requires": "Verified copies, replacement acceptance and separate approval of the exact "
+            "deletion list. This preview approves nothing.",
+            "unknown_because": blocked,
+            "projected_project_bytes": plus(together, -freed) if freed is not None else None,
+            "peak_bytes": together,
+            "potential_savings_bytes": plus(freed, less),
+            "actual_reclaimed_bytes": 0,
+        },
+        "drives": drives,
+        "basis": "File sizes, not disk allocation. Totals cover every drive together; negative free "
+        "space means it does not fit. Peak is the project plus the whole copy, because "
+        "originals stay until cleanup is approved; it excludes temporary files.",
+    }
+
+
+def _playback(
+    rows: list[dict], device: str | None, checks: dict[str, str], evidence: str | None
+) -> dict[str, Any]:
+    formats = Counter(row["format"] for row in rows if "format" in row)
+    return {
+        "device": device,
+        "formats": [
+            {
+                "codec": (parts := name.split("/"))[0],
+                "pixel_format": parts[1],
+                "container": parts[2],
+                "format": name,
+                "files": formats[name],
+                "result": checks.get(name, "unknown"),
+                "evidence": evidence if name in checks else None,
+            }
+            for name in sorted(formats.keys() | checks.keys())
+        ],
+        "basis": "Your own checks on this device. A result does not cover another device, "
+        "resolution, frame rate or bitrate.",
+    }
+
+
+def preview_contents(
+    source: Path,
+    *,
+    copy_gb: float | None = None,
+    copy_of: list[str] | None = None,
+    destination: Path | None = None,
+    device: str | None = None,
+    playback_checks: list[str] | None = None,
+    playback_evidence: str | None = None,
+    ffprobe: str = "ffprobe",
+) -> dict[str, Any]:
+    """Every file under `source` with a suggested group, and what each storage choice would leave.
+
+    Ctrl+C returns what was seen so far with `status` "interrupted" and unknown totals.
+    """
+    if copy_gb is not None and not (math.isfinite(copy_gb) and copy_gb > 0):
+        raise ValueError("--copy-gb must be a positive number of GB (1 GB = 1,000,000,000 bytes)")
+    checks = {}
+    for check in playback_checks or []:
+        name, _, result = check.partition("=")
+        if (
+            len(name.split("/")) != 3
+            or not all(name.split("/"))
+            or result not in ("plays", "fails")
+        ):
+            raise ValueError(
+                f"Playback check {check!r} must be CODEC/PIXEL_FORMAT/CONTAINER=plays or =fails, "
+                "for example hevc/yuv420p10le/mov=fails; `playback.formats` lists this folder's"
+            )
+        if checks.setdefault(name.lower(), result) != result:
+            raise ValueError(f"Playback checks disagree about {name}")
+    if checks and not (device and playback_evidence):
+        raise ValueError("A playback check needs --device and --playback-evidence")
+    copy_of = list(dict.fromkeys(copy_of or ["camera_clips"]))
+    root = safe(source)
+    if not root.is_dir():
+        raise NotADirectoryError(20, "Not a folder", str(source))
+
+    rows: list[dict] = []
+    problems: list[dict] = []
+    interrupted = False
+    try:
+        _scan(root, rows, problems)
+        _classify(root, rows, ffprobe)
+        _recheck(root, rows, problems)
+    except KeyboardInterrupt:
+        interrupted = True
+    complete = not interrupted and not problems
+    for row in rows:
+        # Only formats the archive runner accepts can be copied smaller.
+        row["in_copy"] = (
+            row["group"] in copy_of
+            and Path(row["path"]).suffix.lower() in EXTENSIONS
+            and row["bytes"] > 0
+            and not row["_archive"]
+            and "same_data_as" not in row
+        )
+    counted = [row for row in rows if "same_data_as" not in row]
+    known = sum(row["bytes"] for row in counted)
+    report = {
+        "source": str(root),
+        "status": "interrupted" if interrupted else "complete" if complete else "incomplete",
+        "files_seen": len(rows),
+        "project_bytes": known if complete else None,
+        "known_bytes": known,
+        "groups": {
+            group: {
+                "files": sum(row["group"] == group for row in rows),
+                "bytes": sum(row["bytes"] for row in counted if row["group"] == group),
+            }
+            for group in GROUPS
+        },
+        "groups_note": "Suggestions only. No group means a file is unused or unwanted.",
+        "review": sorted(
+            (row for row in rows if row["review"]),
+            key=lambda row: (row["review"] != "ambiguous", -row["bytes"]),
+        ),
+        "problems": problems,
+        "probe_errors": sum("probe_error" in row for row in rows),
+        "storage": _storage(
+            root,
+            rows,
+            known,
+            complete,
+            round(copy_gb * 1e9) if copy_gb is not None else None,
+            copy_of,
+            destination,
+        ),
+        "playback": _playback(rows, device, checks, playback_evidence),
+        "files": rows,
+        # Names come from the folder, which anyone could have written.
+        "untrusted_fields": [
+            *("files[].path", "files[].reason", "review[].path", "review[].reason"),
+            "problems[].path",
+        ],
+    }
+    for row in rows:
+        for key in ("_links", "_modified", "_archive"):
+            del row[key]
+    return report
+
+
+def shorten(report: dict[str, Any]) -> dict[str, Any]:
+    """The report without its file list, and with long lists cut to the first few."""
+    short = {key: value for key, value in report.items() if key != "files"}
+    for key in ("review", "problems"):
+        short[f"{key}_count"] = len(report[key])
+        short[f"{key}_truncated"] = len(report[key]) > SHOWN
+        short[key] = report[key][:SHOWN]
+    return short
+
+
+def _size(value: int | None) -> str:
+    if value is None:
+        return "unknown"
+    for unit, scale in (("TB", 1e12), ("GB", 1e9), ("MB", 1e6)):
+        if abs(value) >= scale:
+            return f"{value / scale:,.2f} {unit}"
+    return f"{value:,} B"
+
+
+def _line(text: str) -> str:
+    """A file name on one terminal line; names may hold control characters."""
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def contents_text(report: dict[str, Any]) -> str:
+    """The same report for a person. Shows every file when the report still has its file list."""
+    storage = report["storage"]
+    extra, replacement = storage["extra_copy"], storage["replacement"]
+    lines = [f"Project: {report['source']}"]
+    if report["status"] == "complete":
+        lines.append(f"Total: {_size(report['project_bytes'])} in {report['files_seen']} files")
+    else:
+        lines.append(
+            f"INCOMPLETE ({report['status']}): total unknown, at least "
+            f"{_size(report['known_bytes'])} in {report['files_seen']} files seen"
+        )
+    lines.append("\nSuggested groups (check them; a group never means unused):")
+    lines += [
+        f"  {GROUPS[group]:<17}{value['files']:>6} files  {_size(value['bytes']):>12}"
+        for group, value in report["groups"].items()
+    ]
+
+    def listing(title: str, key: str, describe) -> None:
+        total = report.get(f"{key}_count", len(report[key]))
+        if total:
+            lines.append(f"\n{title}: {total}")
+            lines.extend(f"  {_line(describe(item))}" for item in report[key])
+            if total > len(report[key]):
+                lines.append(f"  ... {total - len(report[key])} more; add --files to list all")
+
+    listing("Not fully counted", "problems", lambda p: f"{p['path']}: {p['detail']}")
+    listing(
+        "Review these yourself",
+        "review",
+        lambda r: f"{r['path']} ({_size(r['bytes'])}): {r['reason']}",
+    )
+    if report["probe_errors"]:
+        lines.append(f"\nffprobe gave no video details for {report['probe_errors']} files.")
+    names = ", ".join(GROUPS[group].lower() for group in storage["copy_of"])
+    lines += [
+        "\nStorage choices (nothing has been changed or approved):",
+        f"  Smaller copy of: {names}: {storage['copied_files']} files, "
+        f"{_size(storage['copied_source_bytes'])}; copy size {_size(storage['output_bytes'])}",
+        f"  Left untouched: {storage['untouched_files']} files, {_size(storage['untouched_bytes'])}",
+        f"  1. Keep everything and add the copy: {_size(extra['projected_project_bytes'])} "
+        f"occupied, peak {_size(extra['peak_bytes'])}, reclaimed "
+        f"{_size(extra['actual_reclaimed_bytes'])}",
+        f"  2. Replace originals later: {_size(replacement['projected_project_bytes'])} occupied, "
+        f"peak {_size(replacement['peak_bytes'])}, possible saving "
+        f"{_size(replacement['potential_savings_bytes'])}, reclaimed so far "
+        f"{_size(replacement['actual_reclaimed_bytes'])}",
+        f"     Requires: {replacement['requires']}",
+    ]
+    if replacement["unknown_because"]:
+        lines.append(f"     Unknown because: {replacement['unknown_because']}")
+    for drive in storage["drives"]:
+        where = drive["path"] or "no folder chosen"
+        lines.append(
+            f"  Free space for {drive['holds']} ({where}, {drive['status'].replace('_', ' ')}): "
+            f"now {_size(drive['available_bytes'])}, "
+            f"after 1 {_size(drive['available_after_copy_bytes'])}, "
+            f"after 2 {_size(drive['available_after_replacement_bytes'])}"
+        )
+    lines.append(f"  {storage['basis']}")
+    playback = report["playback"]
+    lines.append(f"\nPlayback on {_line(playback['device'] or 'unknown device')}:")
+    lines += [
+        f"  {item['format']}: {item['files']} files, {item['result']}"
+        + (f" ({_line(item['evidence'])})" if item["evidence"] else "")
+        for item in playback["formats"]
+    ] or ["  unknown"]
+    if "files" in report:
+        lines.append("\nFiles:")
+        lines += [
+            _line(f"  {r['path']} | {r['bytes']} B | {GROUPS[r['group']]} | {r['reason']}")
+            for r in report["files"]
+        ]
+    return "\n".join(lines)

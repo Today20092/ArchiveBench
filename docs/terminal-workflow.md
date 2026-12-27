@@ -41,6 +41,8 @@ Legacy imports start with unknown/unreviewed evidence. A codec name alone cannot
 
 ## Apply one preset to different folders
 
+To see what a finished project holds before you make a job, run [`archivebench contents PROJECT_A`](project-contents.md). It changes nothing.
+
 This is the everyday archival stage. Reuse the chosen preset without another benchmark; each folder receives its own job. Windows users can alternatively install the [Send to launcher](windows-send-to.md).
 
 ```powershell
