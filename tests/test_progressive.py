@@ -634,7 +634,7 @@ def cached_run(monkeypatch, synthetic_thorough, tmp_path):
         )
 
     def run(depth, *, folder="a", both=False, **kwargs):
-        encoders = ["libx264", "libx265"] if both else ["libx264"]
+        encoders = ["libx264", "libx265"] if both else synthetic_thorough["encoders"]
         return run_progressive(
             {**synthetic_thorough, "encoders": encoders, "depth": depth},
             tmp_path / folder,
@@ -831,6 +831,43 @@ def test_resume_with_fewer_encoders_finishes_selected_scenes(ranked_run, synthet
 
 
 @pytest.mark.parametrize("depth", ["standard", "thorough"])
+def test_resume_with_fewer_efforts_finishes_requested_checks(
+    cached_run, synthetic_thorough, depth, monkeypatch
+):
+    run, inputs = cached_run
+    inputs["anchors"] = [20]
+    samples = synthetic_thorough["samples"]
+    samples.append({**samples[0], "start": 10})
+    synthetic_thorough["efforts"] = ["fast", "balanced"]
+    original = progressive._measure_trial
+    stopped = False
+
+    def measure(**kwargs):
+        trial = original(**kwargs)
+        fast = trial["effort"] == "fast"
+        trial.update(encode_seconds=1 if fast else 2, bytes=100 if fast else 200, vmaf=97)
+        return trial
+
+    def observe(event):
+        nonlocal stopped
+        if event.get("stage") == "multi_scene":
+            stopped = True
+
+    monkeypatch.setattr(progressive, "_measure_trial", measure)
+    first = run(depth, on_event=observe, stop_requested=lambda: stopped)
+    assert {t["effort"] for t in first["trials"]} == {"fast", "balanced"}
+    synthetic_thorough["efforts"] = ["balanced"]
+    resumed = run(depth)
+    later = [t for t in resumed["trials"] if t["sample"] != "sample-1"]
+    assert {t["effort"] for t in later} == {"balanced"}
+    assert all(s["effort"] == "balanced" for s in resumed["preset_pack"]["slots"])
+    assert any(t["effort"] == "fast" for t in resumed["trials"])
+    if depth == "thorough":
+        assert any(t["sample"] == "validation-1" for t in later)
+        assert resumed["preset_pack"]["slots"][1]["evidence_status"] == "validated"
+
+
+@pytest.mark.parametrize("depth", ["standard", "thorough"])
 def test_upgrade_with_fewer_encoders_rescores_active_finalist(ranked_run, monkeypatch, depth):
     run, _, scheduled = ranked_run
     run("quick", both=True)
@@ -845,36 +882,112 @@ def test_upgrade_with_fewer_encoders_rescores_active_finalist(ranked_run, monkey
         assert balanced["evidence_status"] == "validated"
 
 
-@pytest.mark.parametrize("restart", ["scout", "quick", "standard", "budget"])
+@pytest.mark.parametrize("restart", ["scout", "quick", "standard", "budget", "stop", "timeout"])
 def test_partial_upgrade_retains_matched_scores_at_any_depth(ranked_run, monkeypatch, restart):
     from types import SimpleNamespace
 
     run, inputs, _ = ranked_run
     run("quick")
-    inputs["anchors"] = [30, 20]
+    after_pass = restart in ("stop", "timeout")
+    inputs["anchors"] = [20, 30] if after_pass else [30, 20]
     elapsed = 0
     start = progressive.time.monotonic()
     monkeypatch.setattr(progressive, "time", SimpleNamespace(monotonic=lambda: start + elapsed))
+    stopped = False
+    reference = progressive.core.sample_reference_with_sha
+
+    def prepare(path, *args):
+        if path.name == "validation-1" and restart == "timeout":
+            raise subprocess.TimeoutExpired("validation", 0)
+        return reference(path, *args)
+
+    monkeypatch.setattr(progressive.core, "sample_reference_with_sha", prepare)
 
     def observe(event):
-        nonlocal elapsed
+        nonlocal elapsed, stopped
         if event["type"] == "trial":
             # Past the tuning allowance but still inside the fresh-check reserve.
             elapsed = 2000
+            stopped = not after_pass and restart != "budget"
+        if event.get("stage") == "validation" and restart == "stop":
+            stopped = True
 
-    partial = run(
-        "thorough", on_event=observe, stop_requested=lambda: restart != "budget" and elapsed > 0
-    )
-    if restart == "budget":
+    partial = run("thorough", on_event=observe, stop_requested=lambda: stopped)
+    if restart in ("budget", "timeout"):
         assert partial["status"] == "budget_exhausted"
         assert not partial["validation_shortlist"]
     else:
         assert partial["status"] == "interrupted"
-        partial = run(restart, stop_requested=lambda: True)
+        if restart != "stop":
+            partial = run(restart, stop_requested=lambda: True)
     assert not partial["config"].get("validation_samples")
     assert "Upgrade incomplete" in partial["pareto_analysis"]["summary"]
     balanced = partial["preset_pack"]["slots"][1]
     assert balanced["quality"] == 26 and not balanced["met_tier"]
+
+
+@pytest.mark.parametrize("first_mode, second_mode", [("auto", "vmaf"), ("vmaf", "auto")])
+def test_dropped_encoder_does_not_choose_the_scoring_group(
+    cached_run, synthetic_thorough, monkeypatch, first_mode, second_mode
+):
+    from archivebench.optimization import analyze
+
+    run, inputs = cached_run
+    score = progressive.core.score
+
+    def simulate(*args, **kwargs):
+        result = score(*args, **kwargs)
+        if kwargs["scoring_backend"] == "auto":
+            result["scoring_backend"] = "libvmaf_cuda"
+        return result
+
+    monkeypatch.setattr(
+        progressive,
+        "detect_scoring_backends",
+        lambda ffmpeg: {"libvmaf_cuda": True, "cuda_hwaccel": True},
+    )
+    monkeypatch.setattr(progressive.core, "score", simulate)
+    synthetic_thorough["scoring"] = first_mode
+    inputs["anchors"] = [20, 25, 30]
+    run("quick")
+    synthetic_thorough.update(scoring=second_mode, encoders=["libx265"])
+    inputs["anchors"] = [20, 30]
+    result = run("quick")
+    assert len(result["trials"]) == 5
+    assert len(inputs["encodes"]) == 5
+    assert result["preset_pack"]["slots"][1]["encoder"] == "libx265"
+    notes = analyze(result)["scoring_notes"]
+    backend = "libvmaf_cuda" if second_mode == "auto" else "libvmaf"
+    assert f"backend {backend}." in next(iter(notes.values()))
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_preparation_timeout_retains_checkpoint_for_resume(
+    cached_run, monkeypatch, tmp_path, expired
+):
+    from types import SimpleNamespace
+
+    run, _ = cached_run
+    start = progressive.time.monotonic()
+    elapsed = 0
+    original = progressive.core.sample_reference_with_sha
+
+    def timeout(*args):
+        nonlocal elapsed
+        elapsed = 3600 if expired else 0
+        raise subprocess.TimeoutExpired("preparation", 0)
+
+    monkeypatch.setattr(progressive, "time", SimpleNamespace(monotonic=lambda: start + elapsed))
+    monkeypatch.setattr(progressive.core, "sample_reference_with_sha", timeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        run("quick")
+    root = tmp_path / "a"
+    saved = json.loads((root / "results.json").read_bytes())
+    status = "budget_exhausted" if expired else "failed"
+    assert saved["status"] == json.loads((root / "progress.json").read_bytes())["status"] == status
+    monkeypatch.setattr(progressive.core, "sample_reference_with_sha", original)
+    resumed = run("quick", expected_checkpoint=progressive.core.fingerprint(saved))
+    assert resumed["status"] == "completed"
 
 
 @pytest.mark.parametrize("source", ["cpu cache", "cuda fallback"])
