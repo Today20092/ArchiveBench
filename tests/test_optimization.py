@@ -162,6 +162,35 @@ def test_sparse_scores_stay_useful_when_consistent_and_never_mix_backends():
     assert not explore(result)["options"]
 
 
+@pytest.mark.parametrize("cached", [None, "missing"])
+def test_legacy_cached_ssim_identifies_cpu_vmaf_without_rewriting_results(cached):
+    result = run((93.5, 96), seconds=(5, 6))
+    for trial in result["trials"]:
+        trial.update(subsample=1, scoring_backend="libvmaf")
+    old = result["trials"][0]
+    old.update(ssim=0.98, cache_hit="cache")
+    if cached is None:
+        old["scoring_backend"] = None
+    else:
+        del old["scoring_backend"]
+    result["config"].update(strategy="progressive", depth="thorough", quality_floor=93)
+    result["config"]["validation_samples"] = [{}]
+    result["validation_required"] = 1
+    result["samples"].append({"id": "validation-1", "stage": "validation", "seconds": 5})
+    key = {k: old[k] for k in ("encoder", "quality", "effort")}
+    result["validation_shortlist"] = [key]
+    result["trials"].append({**key, "stage": "validation", "sample": "validation-1", "vmaf": 95})
+    before = deepcopy(result)
+    note = analyze(result)["scoring_notes"]["legacy"]
+    assert "backend libvmaf." in note and "Excluded" not in note
+    balanced = build_preset_pack(result)["slots"][1]
+    assert balanced["quality"] == 32 and balanced["evidence_status"] == "validated"
+    assert result == before
+    # An unknown scorer with no SSIM evidence must remain separate.
+    old.pop("ssim")
+    assert [o["quality"] for o in explore(result)["options"]] == [31]
+
+
 def test_holdout_gates_only_and_strict_floor():
     result = run()
     validate(result, [99, 89, 94])
@@ -609,6 +638,14 @@ def test_extra_search_time_and_break_even_do_not_promote_the_baseline():
     del result["session_timing"]["search_finished_seconds"]
     legacy = analyze(result)["search_payback"]
     assert legacy["includes_pack"] and legacy["extra_search_seconds"] == 302
+
+
+def test_payback_uses_readable_minutes_even_for_long_searches():
+    result = fastest_run()
+    result["session_timing"].update(search_finished_seconds=1890, pack_seconds=1942)
+    text = describe(analyze(result))
+    assert "30 more min" in text and "240 min of footage" in text
+    assert "e+03" not in text
 
 
 def test_extra_testing_without_a_faster_setting_has_no_break_even_point():

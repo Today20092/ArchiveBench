@@ -1082,6 +1082,63 @@ def test_bayesian_cli_seeds_from_tuning_only_and_freezes_before_validation(
         progressive.prior_suggestion(old, original)
 
 
+@pytest.mark.parametrize("upgrade", ["one scene", "two scenes", "stop and resume"])
+def test_standard_keeps_a_quick_prediction_near_the_target(
+    synthetic_thorough, tmp_path, monkeypatch, upgrade
+):
+    cfg = synthetic_thorough
+    cfg.update(depth="quick", encoders=["libx265"], predict_targets=[93])
+    calls = []
+
+    def measure(result, stage, sample_id, variant, encoder, quality, subsample, **kw):
+        assert stage == "tuning"
+        calls.append((quality, sample_id, subsample))
+        scores = {20: 96.47, 26: 93.24, 30: 89}
+        trials = result["trials"]
+        trials[:] = [t for t in trials if (t["sample"], t["quality"]) != (sample_id, quality)]
+        trial = {
+            "variant": variant["id"],
+            "sample": sample_id,
+            "quality": quality,
+            "encoder": encoder,
+            "subsample": subsample,
+            "scoring_backend": "libvmaf",
+            "vmaf": scores[quality],
+            "bytes": {20: 200, 26: 100, 30: 75}[quality],
+            "encode_seconds": 1,
+        }
+        trials.append(trial)
+        return trial
+
+    monkeypatch.setattr(progressive, "_measure_trial", measure)
+    monkeypatch.setattr(progressive, "predict_quality", lambda *a, **kw: 26)
+    output = tmp_path / "upgrade"
+    quick = run_progressive(cfg, output)
+    assert quick["preset_pack"]["slots"][1]["quality"] == 26
+    assert (26, "sample-1", 4) in calls
+    # The old score is close enough for the predictor to decline another guess.
+    monkeypatch.setattr(progressive, "predict_quality", lambda *a, **kw: None)
+    standard = {**cfg, "depth": "standard"}
+    if upgrade == "two scenes":
+        standard["samples"] = [*cfg["samples"], {**cfg["samples"][0], "start": 10}]
+    if upgrade == "stop and resume":
+        partial = run_progressive(
+            standard, output, stop_requested=lambda: any(step == 2 for _, _, step in calls)
+        )
+        assert partial["status"] == "interrupted"
+        balanced = partial["preset_pack"]["slots"][1]
+        assert balanced["quality"] == 26 and balanced["evidence_status"] != "validated"
+        assert "every 4 frames" in partial["pareto_analysis"]["summary"]
+    finished = run_progressive(standard, output)
+    assert finished["status"] == "completed"
+    assert calls.count((26, "sample-1", 2)) == 1
+    if upgrade == "two scenes":
+        assert calls.count((26, "sample-2", 2)) == 1
+    balanced = finished["preset_pack"]["slots"][1]
+    assert balanced["quality"] == 26 and balanced["coverage"] == len(standard["samples"])
+    assert "every 2 frames" in finished["pareto_analysis"]["summary"]
+
+
 def test_thorough_rescores_previous_prediction_before_fresh_check(
     synthetic_thorough, tmp_path, monkeypatch
 ):
