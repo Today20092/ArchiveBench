@@ -519,6 +519,10 @@ dialog::backdrop { background: var(--scrim); }
 @media (prefers-reduced-motion: no-preference) {
   button, .tab, .scene-card, .pack-card { transition: background-color 120ms ease-out, color 120ms ease-out; }
 }
+__OPTIMIZATION_CSS__
+.opt-fields { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap:16px; margin-block:16px; }
+#opt-controls summary { cursor:pointer; padding:8px 0; }
+#opt-section :is(summary, button, select, input) { scroll-margin-block-start:112px; }
 </style>
 </head>
 <body>
@@ -620,6 +624,15 @@ dialog::backdrop { background: var(--scrim); }
               </label>
             </div>
             <p id="goal-policy" role="status" class="note"></p>
+            <div id="goal-search" class="stack-tight" hidden>
+              <label class="check"><input type="checkbox" id="goal-bayesian">Use Bayesian search to estimate which setting to try next</label>
+              <div id="goal-threshold" class="stack-tight" hidden>
+                <label class="field">Minimum expected gain (%)
+                  <input id="goal-gain" type="number" min="0" max="100" step="any" value="0" required aria-describedby="goal-gain-help">
+                </label>
+                <p id="goal-gain-help" class="note">Stop when predicted gains fall below this threshold. Zero disables that early stop. The actual gap to the best setting can be larger.</p>
+              </div>
+            </div>
           </div>
           <div id="matrix-choices" class="stack">
             <div id="matrix-422-banner" class="callout" hidden>
@@ -687,6 +700,55 @@ dialog::backdrop { background: var(--scrim); }
         </div>
         <div class="stack" style="gap:48px">
           <div class="stack">
+            <section id="opt-section" hidden aria-labelledby="opt-heading">
+              <h3 id="opt-heading">Find your balance</h3>
+              <details id="opt-controls">
+                <summary>Priorities and limits</summary>
+                <p>These limits change only your personal choice. Leave optional limits blank to use the run defaults. The preset pack keeps its own targets.</p>
+                <form id="opt-form">
+                  <div class="opt-fields">
+                    <label class="field">Priority
+                      <select name="priority">
+                        <option value="balanced">Balanced</option>
+                        <option value="quality">Quality</option>
+                        <option value="time">Time</option>
+                        <option value="storage">Storage</option>
+                      </select>
+                    </label>
+                    <label class="field">Minimum VMAF (optional)
+                      <input name="quality_floor" type="number" min="0" max="100" step="any" placeholder="Run default">
+                    </label>
+                    <label class="field">Tolerance below best VMAF
+                      <input name="tolerance" type="number" min="0" max="100" step="any" value="0.5" required>
+                    </label>
+                    <label class="field">Max encoding hours per input hour
+                      <input name="max_hours_per_hour" type="number" min="0" step="any" placeholder="No limit">
+                    </label>
+                    <label class="field">Minimum video savings (%)
+                      <input name="min_saving_pct" type="number" min="0" max="100" step="any" placeholder="No limit">
+                    </label>
+                    <label class="field">Max extra minutes per GiB saved vs. fastest
+                      <input name="max_minutes_per_gib" type="number" min="0" step="any" placeholder="No limit">
+                    </label>
+                  </div>
+                </form>
+                <div class="row-end">
+                  <label class="field">Local preferences
+                    <select id="opt-purpose">
+                      <option value="keep">Keep</option>
+                      <option value="edit">Edit</option>
+                      <option value="client">Client</option>
+                    </select>
+                  </label>
+                  <button type="button" id="opt-save">Save preferences</button>
+                  <button type="button" id="opt-load">Load preferences</button>
+                </div>
+              </details>
+              <p id="opt-status" role="status"></p>
+              <button id="opt-retry" type="button" hidden>Recalculate</button>
+              <div id="optimization" class="opt"></div>
+            </section>
+            <div id="search-trace" class="opt" hidden></div>
             <div id="goal-result" class="stack-tight" hidden></div>
             <div id="pareto-knee-callout" class="insight-strip" hidden>
               <span id="pareto-knee-text"></span>

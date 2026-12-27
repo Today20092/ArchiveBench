@@ -16,19 +16,11 @@ import { tooltip } from '@tanstack/charts/tooltip';
 import { portal } from '@tanstack/charts/tooltip/portal';
 import { scaleLinear } from '@tanstack/charts/scales/linear';
 import { pareto } from '../report/math.js';
+import { esc, renderOptimization, searchTrace } from '../report/optimization.js';
 
 const $ = (id) => document.getElementById(id);
 const csrfToken = document.querySelector('meta[name="archivebench-csrf"]')?.getAttribute('content') ?? '';
 const boot = JSON.parse($('boot').textContent || '{}');
-
-const esc = (value) =>
-  String(value ?? '').replace(/[&<>"']/g, (ch) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  })[ch]);
 
 const fmtBytes = (bytes) => {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -358,6 +350,8 @@ function syncGoal() {
   const goal = $('bench-goal').value;
   const preset = selectedGoalPreset();
   $('goal-options').hidden = $('goal-preset-field').hidden = !goal;
+  $('goal-search').hidden = !['smallest', 'fastest'].includes(goal);
+  $('goal-threshold').hidden = $('goal-search').hidden || !$('goal-bayesian').checked;
   $('goal-preset').required = goal === 'check';
   $('goal-preset').options[0].text = goal === 'check' ? 'Choose a preset' : 'Use selected encoders and format';
   $('matrix-choices').hidden = $('matrix-help').hidden = Boolean(preset);
@@ -370,6 +364,7 @@ function syncGoal() {
 }
 
 $('bench-goal').addEventListener('change', syncGoal);
+$('goal-bayesian').addEventListener('change', syncGoal);
 $('goal-preset').addEventListener('change', syncGoal);
 $('goal-size').addEventListener('input', event => {
   const size = event.target;
@@ -379,7 +374,8 @@ $('goal-size').addEventListener('input', event => {
 // Which button is loud, and the quiet one-line summary each finished step settles into.
 function syncBench() {
   const ready = Boolean(state.matrix);
-  const hasPack = Boolean(state.result?.preset_pack?.slots?.length);
+  const first = state.result?.preset_pack?.slots?.[0];
+  const hasPack = Boolean(first && (!state.result.config?.goal || first.evidence_status === 'validated'));
   $('open-calibrate-btn').disabled = state.benchRunning;
   $('save-pack-btn').disabled = state.benchRunning || !hasPack;
   syncUpgrades();
@@ -766,6 +762,11 @@ async function startBenchmark(depthOverride = null, upgrade = false) {
     if (goal) {
       if (!['goal-preset', 'goal-floor', 'goal-size'].every(id => $(id).reportValidity())) return;
       body.goal = goal;
+      if (!$('goal-threshold').hidden) {
+        if (!$('goal-gain').reportValidity()) return;
+        body.search = 'bayesian';
+        body.min_improvement_pct = $('goal-gain').valueAsNumber;
+      }
       body.quality_floor = $('goal-floor').valueAsNumber;
       body.purpose = $('goal-purpose').value || undefined;
       body.max_gib_hour = $('goal-size').value ? $('goal-size').valueAsNumber : undefined;
@@ -786,6 +787,7 @@ async function startBenchmark(depthOverride = null, upgrade = false) {
   }
   try {
     const endpoint = upgrade ? '/api/bench/upgrade' : '/api/bench/start';
+    clearOptimization();
     const data = await apiPost(endpoint, body);
     state.activeRunId = data.run_id;
     state.activeRunDir = data.run_dir;
@@ -1305,6 +1307,79 @@ function renderGoal(result, slot) {
     ${timing ? `<details><summary>First score ${fmtDur(timing.first_score_seconds)} · pack ${fmtDur(timing.pack_seconds)} · qualified ${fmtDur(timing.qualified_seconds)}</summary><p class="note">${esc(phases.join(' · '))}</p></details>` : ''}`;
 }
 
+const optForm = $('opt-form');
+const output = $('optimization');
+let optRequest = 0;
+let optRun;
+
+function clearOptimization() {
+  ++optRequest;
+  output.replaceChildren();
+  $('opt-section').hidden = true;
+}
+
+async function optimize(action = 'analyze', selection = {}) {
+  const ticket = ++optRequest;
+  const run_id = state.activeRunId;
+  const status = $('opt-status');
+  const purpose = $('opt-purpose').value;
+  const body = {run_id, action, ...selection};
+  output.hidden = true;
+  $('opt-retry').hidden = true;
+  if (action === 'load' || action === 'save') body.purpose = purpose;
+  if (action !== 'load') {
+    const fields = [...optForm.elements];
+    for (const field of fields) {
+      const positive = ['quality_floor','max_hours_per_hour'].includes(field.name);
+      field.setCustomValidity(positive && field.valueAsNumber === 0 ? 'Enter a positive number or leave blank.' : '');
+      if (!field.validity.valid) {
+        status.textContent = `${field.labels[0].textContent.trim()} — ${field.validationMessage}`;
+        if (action === 'save') field.reportValidity();
+        return;
+      }
+    }
+    body.preferences = Object.fromEntries(fields.map(field =>
+      [field.name, field.name === 'priority' ? field.value : field.value === '' ? null : field.valueAsNumber]));
+  }
+  status.textContent = action.startsWith('save') ? 'Saving…' : 'Checking measured settings…';
+  try {
+    const reply = await apiPost('/api/bench/optimize', body);
+    if (ticket !== optRequest || run_id !== state.activeRunId) return;
+    if (action === 'save-preset') {
+      state.library = reply.library;
+      renderLibrary();
+      status.textContent = `Saved ${reply.saved[0].name} to the preset library. Choose “Check on footage” there to test it on fresh scenes. Visual review is still separate.`;
+    } else {
+      const {analysis} = reply;
+      if (action === 'load') {
+        for (const field of optForm.elements) {
+          field.setCustomValidity('');
+          field.value = analysis.preferences[field.name] ?? '';
+        }
+      }
+      status.textContent = action === 'load' ? `Loaded ${purpose} preferences.` :
+        action === 'save' ? `Saved ${purpose} preferences on this computer.` : '';
+      if (analysis.preferences.quality_floor != null && analysis.preferences.quality_floor < analysis.quality_floor) {
+        status.textContent += ` The run requires at least ${analysis.quality_floor} VMAF.`;
+      }
+      renderOptimization(output, analysis, state.result.config, 'Save to preset library', ({personal}, domain) =>
+        optimize('save-preset', {domain, personal, quality_floor:analysis.quality_floor, identity:state.result.identity ?? null}));
+    }
+    output.hidden = false;
+  } catch (err) {
+    if (ticket !== optRequest || run_id !== state.activeRunId) return;
+    status.textContent = err.message;
+    $('opt-retry').hidden = false;
+  }
+}
+
+optForm.addEventListener('input', () => optimize());
+optForm.addEventListener('submit', event => {event.preventDefault(); optimize();});
+$('opt-save').onclick = () => optimize('save');
+$('opt-load').onclick = () => optimize('load');
+$('opt-retry').onclick = () => optimize();
+$('opt-purpose').onchange = () => optimize();
+
 function renderResults() {
   const result = state.result;
   if (!result) return;
@@ -1345,10 +1420,25 @@ function renderResults() {
   // Preset Pack cards: one large figure, two supporting rows, then the recipe.
   const pack = result.preset_pack || {};
   renderGoal(result, pack.slots?.[0]);
+  const trace = $('search-trace');
+  trace.innerHTML = searchTrace(result);
+  trace.hidden = !trace.innerHTML;
+  if (!runId || state.benchRunning || result.status === 'running') clearOptimization();
+  else {
+    if (runId !== optRun) {
+      optForm.reset();
+      optRun = runId;
+      $('opt-purpose').value = result.config.purpose ?? 'keep';
+      output.replaceChildren();
+    }
+    optForm.elements.quality_floor.value = pack.quality_floor ?? result.config.quality_floor ?? '';
+    $('opt-section').hidden = false;
+    optimize();
+  }
   const paretoInfo = !result.config?.goal && pack.pareto_analysis;
   const kneeBox = $('pareto-knee-callout');
   if (paretoInfo?.summary) {
-    $('pareto-knee-text').textContent = paretoInfo.summary;
+    $('pareto-knee-text').textContent = 'Preset pack · ' + paretoInfo.summary;
     kneeBox.hidden = false;
   } else {
     kneeBox.hidden = true;
@@ -1420,6 +1510,7 @@ $('refine-btn').addEventListener('click', async () => {
   const target = Number($('refine-target').value) || 94;
   if (!variant || !encoder) return;
   setStatus(`Refining ${encoder} (${effort})…`);
+  clearOptimization();
   try {
     const res = await apiPost('/api/bench/refine', {
       run_dir: state.activeRunDir,
@@ -1492,11 +1583,14 @@ $('quality-floor-range').addEventListener('input', (e) => {
   $('quality-floor-value').textContent = Number(e.target.value).toFixed(1);
   // Preview only: the line and the cards follow the slider, Apply re-picks the pack.
   state.floorPreview = Number(e.target.value);
+  optForm.elements.quality_floor.value = e.target.value;
+  optimize();
   renderPack();
   renderLiveCharts();
 });
 
 async function applyFloorValue(floor, saveProfile = false) {
+  clearOptimization();
   try {
     const res = await apiPost('/api/bench/pack-floor', {
       run_dir: state.activeRunDir,
@@ -1689,6 +1783,7 @@ async function saveEyeChoice(btn, stop) {
   const done = $('eye-done-btn');
   buttons.forEach((b) => { b.disabled = true; });
   status.textContent = 'Saving…';
+  clearOptimization();
   try {
     const res = await apiPost('/api/bench/calibrate-submit', {
       run_dir: state.activeRunDir,
@@ -2255,6 +2350,8 @@ function connectEvents() {
     try {
       const event = JSON.parse(msg.data);
       if (event.type === 'bench_event') {
+        state.benchRunning = true;
+        clearOptimization();
         const inner = event.event || {};
         if (inner.type === 'progress') {
           $('bench-progress').hidden = false;
@@ -2273,6 +2370,9 @@ function connectEvents() {
           state.result.preset_pack = inner.preset_pack;
           renderResults();
         }
+      } else if (event.type === 'bench_updated' && state.activeRunId === event.run_id && state.result) {
+        state.result.preset_pack = event.preset_pack;
+        renderResults();
       } else if (event.type === 'bench_finished') {
         state.benchRunning = false;
         state.packSaved = false;
@@ -2284,6 +2384,7 @@ function connectEvents() {
         renderResults();
         showToast(`Benchmark ${event.status}.`);
       } else if (event.type === 'bench_error') {
+        clearOptimization();
         state.benchRunning = false;
         $('bench-start-btn').disabled = false;
         $('bench-stop-btn').hidden = true;
@@ -2329,9 +2430,10 @@ async function init() {
       : [gpuLabel, hw.cpu, plural(hw.configured?.length || 0, 'encoder')].filter(Boolean).join(' · ');
     $('hw-pill').textContent = hwText;
     $('hw-pill').title = hwText;
+    state.benchRunning = appState.bench_running;
+    state.activeRunId = appState.active_run_id;
+    state.activeRunDir = appState.active_run_dir;
     if (appState.last_result) {
-      state.activeRunId = appState.active_run_id;
-      state.activeRunDir = appState.active_run_dir;
       state.result = appState.last_result;
       renderResults();
     }

@@ -20,8 +20,9 @@ export const configurationKey = row => JSON.stringify(
     ? [row.variant ?? 'legacy', row.encoder, row.quality, row.resolution ?? 'original', row.effort]
     : [row.variant ?? 'legacy', row.encoder, row.quality, row.resolution ?? 'original'],
 );
-export const qualityTargets = result => result.config.target_vmafs ?? [result.config.target_vmaf ?? 95];
-const sameSetting = (a, b) => (a.variant ?? 'legacy') === (b.variant ?? 'legacy') &&
+export const qualityTargets = result => result.config.target_vmafs ??
+  [result.config.quality_floor ?? result.preset_pack?.quality_floor ?? result.config.target_vmaf ?? result.optimization?.quality_floor ?? 95];
+export const sameSetting = (a, b) => (a.variant ?? 'legacy') === (b.variant ?? 'legacy') &&
   a.encoder === b.encoder && (a.effort ?? 'balanced') === (b.effort ?? 'balanced') && a.quality === b.quality;
 
 function evidence(result, row, floor) {
@@ -31,7 +32,9 @@ function evidence(result, row, floor) {
   const frozen = candidate?.targets?.length ? Math.min(...candidate.targets) : result.validation_target;
   const progressive = config.strategy === 'progressive';
   const active = floor ?? result.preset_pack?.quality_floor ?? config.quality_floor;
-  const target = progressive ? active ?? frozen : Math.max(frozen, floor ?? frozen);
+  const target = config.goal ? Math.max(config.quality_floor, active ?? 0)
+    : progressive ? active ?? frozen : Math.max(frozen, floor ?? frozen);
+  const winner = result.discovery?.winner;
   const matches = (result.trials ?? []).filter(trial => sameSetting(trial, row));
   const tuning = matches.filter(trial => (trial.stage ?? 'tuning') === 'tuning');
   const validation = matches.filter(trial => trial.stage === 'validation');
@@ -51,6 +54,7 @@ function evidence(result, row, floor) {
   if (config.strategy !== 'fixed') {
     if (!progressive && !candidate) status = 'provisional';
     else if (failures.some(f => f.terminal)) status = 'failed';
+    else if (config.goal && (!winner || !sameSetting({variant:config.variants?.[0]?.id, ...winner}, row))) status = 'provisional';
     else if (progressive && (!complete || failures.length || candidate?.evidence_complete === false ||
       (candidate && matches.some(t => (t.subsample ?? 1) !== 1 || t.scoring_backend === 'xpsnr' ||
         (t.resolution ?? 'original') !== (row.resolution ?? 'original'))))) status = 'incomplete';

@@ -28,7 +28,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
-from . import brand, core
+from . import brand, core, optimization
 from .acceptance import inspect_acceptance, record_acceptance
 from .archive import EXTENSIONS, cleanup, read_manifest, safe
 from .calibration import (
@@ -44,8 +44,11 @@ from .media import safe_asset_path
 from .presets import make_preset, resolve_settings, starter_paths
 from .progressive import (
     DEPTHS,
+    _config_key,
+    aggregate_configs,
     build_preset_pack,
     hardware_matrix,
+    make_slot_preset,
     refine_progressive,
     run_progressive,
     save_pack_to_library,
@@ -298,7 +301,12 @@ def _allowed_run_asset(run_dir: Path, rel: str) -> Path:
 def _current_pack(result: dict[str, Any]) -> dict[str, Any] | None:
     pack = result.get("preset_pack")
     if result.get("config", {}).get("strategy") == "progressive" and pack:
-        return build_preset_pack(result, quality_floor=pack.get("quality_floor"))
+        floor = (
+            result["config"]["quality_floor"]
+            if result["config"].get("goal")
+            else pack.get("quality_floor")
+        )
+        return build_preset_pack(result, quality_floor=floor)
     return None
 
 
@@ -317,6 +325,66 @@ def _sanitize_result_for_ui(
 
 def _slug_filename(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-") or "preset"
+
+
+def _optimize(state: SessionState, body: dict[str, Any]) -> dict[str, Any]:
+    action = body.get("action", "analyze")
+    fields = {
+        "analyze": {"preferences"},
+        "load": {"purpose"},
+        "save": {"preferences", "purpose"},
+        "save-preset": {"preferences", "domain", "personal", "quality_floor", "identity"},
+    }
+    if action not in fields or body.keys() - {"action", "run_id"} - fields[action]:
+        raise ValueError("Unknown optimization action or field")
+    with state.lock:
+        if state.bench_running:
+            raise ValueError("Wait for the benchmark to finish")
+        if (
+            not state.active_run_dir
+            or not state.active_run_id
+            or body["run_id"] != state.active_run_id
+        ):
+            raise ValueError("The active run changed. Reload the results.")
+        result = json.loads((state.active_run_dir / "results.json").read_text(encoding="utf-8"))
+        if result.get("status") == "running":
+            raise ValueError("Wait for the benchmark to finish")
+        values = (
+            optimization.load_preferences(body["purpose"])
+            if action == "load"
+            else body["preferences"]
+        )
+        if not isinstance(values, dict):
+            raise ValueError("Invalid optimization preferences")
+        analysis = optimization.analyze(result, **values)
+        if action == "save":
+            optimization.save_preferences(body["purpose"], analysis["preferences"])
+        if action != "save-preset":
+            return {"analysis": analysis}
+
+        point = body["personal"]
+        domain = body["domain"]
+        if not isinstance(point, dict) or domain not in ("validated", "exploration"):
+            raise ValueError("Select a current measured setting")
+        choices = analysis["variants"][point["variant"]][domain]["choices"]
+        if (
+            point != choices["personal"]
+            or body["quality_floor"] != analysis["quality_floor"]
+            or body["identity"] != result.get("identity")
+            or (analysis["frozen"] and domain != "validated")
+        ):
+            raise ValueError("The measured choice changed or did not qualify. Refresh the results.")
+        row = next(r for r in aggregate_configs(result) if _config_key(r) == _config_key(point))
+        slot = {
+            "id": "personal",
+            "label": "Personal choice"
+            if point["evidence_status"] == "validated"
+            else "Measured starting point",
+            "target_vmaf": analysis["quality_floor"],
+        }
+        slot["preset"] = make_slot_preset(result, row, slot)
+        saved = save_pack_to_library({"slots": [{**row, **slot}]}, state.preset_dir)
+        return {"saved": saved, "library": _list_presets(state)}
 
 
 def _is_local_host(header: str) -> bool:
@@ -399,6 +467,10 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
             boot_json = json.dumps(boot, ensure_ascii=True).replace("<", "\\u003c")
             return (
                 template.replace("__CSRF__", state.csrf_token)
+                .replace(
+                    "__OPTIMIZATION_CSS__",
+                    (ASSETS_DIR / "optimization.css").read_text(encoding="utf-8"),
+                )
                 .replace("__BOOT__", boot_json)
                 .encode("utf-8")
             )
@@ -600,6 +672,10 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 self._start_bench(body, upgrade=False)
                 return
 
+            if path == "/api/bench/optimize":
+                self._send_json(HTTPStatus.OK, _optimize(state, body))
+                return
+
             if path == "/api/bench/upgrade":
                 self._start_bench(body, upgrade=True)
                 return
@@ -795,6 +871,10 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 pack = _current_pack(result)
                 if not pack:
                     raise ValueError("No Preset Pack available yet; run a benchmark first")
+                if result["config"].get("goal") and not (
+                    pack["slots"] and pack["slots"][0]["evidence_status"] == "validated"
+                ):
+                    raise ValueError("The selected goal needs passing fresh checks before saving")
                 target_dir = (
                     Path(body["library_dir"]) if body.get("library_dir") else state.preset_dir
                 )
@@ -1097,6 +1177,11 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     self._send_json(HTTPStatus.CONFLICT, {"error": "Benchmark is already running"})
                     return
                 goal = body.get("goal")
+                if "search" in body or "min_improvement_pct" in body:
+                    if goal not in ("smallest", "fastest") or body.get("search") != "bayesian":
+                        raise ValueError("Bayesian search requires a smallest or fastest goal")
+                    if "min_improvement_pct" in body and body["min_improvement_pct"] is None:
+                        raise ValueError("Provide a numeric minimum expected improvement")
                 if goal and upgrade:
                     raise ValueError("Start a new benchmark to change the goal")
                 depth = "thorough" if goal else str(body.get("depth", "quick"))
@@ -1171,6 +1256,8 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         floor=float(body["quality_floor"]),
                         preset=preset,
                         max_gib_hour=float(limit) if limit is not None else None,
+                        search=body.get("search"),
+                        min_improvement_pct=body.get("min_improvement_pct"),
                     )
                 run_dir = safe(run_dir)
                 run_id = state.register_run(run_dir)
@@ -1193,27 +1280,19 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         on_event=on_event,
                         stop_requested=state.bench_stop.is_set,
                     )
+                    event = {
+                        "type": "bench_finished",
+                        "run_id": run_id,
+                        "status": res["status"],
+                        "result": _sanitize_result_for_ui(res, run_id),
+                    }
                     with state.lock:
                         state.last_result = res
-                    state.broadcast(
-                        {
-                            "type": "bench_finished",
-                            "run_id": run_id,
-                            "status": res["status"],
-                            "result": _sanitize_result_for_ui(res, run_id),
-                        }
-                    )
                 except Exception as error:
-                    state.broadcast(
-                        {
-                            "type": "bench_error",
-                            "run_id": run_id,
-                            "error": str(error),
-                        }
-                    )
-                finally:
-                    with state.lock:
-                        state.bench_running = False
+                    event = {"type": "bench_error", "run_id": run_id, "error": str(error)}
+                with state.lock:
+                    state.bench_running = False
+                    state.broadcast(event)
 
             thread = threading.Thread(target=worker, daemon=True)
             with state.lock:

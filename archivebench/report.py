@@ -7,7 +7,7 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
-from . import brand
+from . import brand, optimization
 from .formats import format_variants
 from .media import safe_asset_path
 from .validation import quality_targets
@@ -61,6 +61,7 @@ def public_result(result: dict[str, Any]) -> dict[str, Any]:
     # Keep that detailed evidence in local canonical results, not portable reports.
     value.pop("capabilities", None)
     value.pop("source_fingerprints", None)
+    floor = None
     if value["config"].get("strategy") == "progressive":
         from .progressive import _config_key, aggregate_configs, build_preset_pack, saved_floor
 
@@ -69,9 +70,18 @@ def public_result(result: dict[str, Any]) -> dict[str, Any]:
         for candidate in value.get("validation_shortlist", []):
             row = rows.get(_config_key(candidate))
             candidate["evidence_complete"] = bool(row and row["evidence_status"] == "complete")
+        floor = (
+            result["config"]["quality_floor"]
+            if result["config"].get("goal")
+            else saved_floor(result)
+        )
         if value.get("preset_pack"):
-            value["preset_pack"] = build_preset_pack(result, quality_floor=saved_floor(result))
+            value["preset_pack"] = build_preset_pack(result, quality_floor=floor)
             value["pareto_analysis"] = value["preset_pack"].get("pareto_analysis")
+    # Validate source intervals before redaction. Never embed a cached choice or local profile.
+    value["optimization"] = optimization.analyze(result, quality_floor=floor)
+    for name in ("ffmpeg", "ffprobe"):
+        value["config"].pop(name, None)
     for item in value.get("work", []):
         item.pop("capability", None)
         if "reason" in item:
@@ -162,6 +172,9 @@ def write_report(result: dict[str, Any], directory: Path) -> Path:
     ]
     payload = json.dumps(public, ensure_ascii=True, allow_nan=False).replace("<", "\\u003c")
     template = brand.add((assets / "report.html").read_text(encoding="utf-8"))
+    template = template.replace(
+        "__OPTIMIZATION_CSS__", (assets / "optimization.css").read_text(encoding="utf-8")
+    )
     decisions = (
         '<section class="section" aria-label="Saved visual decisions"><h2>Saved visual decisions</h2><p>User attestations, separate from metric validation. Invalid decisions cannot support replacement.</p><ul>'
         + "".join(

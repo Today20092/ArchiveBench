@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {project,smallest,durationText,pareto,archiveSettings,archivePreset,configurations,eligible,tradeoff,recommendations} from './math.js';
+import {searchTrace} from './optimization.js';
 test('fixed comparison exports starting presets without invented validation',()=>{
  const result=collection(); result.config.strategy='fixed';
  const row=configurations(result,1)[0];
@@ -24,6 +25,32 @@ function effortRun() {
     validation_shortlist:[{...key,effort:'compact',targets:[88]},{...key,effort:'fast',targets:[90]}],
   };
 }
+
+test('single-goal evidence cannot transfer to another effort or a lower display target',()=>{
+  const result = effortRun();
+  Object.assign(result.config,{goal:'fastest',quality_floor:89,variants:[{id:'source'}]});
+  result.discovery = {winner:{encoder:'libx265',effort:'compact',quality:24}};
+  assert.deepEqual(recommendations(configurations(result,1,'',88),88),[]);
+  assert.equal(archiveSettings(result,result.trials[0],88).validation_target,89);
+  assert.equal(archiveSettings(result,result.trials[1],88).validated,false);
+  result.trials[2].vmaf=89;
+  assert.equal(archiveSettings(result,result.trials[0],88).validated,true);
+  assert.equal(archiveSettings(result,result.trials[0],90).validated,false);
+});
+
+test('Bayesian trace separates observations from prediction spread and partial costs',()=>{
+  const config = {search:'bayesian',min_improvement_pct:2,samples:[{}]};
+  const trial = {encoder:'libx265',effort:'fast',quality:25,scores:{a:96},vmaf:96,bytes:1048576,encode_seconds:2,evaluation_seconds:3,
+    prediction:{vmaf:{mean:95,sd:1.5},expected_improvement_pct:1,feasibility:.8}};
+  const trace = searchTrace({config,discovery:{attempts:[trial,{...trial,scores:{},vmaf:77}],
+    stops:[{encoder:'libx265',effort:'fast',reason:'<below>',untested:7,best_expected_improvement_pct:.6}]}});
+  assert.match(trace,/96<\/td>\s*<td>95 ± 1.5/);
+  assert.match(trace,/&lt;below&gt;[\s\S]*7 untested/);
+  assert.match(trace,/Partial attempt/);
+  assert.doesNotMatch(trace,/77|<below>/);
+  assert.match(searchTrace({config}),/No attempts/);
+  assert.equal(searchTrace({config:{}}),'');
+});
 
 test('holdouts, failures and exports stay with their effort and active floor',()=>{
   const result=effortRun();

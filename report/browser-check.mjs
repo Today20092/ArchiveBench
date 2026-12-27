@@ -35,6 +35,20 @@ try {
   await mkdir('runs/demo', {recursive:true});
   await page.setViewportSize({width:1440, height:1100});
   await load(payload);
+  const domains = Object.values(payload.optimization.variants)[0];
+  const pick = domains.validated.choices.personal ?? domains.exploration.choices.personal;
+  assert.match(await page.innerText('#optimization'), /All tuning sections/);
+  if (pick) {
+    const inspect = page.locator('#optimization button[data-choice]').first();
+    await inspect.focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await page.evaluate(() => document.activeElement.id),'selected-title');
+    const exact = (await downloadJSON('#export-preset')).data.settings;
+    assert.deepEqual([exact.encoder, exact.quality, exact.effort ?? 'balanced', exact.variant],
+      [pick.encoder, pick.quality, pick.effort, pick.variant]);
+    assert.equal(exact.evidence_status,pick.evidence_status);
+  }
+  await load(payload);
   const qualityLevels = payload.config.target_vmafs ?? [payload.config.target_vmaf];
   assert.equal(await page.locator('[data-quality-target]').count(), qualityLevels.length);
   await page.locator('[data-quality-target]').first().click();
@@ -120,6 +134,7 @@ try {
   assert.equal(await page.evaluate(() => window.__archivebench.current().minutes), 0.5171833333);
   assert.match(await page.locator('#duration-note').innerText(), /31 sec/);
   await page.locator('#low-target').fill('100');
+  assert.equal(await page.isVisible('#optimization'),false);
   assert.match(await page.locator('#recommendation').innerText(), /No validated project recommendation/);
   await page.locator('#low-target').fill('');
   await page.locator('#minutes').fill('10000');
@@ -128,6 +143,8 @@ try {
   await page.locator('#reset').click();
   assert.equal(await page.locator('#saved-conclusion').textContent(), saved);
   await page.locator('#target').fill('100');
+  assert.equal(await page.isVisible('#optimization'),false);
+  assert.match(await page.innerText('#opt-scope'), /Reset exploration/);
   assert.match(await page.locator('#recommendation').innerText(), /No validated project recommendation/);
   await page.locator('#reset').click();
   await page.locator('#sort-by').selectOption('minutes');
@@ -172,6 +189,12 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `no page overflow at ${width}px`);
   }
   await page.setViewportSize({width:375, height:900});
+  const summary = page.locator('#optimization summary').filter({hasText:'quality curves'}).first();
+  await summary.focus();
+  await page.keyboard.press('Space');
+  assert.match(await page.innerText('#optimization'), /Time knee[\s\S]*Storage knee/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),true);
+  await page.keyboard.press('Space');
   await page.screenshot({path:'runs/demo/chart-first-mobile.png', fullPage:true});
   await checkCorners();
   await page.locator('#quality-chart circle').first().hover();
@@ -225,6 +248,7 @@ try {
   await page.locator('#seek-pair').fill('0.4');
   await page.waitForFunction(() => [...document.querySelectorAll('video')].every(video => Math.abs(video.currentTime-.4) < .1));
   await page.locator('#sample').selectOption('one');
+  assert.equal(await page.isVisible('#optimization'),false);
   assert.match(await page.locator('#recommendation').innerText(), /No validated project recommendation/);
   assert.match(await page.locator('#scope-note').innerText(), /does not qualify/);
   assert.equal(await page.locator('#original-video').getAttribute('src'), null);
@@ -330,8 +354,49 @@ try {
   await page.locator('#evidence > summary').click();
   assert.equal(await page.locator('#sample-evidence img').count(), 0);
   assert.equal(await page.evaluate(() => window.injected), undefined);
+
+  // Same encoder and control, different efforts. Inspect must select and pin the exact pair.
+  const scoped = structuredClone(heldout);
+  const variant = {id:'source',label:'Source <test>',pixel_format:'source',resolution:'original'};
+  Object.assign(scoped.config,{strategy:'progressive',depth:'thorough',variants:[variant],quality_floor:93});
+  const row = {...tuning,variant:'source',encoder:'libx265',quality:23,effort:'compact',vmaf:96,bytes:300,encode_seconds:2};
+  const alt = {...row,effort:'fast',vmaf:95.8,encode_seconds:1,bytes:500};
+  scoped.trials = [alt,row].flatMap(p=>[
+    {...p,id:p.effort}, {...p,id:p.effort+'-check',stage:'validation',sample:'validation-1',vmaf:94},
+  ]);
+  scoped.validation_shortlist = [row,alt];
+  const personal = {...row,evidence_status:'validated',coverage:1,expected:1,validation_coverage:1,validation_expected:1};
+  const alternative = {...personal,...alt,delta_encode_seconds:-1,delta_bytes:200,delta_vmaf:-.2};
+  const domain = {choices:{personal,alternative,best_vmaf:96,fastest:null,smallest:personal},time:{frontier:[]},storage:{frontier:[]}};
+  scoped.optimization.variants = {source:{exploration:domain,validated:domain}};
+  await load(scoped);
+  assert.match(await page.innerText('#optimization'),/Source <test>[\s\S]*Fresh validation passed/);
+  await page.locator('#optimization [data-choice=validated]').press('Enter');
+  assert.match(await page.inputValue('#compare-a'),/fast/);
+  assert.match(await page.inputValue('#compare-b'),/compact/);
+  assert.equal((await downloadJSON('#export')).data.effort,'compact');
+  await page.locator('.limits > summary').click();
+  await page.fill('#target','95');
+  assert.equal(await page.isVisible('#optimization'),false);
+  assert.doesNotMatch(await page.innerText('#comparison'),/Passed fresh-footage checks/);
+  assert.equal((await downloadJSON('#export')).data.validated,false);
+
+  scoped.config.goal = 'fastest';
+  scoped.config.search = 'bayesian';
+  scoped.discovery = {winner:alt,stops:[{encoder:'libx265',effort:'fast',reason:'quality bound',untested:2}],
+    attempts:[{...alt,scores:{'sample-1':95.8},prediction:{vmaf:{mean:95,sd:1.2}}}]};
+  scoped.optimization.frozen = true;
+  domain.choices = {personal:null,reason:'Fresh checks incomplete'};
+  scoped.trials = [alt];
+  await load(scoped);
+  assert.equal(await page.locator('#optimization [data-choice]').count(),0);
+  assert.match(await page.innerText('#search-trace'),/quality bound[\s\S]*2 untested/);
+  await page.locator('#search-trace summary').press('Enter');
+  assert.match(await page.innerText('#search-trace'),/95 ± 1.2/);
+  assert.equal((await downloadJSON('#export')).data.validated,false);
   const empty = structuredClone(payload); empty.trials = []; empty.samples = [];
   await load(empty);
+  assert.equal(await page.isVisible('#optimization'),false);
   assert.equal(await page.locator('#export').isVisible(), false);
   assert.equal(await page.locator('#rows tr').count(), 0);
   assert.match(await page.locator('#time-chart').innerText(), /No measurements/);

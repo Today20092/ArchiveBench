@@ -3,13 +3,13 @@ import { tooltip } from '@tanstack/charts/tooltip';
 import { portal } from '@tanstack/charts/tooltip/portal';
 import { scaleLinear } from '@tanstack/charts/scales/linear';
 import { scaleBand } from '@tanstack/charts/scales/band';
-import { configurations, eligible, recommendations, durationText, pareto, archiveSettings, archivePreset, tradeoff, qualityTargets } from './math.js';
+import { configurations, eligible, recommendations, durationText, pareto, archiveSettings, archivePreset, tradeoff, qualityTargets, sameSetting } from './math.js';
+import { esc as escape, qualityLabel, renderOptimization, searchTrace } from './optimization.js';
 import { evidenceTrials, renderStills } from './stills.js';
 import { pairedPlayback, safeAssetPath } from './playback.js';
 
 const $ = id => document.getElementById(id);
 const result = JSON.parse($('data').textContent);
-const escape = text => String(text).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const number = value => Number.isFinite(value) ? value.toFixed(2) : 'Unavailable';
 const footageLength = minutes => {
   const seconds = Math.round(minutes * 600) / 10;
@@ -21,7 +21,6 @@ const category = name => $('color-mode').value === 'hardware' ? hardware(name) :
 const seriesColor = category => getComputedStyle(document.documentElement).getPropertyValue(`--series-${category.toLowerCase().replace('.', '')}`).trim();
 const color = name => seriesColor(category(name));
 const codecColor = name => seriesColor(codec(name));
-const qualityLabel = row => `${row.encoder.endsWith('_nvenc') ? 'CQ' : row.encoder === 'librav1e' || /_(amf|vaapi)$/.test(row.encoder) ? 'QP' : row.encoder.endsWith('_qsv') ? 'ICQ' : row.encoder.endsWith('_videotoolbox') ? 'q:v' : 'CRF'} ${row.quality}${row.effort ? ` · ${row.effort}` : ''}`;
 const qualityName = row => qualityLabel(row).replace(/^CRF /, 'constant rate factor ').replace(/^CQ /, 'constant quality ').replace(/^QP /, 'quantizer ').replace(/^ICQ /, 'intelligent constant quality ').replace(/^q:v /, 'quality setting ');
 const variant = row => result.config.variants?.find(variant => variant.id === row.variant);
 const label = row => `${codec(row.encoder)} · ${qualityLabel(row)}${result.config.variants?.length > 1 ? ` · ${variant(row)?.label ?? row.variant}` : ''}`;
@@ -32,7 +31,7 @@ let selectedId = null, pinnedId = null, inspectedTrialId = null;
 let showStill = () => false;
 
 $('status').textContent = result.status.replaceAll('_', ' ');
-const defaultTarget = result.config.strategy === 'fixed' ? 0 : result.preset_pack?.quality_floor ?? result.config.quality_floor ?? result.config.target_vmaf ?? Math.max(...qualityTargets(result));
+const defaultTarget = result.optimization?.quality_floor ?? (result.config.strategy === 'fixed' ? 0 : result.preset_pack?.quality_floor ?? result.config.quality_floor ?? result.config.target_vmaf ?? Math.max(...qualityTargets(result)));
 $('target').value = defaultTarget;
 for (const sample of result.samples.filter(sample => (sample.stage ?? 'tuning') === 'tuning')) $('sample').add(new Option(sample.label, sample.id));
 if (result.config.strategy === 'fixed' && result.samples.some(s => s.id === 'sample-1')) $('sample').value = 'sample-1';
@@ -77,6 +76,7 @@ function checkText(row, state) {
   if (state.lowTarget !== null && (!Number.isFinite(row.vmaf_p5) || row.vmaf_p5 < state.lowTarget)) return 'Weakest 5% is below minimum score';
   if (state.lowTarget !== null && row.validation_vmaf !== null && (!Number.isFinite(row.validation_vmaf_p5) || row.validation_vmaf_p5 < state.lowTarget)) return 'Fresh footage weakest 5% is below minimum score';
   if (state.maxMinutes !== null && row.minutes > state.maxMinutes) return 'Over projected time limit';
+  if (['failed','incomplete'].includes(row.evidence_status)) return `Required checks ${row.evidence_status}`;
   return `Passes active checks · ${row.evidence_status} · fresh ${row.validation_coverage}/${row.validation_expected}`;
 }
 function choices(rows) {
@@ -182,8 +182,39 @@ function renderComparison(selected, baseline) {
   }
 }
 
+function showOptimization(state) {
+  const analysis = result.optimization;
+  if (!analysis) return;
+  const root = $('optimization');
+  $('opt-section').hidden = false;
+  const scoped = state.target === analysis.quality_floor && state.lowTarget === null && state.maxMinutes === null &&
+    (!$('sample').value || result.config.samples.length === 1) && !hiddenEncoders.size;
+  root.hidden = !scoped || !state.rows.length;
+  $('opt-scope').textContent = !state.rows.length ? 'No measurements in this view.' : !scoped
+    ? `This analysis covers all tuning sections and encoders at VMAF ${analysis.quality_floor}, without extra filters. Reset exploration to see it.`
+    : 'Sample measurements stay fixed when you change the projected footage length. Inspect a choice to select it and compare its alternative.';
+  if (root.hidden || root.childElementCount) return;
+  renderOptimization(root, analysis, result.config, 'Inspect personal choice', ({personal, alternative}) => {
+    const {rows} = current();
+    const match = point => point && rows.find(r => sameSetting(r, point) && r.complete &&
+      (r.evidence_status === point.evidence_status || (r.evidence_status === 'provisional' && point.evidence_status === 'measured starting point')));
+    const pick = match(personal);
+    if (!pick) {
+      $('opt-scope').textContent = 'The active measurements do not match this choice. Check the saved report and filters.';
+      return;
+    }
+    $('sample').value = '';
+    pinnedId = match(alternative)?.id ?? null;
+    select(pick.id);
+    $('selected-title').tabIndex = -1;
+    $('selected-title').focus();
+  });
+}
+$('search-trace').innerHTML = searchTrace(result);
+
 function render() {
   const state = current(), {rows, minutes, target} = state;
+  showOptimization(state);
   const {smallest, fastest, highest} = choices(state.recommended);
   if (!rows.some(row => row.id === selectedId)) selectedId = (smallest ?? rows[0])?.id ?? null;
   const selected = rows.find(row => row.id === selectedId), baseline = rows.find(row => row.id === pinnedId);
@@ -229,7 +260,7 @@ function render() {
   $('selection').style.setProperty('--codec-color', codecColor(selected.encoder));
   $('comparison').style.setProperty('--comparison-color', codecColor(baseline?.encoder ?? selected.encoder));
   const reviewCount = selected.trials.filter(trial => reviewed.has(trial.id)).length;
-  const timingCounts = selected.trials.map(trial => trial.timings.length);
+  const timingCounts = selected.trials.map(trial => trial.timings?.length ?? 1);
   const minRuns = Math.min(...timingCounts), maxRuns = Math.max(...timingCounts);
   $('selection-status').textContent = `${evidenceText(selected)}. ${checkText(selected, state).split(' · ')[0]}. ${reviewCount}/${selected.expected} samples marked visually reviewed.${hiddenEncoders.has(selected.encoder) ? ' Selected encoder is hidden in the charts.' : ''}`;
   $('metrics').innerHTML = [
@@ -252,8 +283,8 @@ function sampleBars(trial, name, target, selected) {
   return `<div class="quality-track" aria-hidden="true"><span class="quality-bar" style="width:${clamp(trial.vmaf)}%;background:${selected ? 'var(--accent)' : 'var(--blue)'}"></span>${Number.isFinite(trial.vmaf_p5) ? `<span class="quality-p5" style="left:${clamp(trial.vmaf_p5)}%"></span>` : ''}<span class="quality-target" style="left:${target}%"></span></div><div class="quality-caption">${escape(name)}: mean ${number(trial.vmaf)} · low 5% ${number(trial.vmaf_p5)}</div>`;
 }
 function renderEvidence(selected, baseline, state) {
-  const allSelected = configurations(result, state.minutes).find(row => row.id === selected.id);
-  const allBaseline = configurations(result, state.minutes).find(row => row.id === baseline?.id);
+  const allSelected = configurations(result, state.minutes, '', state.target).find(row => row.id === selected.id);
+  const allBaseline = configurations(result, state.minutes, '', state.target).find(row => row.id === baseline?.id);
   $('sample-evidence').innerHTML = result.samples.filter(sample => (sample.stage ?? 'tuning') === 'tuning').map(sample => {
     const trial = allSelected.trials.find(row => row.sample === sample.id), pinned = allBaseline?.trials.find(row => row.sample === sample.id);
     const passes = trial && eligible([trial], state.target, state.lowTarget).length;

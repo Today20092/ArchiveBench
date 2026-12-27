@@ -476,6 +476,14 @@ def test_single_goal_uses_library_settings_and_explicit_limits(live_server, monk
 
     for invalid in (
         {"purpose": "other"},
+        {"search": "bayesian"},
+        {"goal": "", "search": "bayesian"},
+        {"goal": "smallest", "min_improvement_pct": 3},
+        {"goal": "smallest", "search": "unknown"},
+        *(
+            {"goal": "fastest", "search": "bayesian", "min_improvement_pct": value}
+            for value in (-1, 101, True, "2", None)
+        ),
         {"preset_id": ""},
         {"preset_id": preset["path"]},
         {"quality_floor": 92.1},
@@ -488,6 +496,7 @@ def test_single_goal_uses_library_settings_and_explicit_limits(live_server, monk
     state.bench_thread.join(10)
     cfg = seen.pop()
     assert cfg["goal"] == "check" and cfg["purpose"] == "edit"
+    assert "search" not in cfg and "min_improvement_pct" not in cfg
     assert cfg["scoring"] == "vmaf" and cfg["depth"] == "thorough"
     assert cfg["encoders"] == [preset["encoder"]] and cfg["efforts"] == [preset["effort"]]
     assert cfg["seed_quality"] == preset["quality"]
@@ -495,9 +504,12 @@ def test_single_goal_uses_library_settings_and_explicit_limits(live_server, monk
     assert cfg["predict_targets"] == [92.5]
     assert cfg["budget_minutes"] == 8 and cfg["max_gib_hour"] == 4.5
     for goal in ("smallest", "fastest"):
+        threshold = {"min_improvement_pct": 1.25} if goal == "smallest" else {}
         assert (
             start(
                 goal=goal,
+                search="bayesian",
+                **threshold,
                 purpose="",
                 preset_id="",
                 variants=[
@@ -514,7 +526,161 @@ def test_single_goal_uses_library_settings_and_explicit_limits(live_server, monk
         )
         state.bench_thread.join(10)
         cfg = seen.pop()
+        assert cfg["search"] == "bayesian"
+        assert cfg["min_improvement_pct"] == threshold.get("min_improvement_pct", 0)
         assert cfg["goal"] == goal and "purpose" not in cfg and "seed_quality" not in cfg
+
+
+def test_optimization_active_run_profiles_and_exact_preset(live_server, monkeypatch):
+    from archivebench.report import public_result
+
+    base, state, root = live_server
+    monkeypatch.setenv("LOCALAPPDATA", str(root))
+    state.active_run_dir = root
+    state.active_run_id = state.register_run(root)
+    path = root / "results.json"
+    variant = {"id": "source", "label": "Match", "pixel_format": "source", "resolution": "original"}
+    sample = {"path": "C:/private/clip.mkv", "start": 0, "seconds": 1}
+    key = {"variant": "source", "encoder": "libx264", "quality": 21, "effort": "compact"}
+    trial = {
+        **key,
+        "sample": "sample-1",
+        "vmaf": 96,
+        "bytes": 1000,
+        "encode_seconds": 1,
+        "pixel_format": "yuv420p",
+    }
+    result: dict = {
+        "identity": "test",
+        "status": "completed",
+        "config": {
+            "strategy": "progressive",
+            "variants": [variant],
+            "samples": [sample],
+            "validation_samples": [{**sample, "start": 2}],
+        },
+        "samples": [
+            {"id": "sample-1", "seconds": 1, "source_id": "one"},
+            {"id": "validation-1", "seconds": 1, "stage": "validation", "start": 2},
+        ],
+        "validation_required": 1,
+        "trials": [],
+        "skipped": [],
+        "optimization": {"private": "stale"},
+    }
+
+    def request(**body):
+        return _req(
+            f"{base}/api/bench/optimize",
+            method="POST",
+            body={"run_id": state.active_run_id, "preferences": {}} | body,
+            token=state.csrf_token,
+        )
+
+    def choices(analysis, domain="exploration"):
+        return analysis["variants"]["source"][domain]["choices"]
+
+    path.write_text(json.dumps(result))
+    assert choices(request()[1]["analysis"])["personal"] is None
+    for bad in (
+        {"run_id": "wrong"},
+        {"run_dir": str(root)},
+        {"preferences": {"extra": 0}},
+        {"preferences": {"tolerance": None}},
+        {"action": "save", "purpose": "wrong"},
+        {"action": "unknown"},
+    ):
+        assert request(**bad)[0] == 400
+    state.bench_running = True
+    assert request()[0] == 400
+    state.bench_running = False
+    result["trials"] = [trial]
+    path.write_text(json.dumps(result))
+    status, data = request(
+        action="save", purpose="edit", preferences={"priority": "time", "quality_floor": 95}
+    )
+    assert status == 200
+    status, loaded = _req(
+        f"{base}/api/bench/optimize",
+        method="POST",
+        body={"run_id": state.active_run_id, "action": "load", "purpose": "edit"},
+        token=state.csrf_token,
+    )
+    assert status == 200 and loaded == data
+    analysis = loaded["analysis"]
+    point = choices(analysis)["personal"]
+    assert point["evidence_status"] == "provisional"
+    assert choices(analysis, "validated")["personal"] is None
+    body = {
+        "action": "save-preset",
+        "domain": "exploration",
+        "personal": point,
+        "preferences": analysis["preferences"],
+        "quality_floor": 95,
+        "identity": "test",
+    }
+    for bad in (
+        {"quality_floor": 92},
+        {"domain": "validated"},
+        {"identity": "other"},
+        {"personal": {**point, "effort": "fast"}},
+        {"personal": {**point, "evidence_status": "validated"}},
+    ):
+        assert request(**(body | bad))[0] == 400
+    status, saved = request(**body)
+    assert status == 200
+    preset = saved["library"]["user"][0]["preset"]
+    assert all(preset["settings"][k] == v for k, v in key.items())
+    assert (
+        not preset["settings"]["validated"] and preset["evidence"]["visual_status"] == "unreviewed"
+    )
+    assert json.loads(path.read_text()) == result
+    result["config"] = {**result["config"], "goal": "fastest", "quality_floor": 93}
+    result["discovery"] = {"winner": key, "status": "validated"}
+    result["preset_pack"] = {"quality_floor": 80}
+    result["validation_shortlist"] = [key]
+    result["trials"].append({**trial, "sample": "validation-1", "stage": "validation", "vmaf": 94})
+    path.write_text(json.dumps(result))
+    assert request(**body)[0] == 400
+    assert choices(request(preferences=analysis["preferences"])[1]["analysis"])["personal"] is None
+    public = public_result(result)
+    assert public["optimization"]["preferences"]["priority"] == "balanced"
+    assert "private" not in json.dumps(public)
+    confirmed = choices(public["optimization"], "validated")["personal"]
+    assert confirmed["validation_vmaf"] == 94
+    assert (
+        request(
+            action="save-preset",
+            domain="validated",
+            personal=confirmed,
+            quality_floor=93,
+            identity="test",
+        )[0]
+        == 200
+    )
+    result["trials"].pop()
+    path.write_text(json.dumps(result))
+    assert (
+        request(
+            action="save-preset",
+            domain="validated",
+            personal=confirmed,
+            quality_floor=93,
+            identity="test",
+        )[0]
+        == 400
+    )
+    assert choices(public_result(result)["optimization"])["personal"] is None
+    result["trials"].append({**trial, "sample": "validation-1", "stage": "validation", "vmaf": 91})
+    path.write_text(json.dumps(result))
+    assert choices(public_result(result)["optimization"])["personal"] is None
+    status, reply = _req(
+        f"{base}/api/presets/save-pack",
+        method="POST",
+        body={"run_id": state.active_run_id},
+        token=state.csrf_token,
+    )
+    assert status == 400 and "fresh checks" in reply["error"]
 
 
 def test_single_goal_cannot_upgrade_to_pack(live_server):

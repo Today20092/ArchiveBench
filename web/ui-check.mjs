@@ -31,7 +31,7 @@ try {
     {
       stdio: ['ignore', 'pipe', 'pipe'],
       // Keep the calibration step from overwriting the developer's own eye profile.
-      env: { ...process.env, ARCHIVEBENCH_PROFILE_PATH: join(scratch, 'eye-profile.json') },
+      env: { ...process.env, LOCALAPPDATA: scratch, ARCHIVEBENCH_PROFILE_PATH: join(scratch, 'eye-profile.json') },
     },
   );
 
@@ -102,7 +102,13 @@ try {
   assert.equal(await page.inputValue('#bench-budget'), '45');
   assert.equal(await page.inputValue('#goal-purpose'), '');
   assert.equal(await page.isVisible('#depth-grid'), false);
+  assert.equal(await page.isVisible('#goal-search'),false);
+  await page.selectOption('#bench-goal','smallest');
+  await page.check('#goal-bayesian');
+  assert.equal(await page.inputValue('#goal-gain'),'0');
+  await page.fill('#goal-gain','3.5');
   await page.selectOption('#bench-goal', '');
+  assert.equal(await page.isVisible('#goal-search'),false);
   assert.equal(await page.inputValue('#bench-budget'), '3');
   assert.equal(await page.isVisible('#depth-grid'), true);
 
@@ -150,7 +156,9 @@ try {
     if ((await cb.isChecked()) !== shouldCheck) await cb.setChecked(shouldCheck);
   }
 
+  const ordinary = page.waitForRequest('**/api/bench/start');
   await page.click('#bench-start-btn');
+  assert.equal((await ordinary).postDataJSON().search,undefined);
   await page.waitForSelector('#pack-grid .pack-card', { timeout: 60000 });
   await page.waitForSelector('#live-time-chart svg', { timeout: 15000 });
   await page.waitForSelector('#live-quality-chart svg', { timeout: 15000 });
@@ -179,6 +187,61 @@ try {
   await page.waitForFunction(() => document.querySelector('#bench-results-meta').textContent.includes('quick depth') &&
     !document.querySelector('#bench-start-btn').disabled, null, { timeout: 60000 });
   assert.match(await page.locator('#bench-results-meta').innerText(), /7 min budget/);
+
+  // Personal preferences use this run only. Saving them never changes the pack.
+  await page.waitForSelector('#optimization');
+  await page.locator('#opt-controls > summary').press('Enter');
+  const floor = page.locator('#opt-form [name=quality_floor]');
+  await floor.fill('75');
+  await page.selectOption('#opt-form [name=priority]', 'storage');
+  await page.selectOption('#opt-purpose','edit');
+  await page.click('#opt-save');
+  await page.waitForFunction(() => document.querySelector('#opt-status').textContent.includes('Saved edit'));
+  await page.locator('#optimization [data-choice="exploration"]').first().press('Enter');
+  await page.waitForFunction(() => document.querySelector('#opt-status').textContent.includes('preset library'));
+  assert.equal(await page.locator('#pack-grid input[type=checkbox]').count() > 0,true);
+  const timeLimit = page.locator('#opt-form [name=max_hours_per_hour]');
+  await timeLimit.fill('0.000001');
+  await page.waitForSelector('#optimization:visible');
+  assert.match(await page.innerText('#optimization'), /No setting meets the encoding time limit/);
+  assert.equal(await page.locator('#optimization [data-choice]').count(),0);
+  await page.click('#opt-load');
+  await page.waitForSelector('#optimization [data-choice]');
+  assert.equal(await timeLimit.inputValue(),'');
+  assert.equal(await floor.inputValue(),'75');
+  const held = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  await page.route('**/api/bench/optimize', async route => {
+    const response = await route.fetch();
+    started.resolve();
+    await held.promise;
+    await route.fulfill({response});
+  }, {times:1});
+  await floor.fill('76');
+  await started.promise;
+  await floor.fill('0');
+  const stale = page.waitForResponse('**/api/bench/optimize');
+  held.resolve();
+  await (await stale).finished();
+  assert.equal(await page.isVisible('#optimization'),false);
+  assert.match(await page.innerText('#opt-status'), /positive number/);
+  await page.route('**/api/bench/optimize', route => route.fulfill({body:'invalid'}), {times:1});
+  await floor.fill('75');
+  await page.waitForSelector('#opt-retry');
+  assert.equal(await page.isVisible('#optimization'),false);
+  await page.click('#opt-retry');
+  await page.waitForSelector('#optimization [data-choice]');
+  await page.setViewportSize({width:320,height:850});
+  await page.locator('#optimization summary').first().press('Space');
+  assert.match(await page.innerText('#optimization'),/Quality vs. encoding time/);
+  assert.equal(await page.locator('#opt-section').evaluate(el => el.scrollWidth <= el.clientWidth + 1),true);
+  if (shotDir) {
+    await page.locator('#optimization').evaluate(el => el.scrollIntoView({block:'start'}));
+    await page.evaluate(() => window.scrollBy(0,-112));
+    await shot('optimization.png');
+  }
+  await page.setViewportSize({width:1440,height:960});
+  await page.locator('#opt-controls > summary').press('Enter');
 
   // TanStack Table: the filter narrows the trials and a heading click sorts them.
   const trialRows = page.locator('#bench-trials-body tr');
@@ -338,7 +401,23 @@ try {
     await page.screenshot({ path: join(shotDir, 'mobile-dark-results.png'), fullPage: false });
   }
 
+  await page.selectOption('#bench-goal','fastest');
+  await page.check('#goal-bayesian');
+  await page.fill('#goal-gain','3.5');
+  await page.route('**/api/bench/start', route => route.fulfill({json:{run_id:'pending',run_dir:'synthetic'}}));
+  const bayesian = page.waitForRequest('**/api/bench/start');
+  await page.click('#bench-start-btn');
+  const settings = (await bayesian).postDataJSON();
+  assert.equal(settings.search,'bayesian');
+  assert.equal(settings.min_improvement_pct,3.5);
+  assert.equal(await page.isVisible('#optimization'),false);
   // Reopen a check that tried an alternative without a qualified winner.
+  await page.route('**/api/bench/optimize', route => route.fulfill({json:{
+    analysis:{quality_floor:93,frozen:true,preferences:{priority:'balanced',tolerance:0.5},
+      uncertainty:{},variants:{source:Object.fromEntries(['exploration','validated'].map(key=>[key,{
+        choices:{reason:'Fresh checks failed'},time:{frontier:[]},storage:{frontier:[]},
+      }]))}},
+  }}));
   await page.route('**/api/state', async route => {
     const response = await route.fetch();
     const data = await response.json();
@@ -363,6 +442,9 @@ try {
   assert.match(resultText, /Saved preset[\s\S]*Q24[\s\S]*Below floor on Night <scene>[\s\S]*Alternative[\s\S]*Q23/);
   assert.match(resultText, /First score 2.0s/);
   assert.equal(await page.isDisabled('#save-pack-btn'), true);
+  await page.waitForSelector('#optimization');
+  assert.equal(await page.locator('#optimization [data-choice]').count(),0);
+  assert.match(await page.innerText('#optimization'),/No validated recommendation/);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
 
   assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`);
