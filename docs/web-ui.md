@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md) · [Windows Send to](windows-send-to.md) · [Archive jobs](archiving.md) · [Editor acceptance](editor-acceptance.md)
 
-`archivebench ui` (or `archivebench-ui`) opens the single local browser workspace that replaces the retired Textual terminal UI. It runs on Python's standard library HTTP/SSE server with zero extra Python runtime dependencies, strict Content Security Policy (`script-src 'self'`), per-session CSRF protection, and no external network requests.
+`archivebench ui` (or `archivebench-ui`) opens the single local browser workspace that replaces the retired Textual terminal UI. It runs on Python's standard library HTTP/SSE server without a web framework, strict Content Security Policy (`script-src 'self'`), per-session CSRF protection, and no external network requests.
 
 ## Launch
 

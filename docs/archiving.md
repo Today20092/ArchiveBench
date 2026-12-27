@@ -103,6 +103,15 @@ Run `archivebench --json job inspect project-job.json --files`. Use `summary.pro
 - **During encoding.** Allow room for originals and outputs together. Compare scratch and available bytes. Scratch uses source sizes and can underestimate peak use. Historical video rates project video size and encode time. The plan adds retained audio, subtitles, attachments and camera data using available rates, AAC targets or attachment sizes. Container overhead is extra. Missing rates or verification timings mean unknown, never zero.
 - **After cleanup.** Potential savings assume outputs below the minimum saving will be discarded. Hard links can make savings uncertain. Only completed deletions contribute to `actual_reclaimed_bytes`. A smaller verified copy still takes extra space while you keep both files.
 
+## How files are hashed
+
+`archive-manifest.json` keeps a hash of each original and each archived file. New hashes use BLAKE3 and are written as `blake3:` followed by 64 hex digits. A hash without a name is SHA-256, from an archive made before BLAKE3.
+
+- **Existing archives** keep their SHA-256 hashes. Resume, acceptance, cleanup and recovery check each file with the algorithm that its record names, and never change a recorded hash. Approvals and cleanup previews stay valid. One manifest can hold both.
+- **An unknown algorithm, or a missing or damaged hash,** stops the command before it changes a file. For an unknown algorithm, use the ArchiveBench version that made the archive, or a newer one.
+- **An older ArchiveBench** cannot check a BLAKE3 archive. It reports the files as changed, or the recovery inventory as unsupported, and deletes nothing. Your files are not damaged; update ArchiveBench. Do not import such an archive into the evidence index with the older version, because it cannot remember those hashes when you forget the client.
+- To check a file without ArchiveBench, run the `b3sum` tool from the [BLAKE3 project](https://github.com/BLAKE3-team/BLAKE3). Windows, macOS and Linux have no built-in BLAKE3 command.
+
 ## Check a moved archive
 
 Before moving a saved job's archive, export from its original output folder with the job manifest intact. Choose a **new** bundle folder outside the archive and originals. This example also copies two files you select. Omit both `--assets-from` and all `--asset` options to export only the inventory and relink guide.
@@ -120,9 +129,9 @@ Use forward slashes for paths relative to the asset root. Export verifies each s
 archivebench recovery check "E:\Recovery\Shoot-A" "E:\Archived\Shoot-A"
 ```
 
-Read the JSON even when the command exits with code 1. Export and check report `ok: false` for missing or changed files or no matching archived output. Restore affected items from a trusted copy and recheck. A duplicate means two files in a group have the same content. Keep both paths if the project uses them.
+Read the JSON even when the command exits with code 1. Export and check report `ok: false` for missing or changed files or no matching archived output. Restore affected items from a trusted copy and recheck. A duplicate means two files in a group have the same content; files hashed with different algorithms are not compared. Keep both paths if the project uses them.
 
-Even when `ok` is true, inspect `complete`, `originals_needed` and the file statuses. The check compares SHA-256 hashes for listed outputs and companions only. A partial archive can pass these checks. The result reports `complete` only when the selection is known and every listed source has a matching archived output. Keep originals for skipped, failed, pending or unarchived items. History searches immediate subfolders and shows settings, size differences and checks **at export**. A new check leaves that snapshot unchanged.
+Even when `ok` is true, inspect `complete`, `originals_needed` and the file statuses. The check compares the [recorded hashes](#how-files-are-hashed) of listed outputs and companions only. A partial archive can pass these checks. The result reports `complete` only when the selection is known and every listed source has a matching archived output. Keep originals for skipped, failed, pending or unarchived items. History searches immediate subfolders and shows settings, size differences and checks **at export**. A new check leaves that snapshot unchanged.
 
 Use [a copy of the editing project](editor-acceptance.md#relink-a-project-copy) for relinking. The bundle carries no replacement acceptance or deletion approval.
 
