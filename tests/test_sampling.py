@@ -1,9 +1,13 @@
 import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from subprocess import CompletedProcess
 
-from archivebench import progressive
+import pytest
+
+from archivebench import progressive, sampling
 from archivebench.cli import main
 from archivebench.progressive import suggest_scenes
 from archivebench.validation import validation_sections
@@ -70,11 +74,14 @@ def test_short_clip_never_overlaps(tmp_path, monkeypatch):
 def test_sparse_images_find_typical_and_demanding_intervals(tmp_path, monkeypatch):
     _folder(tmp_path, monkeypatch, {"clip.mp4": ("24/1", "yuv420p")})
     starts = []
+    grain_frames = []
 
     def frames(args, **kwargs):
         start = float(args[args.index("-ss") + 1])
+        if args[args.index("-frames:v") + 1] == "1":  # the full-size grain frame
+            grain_frames.append(start)
+            return CompletedProcess(args, 0, b"")
         starts.append(start)
-        assert args[args.index("-frames:v") + 1] == "2"
         image = bytes([100]) * 64 * 36
         if start == 6:
             return CompletedProcess(args, 0, bytes([0, 100]) * (64 * 18) + image)
@@ -136,7 +143,8 @@ def test_the_darkest_window_joins_the_current_picks(tmp_path, monkeypatch):
     assert added["reason"] == "Darkest of 6 windows looked at"
     found = {"scene": "scene-4", "reason": added["reason"], "clips_not_measured": 0}
     assert all(s["darkest"] == found for s in scenes)
-    assert scenes == suggest_scenes([tmp_path], count=3, sample_seconds=5)
+    again = suggest_scenes([tmp_path], count=3, sample_seconds=5)
+    assert [{**s, "scan": None} for s in scenes] == [{**s, "scan": None} for s in again]
 
 
 def test_a_current_pick_that_is_as_dark_is_not_repeated(tmp_path, monkeypatch):
@@ -240,3 +248,75 @@ def test_bench_names_its_sections_and_a_rerun_keeps_the_saved_ones(tmp_path, mon
     main()
     assert plans[1]["samples"] == saved["samples"]
     assert "for each setting: 3 (15 s" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_grain_finds_the_section_the_thumbnails_miss(tmp_path):
+    """Grain averages away at 64x36, so only the full-size frame sees it."""
+    clip = tmp_path / "clip.mkv"
+    # Six two-second parts: busy at 4 s, dim at 8 s, fine grain at 6 s.
+    graph = (
+        "testsrc2=s=640x360:r=5:d=1,trim=end_frame=1,loop=loop=-1:size=1,setpts=N/5/TB,"
+        "trim=duration=12,"
+        "scroll=h=0.2:enable='between(t,4,5.9)',"
+        "noise=alls=14:allf=t+u:all_seed=1:enable='between(t,6,7.9)',"
+        "lutyuv=y=val*0.4:enable='between(t,8,9.9)',format=yuv420p"
+    )
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", graph, "-c:v", "libx264", "-qp", "0", clip],
+        check=True,
+    )
+    scenes = suggest_scenes([clip], count=3, sample_seconds=2)
+    assert 6 not in [s["start"] for s in scenes if s["role"] != "grainiest"]
+    [grainy] = [s for s in scenes if s["role"] == "grainiest"]
+    assert grainy["start"] == 6 and grainy["grainiest"]["scene"] == grainy["id"]
+    fresh = validation_sections(scenes, {str(clip.resolve()): 12})[0]
+    assert "unavailable" in fresh or all(
+        fresh["start"] >= s["start"] + 2 or fresh["start"] + fresh["seconds"] <= s["start"]
+        for s in scenes
+    )
+
+
+def test_the_scan_stops_at_its_limit_and_names_what_it_left_out(tmp_path, monkeypatch):
+    _folder(tmp_path, monkeypatch, {"clip.mp4": ("24/1", "yuv420p")}, duration=60)
+    monkeypatch.setattr(sampling, "SCAN_LIMIT_SECONDS", -1)
+    monkeypatch.setattr(progressive.core, "run", lambda *a, **kw: "")
+    scenes = suggest_scenes([tmp_path], count=3, sample_seconds=5)
+    scan = scenes[0]["scan"]
+    assert [w["start"] for w in scan["not_looked_at"]] == [0, 11, 22, 33, 44, 55]
+    assert {w["signal"] for w in scan["not_looked_at"]} == {"images"}
+    assert all(s["selection_method"] == "spacing" for s in scenes)
+    assert scan["seconds"] >= 0
+
+
+def test_the_scan_names_what_no_section_covers(tmp_path, monkeypatch):
+    modes = {"a.mp4": ("24/1", "yuv420p"), "b.mp4": ("24/1", "yuv420p")}
+    _folder(tmp_path, monkeypatch, modes, duration=20)
+    _observed(monkeypatch, {name: {} for name in modes})
+    [scene] = suggest_scenes([tmp_path], count=1, sample_seconds=5)
+    [part] = scene["scan"]["uncovered"]
+    assert part["gaps"] == [[5, 20]] and part["uncovered_seconds"] == 15
+    missed = scene["scan"]["files_without_a_section"]
+    assert missed["count"] == 1 and Path(missed["first"][0]).name == "b.mp4"
+    assert "one section" in scene["grainiest"]["reason"]
+
+
+def test_outliers_say_why_and_stay_within_a_recording_mode():
+    def window(path, start, group, brightness, detail=10):
+        values = {"brightness": brightness, "detail": detail, "motion": 1, "shadow_variation": 0}
+        return {
+            "path": path,
+            "start": start,
+            "group": group,
+            "selection_method": "images",
+            "observations": values,
+        }
+
+    same = [window("a", s, "log", 100) for s in range(3)]
+    dark = window("b", 0, "log", 20)
+    other_mode = window("c", 0, "standard", 220)
+    [section] = sampling.outliers([*same, dark, other_mode])
+    assert (section["path"], section["start"]) == ("b", 0)
+    assert section["reasons"] == ["brightness 20, below the group's middle of 100"]
+    files = [window(name, 0, "log", 100) for name in "ad"] + [dark]
+    assert sampling.outliers(files)[0] == {**section, "start": None}

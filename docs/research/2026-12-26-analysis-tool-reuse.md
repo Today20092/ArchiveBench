@@ -162,6 +162,28 @@ Follow-up for #74, run 2026-12-27 with `uv run tests/measure_analysis_tools.py p
 - **Scan time** on a 140 s 720p reel with both added: 2.01 s (1.88–2.06) against 1.58 s (1.57–1.64), five alternating rounds. The extra is two thumbnails, so one should cost about half; that was not timed on an idle machine.
 - The 10 s layout was added after the 5 s result, because most 5 s windows straddled two clips.
 
+### Adding the grainiest section
+
+Follow-up for #74, run 2026-12-27. The 14 clips above plus five generated ones (two noisy stills or pans, dim noise, strong flicker and two pictures alternating every 6 frames), 5 s each, were joined in 24 orders, each clip played once or twice. Today's picks are the three usual ones plus darkest. A reel's preset and the weak sections are defined as in the test above, but encoded in 8-bit x264 `medium`. Each candidate added the window with its highest value, among the sampler's six, over the middle 640x360 of the frame.
+
+| Added signal | 5 s: sections added, weak ones lifted | 10 s: added, lifted |
+| --- | ---: | ---: |
+| **Median-filter residual, one frame (chosen; shipped rule below)** | 7, 7 of 71 | 10, 10 of 67 |
+| Median-filter residual, 25 frames | 8, 7 | 10, 10 |
+| Temporal denoise residual (`hqdn3d`), 25 frames | 8, 4 | 6, 3 |
+| Flicker (`signalstats` brightness second difference) | 10, 4 | 9, 7 |
+| Cuts (`scdet` score 10 or more) | 5, 2 | 6, 0 |
+| Frozen (share of frames with `YDIF` under 0.05) | 11, 1 | 15, 0 |
+| Bit-plane noise (`bitplanenoise`, first test with 12 orders) | 1 and 2, 0 | |
+| Grain then flicker | 16, 9 | 16, 10 |
+| Grain then cuts | 12, 7 | 16, 10 |
+| Grain then frozen | 16, 8 | 22, 10 |
+
+- **Shipped rule:** skip when a pick is within 1% of the highest value. It added 5 sections for 7 lifted (5 s) and 8 for 10 (10 s). The 5% margin that `darkest` uses added 3 and 4 and lifted only 0 and 5.
+- **Only the grain proxy was added.** Flicker's and frozen's extra lifts over it (2 and 1 in one layout, none in the other) cost 6 to 12 more encoded sections; cuts added nothing.
+- The strong-flicker clip itself scored VMAF 98 or more at every quality, so flicker was never the hard part here. Flicker lifted only noisy and fast-changing sections.
+- **The clips favour grain:** five of the 19 are noisy. Real footage is untested, and most weak sections are still missed.
+
 ### Added loss in matched pairs
 
 Same clips, output against its source, middle of the clip (3–7 s). `cambi_full_reference` is the added banding.

@@ -614,10 +614,14 @@ def suggest_scenes(
 ) -> list[dict[str, Any]]:
     """Cover different recording modes first, then additional sources and intervals.
 
-    From two scenes up, the darkest observed window joins the `count` picks.
+    From two scenes up, the darkest and the grainiest observed windows join the `count`
+    picks. Every scene carries the same `scan` report: cost, outliers and what was missed.
     """
+    from . import sampling
     from .sampling import MAX_SCENES, add_darkest, observe, rank_windows, source_groups
 
+    started = time.monotonic()
+    not_looked_at: list[dict[str, Any]] = []
     sources = _expand_sources(paths)
     count = max(1, min(MAX_SCENES, int(count)))
     sample_seconds = max(0.5, min(60.0, float(sample_seconds)))
@@ -648,6 +652,12 @@ def suggest_scenes(
         demanding_first = index % 2 == 1
         observations = {}
         for start in starts:
+            if time.monotonic() - started > sampling.SCAN_LIMIT_SECONDS:
+                not_looked_at += [
+                    {"path": clip["path"], "start": s, "signal": "images"}
+                    for s in starts[len(observations) :]
+                ]
+                break
             metrics = observe(ffmpeg, path, start)
             if metrics is None:
                 break
@@ -660,8 +670,19 @@ def suggest_scenes(
         choices.append([{**clip, "seconds": seconds, **pick} for pick in ranked])
 
     picks = [ranked[i] for i in range(count) for ranked in choices if i < len(ranked)][:count]
-    darkest = add_darkest(picks, [w for ranked in choices for w in ranked], count)
-    return [
+    windows = [w for ranked in choices for w in ranked]
+    darkest = add_darkest(picks, windows, count)
+    grainiest, skipped = sampling.add_grainiest(picks, windows, count, ffmpeg, started)
+    sampled = {p["path"] for p in picks}
+    missed = [str(p) for p in sources if str(p) not in sampled]
+    scan = {
+        "limit_seconds": sampling.SCAN_LIMIT_SECONDS,
+        "not_looked_at": not_looked_at + skipped,
+        "outliers": sampling.outliers(windows),
+        "uncovered": sampling.uncovered(picks),
+        "files_without_a_section": {"count": len(missed), "first": missed[:20]},
+    }
+    scenes = [
         {
             **scene,
             "id": f"scene-{number}",
@@ -669,10 +690,14 @@ def suggest_scenes(
             "untested_sources": len(sources) - len(selected),
             "untested_groups": max(0, len(groups) - len(selected)),
             "darkest": darkest,
+            "grainiest": grainiest,
+            "scan": scan,
             "thumbnail": _thumbnail_data_url(ffmpeg, Path(scene["path"]), scene["start"]),
         }
         for number, scene in enumerate(picks, 1)
     ]
+    scan["seconds"] = round(time.monotonic() - started, 2)
+    return scenes
 
 
 def _config_key(trial: dict[str, Any]) -> tuple[str, str, str, int]:

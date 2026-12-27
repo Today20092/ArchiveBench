@@ -91,6 +91,8 @@ def test_job_explanation_matches_job_inspect(project, tmp_path, monkeypatch, cap
     full = archivebench(monkeypatch, capsys, "explain", "job", job, "--full-paths")
     assert HOSTILE in [row["path"] for row in full["eligibility"]]
     assert "eligibility[].path" in full["untrusted_fields"]
+    [sound] = [row for row in full["eligibility"] if row["path"] == HOSTILE]
+    assert "no video" in sound["problems"][0]
     assert full["authority"] == told["authority"]
     assert [r["eligibility"] for r in full["eligibility"]] == [
         r["eligibility"] for r in told["eligibility"]

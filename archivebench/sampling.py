@@ -3,6 +3,7 @@
 import math
 import statistics
 import subprocess
+import time
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,16 @@ from .budget import timeout
 from .validation import validation_sections
 
 MAX_SCENES = 6
+# A sixth of a Scout run's three minutes. Past it, no further window is opened.
+SCAN_LIMIT_SECONDS = 30.0
+# Smallest difference from the group's middle worth naming, in 8-bit luma steps.
+OUTLIER_SIGNALS = {
+    "brightness": ("brightness", 40),
+    "detail": ("detail", 6),
+    "motion": ("motion", 6),
+    "shadow_variation": ("shadow variation", 4),
+    "grain": ("grain or fine texture", 4),
+}
 
 
 def source_groups(sources: list[Path], ffprobe: str) -> dict[str, list[dict[str, Any]]]:
@@ -100,6 +111,42 @@ def observe(ffmpeg: str, path: Path, start: float) -> dict[str, float] | None:
     }
 
 
+def grain(ffmpeg: str, path: Path, start: float) -> float | None:
+    """What a 3x3 median removes from the middle of one full-size frame.
+
+    Grain, noise and very fine texture all raise it; it does not tell them apart.
+    """
+    try:
+        data = subprocess.run(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-nostdin",
+                "-ss",
+                str(start),
+                "-i",
+                str(path),
+                "-an",
+                "-frames:v",
+                "1",
+                "-vf",
+                "crop=min(iw\\,640):min(ih\\,360),format=gray,"
+                "split[a][b];[b]median=radius=1[m];[a][m]blend=all_mode=difference",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=timeout(5),
+        ).stdout
+    except OSError, subprocess.SubprocessError:
+        return None
+    return round(statistics.mean(data), 2) if data else None
+
+
 def rank_windows(
     windows: dict[float, dict[str, float]], demanding_first: bool
 ) -> list[dict[str, Any]]:
@@ -156,6 +203,37 @@ def rank_windows(
     return picks
 
 
+def _add_extreme(
+    picks: list[dict[str, Any]],
+    seen: list[dict[str, Any]],
+    count: int,
+    level,
+    role: str,
+    reason: str,
+    margin: float,
+) -> tuple[str | None, str]:
+    """Append the window with the highest `level`, unless a pick already stands for it."""
+    best = max(seen, key=level)
+    picked = {(p["path"], p["start"]): f"scene-{i}" for i, p in enumerate(picks, 1)}
+    near = max((w for w in seen if (w["path"], w["start"]) in picked), key=level, default=None)
+    same_clip = [p for p in picks if p["path"] == best["path"]]
+    [fresh] = validation_sections(
+        [*same_clip, best], {str(Path(best["path"]).resolve()): best["duration"]}
+    )
+    # Within `margin` of a section that is already there, another encode adds little.
+    if near and level(near) >= level(best) - margin * abs(level(best)):
+        return (
+            picked[near["path"], near["start"]],
+            f"{reason}, or within {margin:.0%} of it; already suggested",
+        )
+    if count == 1 or len(picks) >= MAX_SCENES:
+        return None, "Not added: the suggestions reached their limit"
+    if "unavailable" in fresh:
+        return None, "Not added: no room would remain for a separate fresh section"
+    picks.append({**best, "role": role, "reason": reason})
+    return f"scene-{len(picks)}", reason
+
+
 def add_darkest(
     picks: list[dict[str, Any]], windows: list[dict[str, Any]], count: int
 ) -> dict[str, Any]:
@@ -168,36 +246,142 @@ def add_darkest(
     images = [w for w in windows if w["selection_method"] == "images"]
     unmeasured = len({w["path"] for w in windows}) - len({w["path"] for w in images})
 
-    def brightness(window: dict[str, Any]) -> float:
-        return window["observations"]["brightness"]
+    def darkness(window: dict[str, Any]) -> float:
+        return -window["observations"]["brightness"]
 
     # A black frame holds no picture to judge.
-    seen = [w for w in images if brightness(w) >= 1]
+    seen = [w for w in images if -darkness(w) >= 1]
     scene = None
     if not images:
         reason = "Not measured: no usable images"
     elif not seen:
         reason = "Not measured: every window looked at is black"
     else:
-        best = min(seen, key=brightness)
-        picked = {(p["path"], p["start"]): f"scene-{i}" for i, p in enumerate(picks, 1)}
-        near = min(
-            (w for w in seen if (w["path"], w["start"]) in picked), key=brightness, default=None
+        scene, reason = _add_extreme(
+            picks,
+            seen,
+            count,
+            darkness,
+            "darkest",
+            f"Darkest of {len(seen)} windows looked at",
+            0.05,
         )
-        same_clip = [p for p in picks if p["path"] == best["path"]]
-        [fresh] = validation_sections(
-            [*same_clip, best], {str(Path(best["path"]).resolve()): best["duration"]}
-        )
-        reason = f"Darkest of {len(seen)} windows looked at"
-        # Within 5% of a section that is already there, another encode adds little.
-        if near and brightness(best) >= 0.95 * brightness(near):
-            scene = picked[near["path"], near["start"]]
-            reason += ", or within 5% of it; already suggested"
-        elif count == 1 or len(picks) >= MAX_SCENES:
-            reason = "Not added: the suggestions reached their limit"
-        elif "unavailable" in fresh:
-            reason = "Not added: no room would remain for a separate fresh section"
-        else:
-            picks.append({**best, "role": "darkest", "reason": reason})
-            scene = f"scene-{len(picks)}"
     return {"scene": scene, "reason": reason, "clips_not_measured": unmeasured}
+
+
+def add_grainiest(
+    picks: list[dict[str, Any]],
+    windows: list[dict[str, Any]],
+    count: int,
+    ffmpeg: str,
+    started: float,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Append the window with the most grain, and list the windows the time limit left out.
+
+    Motion and detail are read from 64x36 thumbnails, where grain averages away. Each
+    measured window keeps its value as `grain` for `outliers`.
+    """
+    images = [w for w in windows if w["selection_method"] == "images"]
+    skipped = []
+    if count > 1:
+        for window in images:
+            if time.monotonic() - started > SCAN_LIMIT_SECONDS:
+                skipped.append(
+                    {"path": window["path"], "start": window["start"], "signal": "grain"}
+                )
+                continue
+            value = grain(ffmpeg, Path(window["path"]), window["start"])
+            if value is not None:
+                window["grain"] = value
+    seen = [w for w in images if w.get("grain")]
+    scene = None
+    if count == 1:
+        reason = "Not measured: one section was asked for"
+    elif not seen:
+        reason = "Not measured: no usable full-size frames"
+    else:
+        scene, reason = _add_extreme(
+            picks,
+            seen,
+            count,
+            lambda w: w["grain"],
+            "grainiest",
+            f"Most grain or fine texture of {len(seen)} windows looked at",
+            # At 5%, weak noisy sections were dropped as already covered (#74).
+            0.01,
+        )
+    unmeasured = len({w["path"] for w in windows}) - len({w["path"] for w in seen})
+    return {"scene": scene, "reason": reason, "clips_not_measured": unmeasured}, skipped
+
+
+def _stand_out(rows: list[dict[str, Any]], least: int) -> list[dict[str, Any]]:
+    """Rows far from their group's middle: over three median deviations and the floor."""
+    found: dict[int, list[str]] = {}
+    for key, (name, floor) in OUTLIER_SIGNALS.items():
+        have = [(i, row["values"][key]) for i, row in enumerate(rows) if key in row["values"]]
+        if len(have) < least:
+            continue
+        middle = statistics.median(v for _, v in have)
+        spread = statistics.median(abs(v - middle) for _, v in have)
+        for i, value in have:
+            if abs(value - middle) > max(floor, 3 * spread):
+                side = "above" if value > middle else "below"
+                found.setdefault(i, []).append(
+                    f"{name} {value:g}, {side} the group's middle of {middle:g}"
+                )
+    return [{**rows[i]["where"], "reasons": reasons} for i, reasons in sorted(found.items())]
+
+
+def outliers(windows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sections, and whole files, that differ strongly from others of their recording mode.
+
+    A reason to test them separately, not a finding that they compress badly.
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for window in windows:
+        if window["selection_method"] == "images":
+            values = dict(window["observations"])
+            if "grain" in window:
+                values["grain"] = window["grain"]
+            groups.setdefault(window["group"], []).append({**window, "values": values})
+    found = []
+    for rows in groups.values():
+        sections = [
+            {"values": r["values"], "where": {"path": r["path"], "start": r["start"]}} for r in rows
+        ]
+        files = []
+        for path in dict.fromkeys(r["path"] for r in rows):
+            own = [r["values"] for r in rows if r["path"] == path]
+            keys = set.intersection(*(set(v) for v in own))
+            files.append(
+                {
+                    "values": {k: round(statistics.median(v[k] for v in own), 2) for k in keys},
+                    "where": {"path": path, "start": None},
+                }
+            )
+        found += _stand_out(files, 3) + _stand_out(sections, 4)
+    return found
+
+
+def uncovered(picks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The parts of each sampled file that no suggested section covers."""
+    found = []
+    for path, duration in dict.fromkeys((p["path"], p["duration"]) for p in picks):
+        gaps, end = [], 0.0
+        for start, seconds in sorted(
+            (p["start"], p["seconds"]) for p in picks if p["path"] == path
+        ):
+            if start - end > 0.05:
+                gaps.append([round(end, 2), round(start, 2)])
+            end = max(end, start + seconds)
+        if duration - end > 0.05:
+            gaps.append([round(end, 2), round(duration, 2)])
+        found.append(
+            {
+                "path": path,
+                "uncovered_seconds": round(sum(b - a for a, b in gaps), 2),
+                "duration": round(duration, 2),
+                "gaps": gaps,
+            }
+        )
+    return found
