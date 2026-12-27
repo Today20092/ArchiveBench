@@ -584,8 +584,10 @@ def synthetic_thorough(tmp_path, monkeypatch):
         "collect_advisories",
     ):
         monkeypatch.setattr(progressive, name, lambda *a, **kw: {})
-    for name in ("toolchain", "machine", "preview"):
+    for name in ("machine", "preview"):
         monkeypatch.setattr(progressive.core, name, lambda *a: "fixture")
+    tools = {"ffmpeg": {"sha256": "fixture"}}
+    monkeypatch.setattr(progressive.programs, "toolchain", lambda *a: tools)
     monkeypatch.setattr(
         progressive.core, "sample_reference_with_sha", lambda *a: ("fixture", "sha")
     )
@@ -1089,8 +1091,12 @@ def test_refinement_checks_run_identity_before_adding_trials(
     if changed == "source":
         Path(synthetic_thorough["samples"][0]["path"]).write_bytes(b"changed")
     else:
-        method = "toolchain" if changed == "tools" else "machine"
-        monkeypatch.setattr(progressive.core, method, lambda *a: "changed")
+        owner = (
+            (progressive.programs, "toolchain")
+            if changed == "tools"
+            else (progressive.core, "machine")
+        )
+        monkeypatch.setattr(*owner, lambda *a: "changed")
     inputs["encodes"].clear()
     with pytest.raises(ValueError, match="new output folder"):
         refine_progressive(
@@ -1483,7 +1489,7 @@ def test_bayesian_cli_seeds_from_tuning_only_and_freezes_before_validation(
     prior: dict = dict(
         strategy="progressive",
         environment="fixture",
-        tools="fixture",
+        tools={"ffmpeg": {"sha256": "fixture"}},
         skipped=[],
         config=dict(
             samples=[{"path": "secret-source"}],
@@ -1583,7 +1589,7 @@ def test_bayesian_cli_seeds_from_tuning_only_and_freezes_before_validation(
             run_progressive({**original, **change}, output)
     for i, change in enumerate(
         [
-            {"tools": "changed"},
+            {"tools": {"ffmpeg": {"sha256": "changed"}}},
             {"environment": "changed"},
             {"config": {**prior["config"], "purpose": "edit"}},
             {

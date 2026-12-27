@@ -120,7 +120,7 @@ WORDS = {
     *"h264 hevc av1 vp9 prores dnxhd mjpeg mpeg2video mpeg4 ffv1".split(),
     *"fixed tune progressive tuning validation capability".split(),
     *"libvmaf libvmaf_cuda xpsnr mov mp4 mkv copy aac none drop preserve reject accept".split(),
-    *"native browser editor running completed budget_exhausted interrupted failed pending".split(),
+    *"program launcher native browser editor running completed budget_exhausted interrupted failed pending".split(),
     *"verified keep_original not_worth_encoding original_deleted finished stopped".split(),
     *"accepted-uncertain historical-scope-matches no-compatible-encodes".split(),
     *"validated incomplete unavailable".split(),
@@ -253,7 +253,15 @@ def _tools(tools: Row) -> tuple[Row, str | None]:
         # The rest of the version text names the packager and lists build paths.
         version = re.match(r"\w+ version n?(\d+(?:\.\d+)+)", str(tool.get("version")), re.ASCII)
         known[name] = {"version": version and version[1], "sha256": _sha(tool.get("sha256"))}
-    return known, _combined(*(tool["sha256"] for tool in known.values()))
+        known[name]["identity_of"] = _word(tool.get("identity_of"))
+    return known, _build(known)
+
+
+def _build(known: Row) -> str | None:
+    """None unless the hashes are proven to be of the programs: a launcher outlives upgrades."""
+    tools = [_dict(known.get(name)) for name in ("ffmpeg", "ffprobe")]
+    proven = all(tool.get("identity_of") == "program" for tool in tools)
+    return _combined(*(tool.get("sha256") for tool in tools)) if proven else None
 
 
 def _stage(row: Row, sample: Any) -> str | None:
@@ -444,6 +452,7 @@ def _benchmark(folder: Path) -> Row:
             "sections": sections,
             "unknown": [
                 *([] if purpose else ["purpose"]),
+                *([] if build else ["tool build"]),
                 *([] if any(s["source"] for s in sections.values()) else ["source identity"]),
                 "whether another source file is an independent shoot",
                 "ArchiveBench version",
@@ -887,6 +896,9 @@ def _with_observations(db: sqlite3.Connection, document: Row) -> Row:
         (document.pop("id"),),
     )
     observations = [{**dict(row), "facts": json.loads(row["facts"])} for row in rows]
+    # Older versions of the index stored a build for hashes that may be of a launcher.
+    if _build(_dict(document["facts"].get("tools"))) is None:
+        observations = [{**row, "build": None} for row in observations]
     return {**document, "observations": observations}
 
 
