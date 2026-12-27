@@ -22,6 +22,7 @@ from time import perf_counter
 from typing import Any
 
 from archivebench.discovery import configure
+from archivebench.optimization import analyze
 from archivebench.presets import resolve_settings
 from archivebench.progressive import run_progressive, save_pack_to_library
 
@@ -139,7 +140,22 @@ def measure(
         settings = resolve_settings(preset)
         assert preset == slot["preset"] and settings["quality"] == row["q"]
         assert preset["evidence"]["measurement_status"] == "validated"
-        row["saved"] = elapsed
+        if mode != "pack" and goal == "fastest":
+            # Exercise the same post-hoc calculation as the CLI, outside the timed interval.
+            stored = json.loads((output / "results.json").read_text(encoding="utf-8"))
+            payback = analyze(stored)["search_payback"]
+            if phase == "cached":
+                assert payback is None, "Replaying a frozen result advertised a time saving"
+            elif stored["status"] == "completed" and not stored["skipped"]:
+                assert payback, "Missing payback on a completed cold Fastest run"
+            if payback:
+                assert payback["winner"]["quality"] == row["q"]
+                row["payback"] = {
+                    "first_q": payback["first"]["quality"],
+                    "extra_search_seconds": payback["extra_search_seconds"],
+                    "seconds_saved_per_hour": payback["seconds_saved_per_hour"],
+                    "break_even_source_seconds": payback["break_even_source_seconds"],
+                }
         if example_4k:
             winner = result["discovery"]["winner"]
             factor = 4 * 3600 / row["tuning_source_seconds"]
@@ -159,6 +175,7 @@ def measure(
                     for a in result["discovery"]["attempts"]
                 ],
             )
+        row["saved"] = elapsed
     except Exception as exc:
         row["error"] = repr(exc)
     finally:
@@ -194,12 +211,14 @@ def main(
         orders = [tuple(modes[(i + k) % 4] for k in (0, 1, 3, 2)) for i in range(4)] * 2
     else:
         orders = [modes, modes[::-1]] * 2 + [modes]
+    errors = 0
     for phase in ("cold", "cached"):
         rows = []
         for pair, order in enumerate(orders, 1):
             for mode in order:
                 row = measure(root, pair, mode, phase, goal, example_4k)
                 rows.append(row)
+                errors += "error" in row
                 print(json.dumps(row), flush=True)
             if compare_search:
                 continue
@@ -239,6 +258,7 @@ def main(
                     changes = [b["saved"] - a["saved"] for a, b in matched]
                     details["paired_change_vs_single"] = dict(
                         n=len(matched),
+                        earlier=sum(change < 0 for change in changes),
                         median_seconds=median(changes),
                         low_seconds=min(changes),
                         high_seconds=max(changes),
@@ -256,6 +276,7 @@ def main(
                         phase=phase,
                         mode=mode,
                         goal=goal,
+                        errors=sum("error" in r for r in group),
                         no_save=sum(r["saved"] is None for r in group),
                         seconds=summary,
                         **details,
@@ -263,6 +284,8 @@ def main(
                 ),
                 flush=True,
             )
+    if errors:
+        raise RuntimeError(f"{errors} discovery timing runs failed. Inspect the rows above.")
 
 
 if __name__ == "__main__":
