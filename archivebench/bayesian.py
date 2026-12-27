@@ -107,6 +107,7 @@ def propose(
 
     eligible = [o for o in options if len(rows) < 3 or o[1] >= threshold]
     if not eligible:
-        return {"best_expected_improvement_pct": max(o[1] for o in options)}
+        _, gain, _, prediction = max(options, key=lambda o: o[1])
+        return {"best_expected_improvement_pct": gain, "best_prediction": prediction}
     rate, _, q, prediction = max(eligible)
     return {"quality": q, "prediction": prediction} if rate > 0 else None
