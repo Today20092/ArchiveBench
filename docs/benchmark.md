@@ -79,6 +79,10 @@ For a pack, upgrade from Scout to Quick, Standard and Thorough in the same folde
 
 The [JSON](terminal-workflow.md#read-command-results) upgrade suggestion in `next_commands` carries forward the lanes, encoders, effort and scene options, scoring mode and any explicit budget. Review these before upgrading. For example, `--effort balanced` limits Standard to that effort. Earlier formats can remain in the results even when only selected formats receive new tests. Use a new folder to change the output policy of a named format.
 
+In the same folder, a shallower run keeps the finest frame interval already measured. For example, adding an encoder in Quick after Standard still scores every second frame. The time budget stays the same. In a new folder, ArchiveBench can reuse a verified encode from another run and rescore it at the requested interval.
+
+Restarting or stopping early keeps earlier fresh checks, including failures. ArchiveBench chooses the next candidates from tuning scenes alone. A superseded candidate keeps its history and cannot qualify on an earlier pass. If an attempted recheck times out, it stays incomplete until it succeeds. Use a new folder if new tuning scenes would overlap the saved fresh section or change its interval.
+
 ```powershell
 archivebench bench "D:\Project\clip.mov" --output runs/scout --depth quick --budget 10
 archivebench bench "D:\Project\clip.mov" --output runs/scout --depth thorough --budget 45

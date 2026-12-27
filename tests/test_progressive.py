@@ -602,11 +602,12 @@ def cached_run(monkeypatch, synthetic_thorough, tmp_path):
     """Exercise real trial lookup, hashing, rescoring and checkpoints without media."""
     from contextlib import nullcontext
     from types import SimpleNamespace
+    from typing import Any
 
-    inputs = {"fresh": 98, "encodes": [], "scores": []}
+    inputs: dict[str, Any] = {"fresh": 98, "encodes": [], "scores": [], "anchors": [20, 30]}
     target = dict(width=320, height=240, pix_fmt="yuv420p")
     monkeypatch.setattr(progressive, "output_video", lambda *a: target)
-    monkeypatch.setattr(progressive, "anchor_qualities", lambda enc, count: [20, 30])
+    monkeypatch.setattr(progressive, "anchor_qualities", lambda enc, count: inputs["anchors"])
     monkeypatch.setattr(
         progressive, "TelemetrySampler", lambda **kw: nullcontext(SimpleNamespace(summary={}))
     )
@@ -678,6 +679,8 @@ def test_restart_retains_passed_and_failed_fresh_checks(
 ):
     run, inputs = cached_run
     inputs["fresh"] = fresh
+    # Use one checked setting. A faster untested fallback is legitimately provisional.
+    inputs["anchors"] = [20]
     first = run("thorough")
     initial = []
     stopped = restart == "stop"
@@ -712,6 +715,51 @@ def test_tuning_cannot_reuse_a_fresh_section(cached_run, synthetic_thorough, tmp
     with pytest.raises(ValueError, match="new output folder"):
         run("quick")
     assert checkpoint.read_bytes() == before
+
+
+@pytest.mark.parametrize("fresh", [70, 98])
+def test_fresh_results_cannot_select_the_next_candidate(cached_run, monkeypatch, fresh):
+    run, inputs = cached_run
+    inputs.update(anchors=[20], fresh=fresh)
+    original = progressive._measure_trial
+
+    def fixed_timing(**args):
+        trial = original(**args)
+        q = trial["quality"]
+        if args["stage"] == "tuning":
+            trial.update(encode_seconds=q, bytes=100 * q, vmaf=97)
+        return trial
+
+    monkeypatch.setattr(progressive, "_measure_trial", fixed_timing)
+    first = run("thorough")
+    # A new but inferior tuning point must not get a second chance on the holdout.
+    inputs["anchors"] = [20, 30]
+    same = run("thorough")
+    assert same["validation_shortlist"] == first["validation_shortlist"]
+    assert [t["quality"] for t in same["trials"] if t["stage"] == "validation"] == [20]
+    # A better tuning point can replace the choice. Preserve the old evidence.
+    inputs["anchors"] = [18, 20]
+    changed = run("thorough")
+    current, previous = changed["validation_shortlist"]
+    assert current["quality"] == 18 and previous["quality"] == 20
+    assert previous["superseded"] and previous["evidence_status"] != "validated"
+    assert {t["quality"] for t in changed["trials"] if t["stage"] == "validation"} == {18, 20}
+
+
+def test_mismatched_fresh_reference_blocks_reuse_until_rechecked(cached_run, tmp_path):
+    run, _ = cached_run
+    first = run("thorough")
+    marker = tmp_path / "a/validation-1/section.json"
+    marker.with_name("reference.mkv").write_bytes(b"test")
+    saved = marker.read_bytes()
+    marker.write_text("{}")
+    suspect = run("thorough")
+    assert not any(s["met_tier"] for s in suspect["preset_pack"]["slots"])
+    assert "incomplete" in suspect["validation_status"]
+    marker.write_bytes(saved)
+    rechecked = run("thorough")
+    assert rechecked["validation_shortlist"] == first["validation_shortlist"]
+    assert not rechecked["skipped"]
 
 
 @pytest.mark.parametrize(
@@ -920,6 +968,11 @@ def test_thorough_resume_rechecks_each_target(tmp_path, monkeypatch, synthetic_t
     assert resumed["validation_shortlist"][0]["evidence_status"] == "incomplete"
     assert not any(s["met_tier"] for s in resumed["preset_pack"]["slots"])
     assert reads == ["sample-1", "validation-1"] * 2
+    attempts.clear()
+    recovered = run_progressive(config, output, cache_dir=tmp_path)
+    assert recovered["validation_shortlist"] == first["validation_shortlist"]
+    assert not any(f.get("stage") == "validation" for f in recovered["skipped"])
+    assert reads == ["sample-1", "validation-1"] * 3
     reference = output / "sample-1" / "reference.mkv"
     reference.write_bytes(b"changed")
     with pytest.raises(ValueError, match="Cached reference"):

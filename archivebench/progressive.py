@@ -1371,7 +1371,7 @@ def _measure_trial(
     )
 
     # 1. Check existing trial in this run (for in-place depth upgrades).
-    existing = next(
+    existing: dict[str, Any] | None = next(
         (
             t
             for t in result["trials"]
@@ -1777,7 +1777,7 @@ def run_progressive(
             and bool(backends.get("xpsnr"))
             and depth_name in ("scout", "quick")
         )
-        normalized_config = {
+        normalized_config: dict[str, Any] = {
             **config,
             "version": 1,
             "strategy": "progressive",
@@ -1937,7 +1937,9 @@ def run_progressive(
                     and step in (1, 2)
                     and step < normalized_config["subsample"]
                 ):
-                    normalized_config.update(subsample=step, include_ssim=True, count_frames=step == 1)
+                    normalized_config.update(
+                        subsample=step, include_ssim=True, count_frames=step == 1
+                    )
                     use_fast_prescreen = False
             result = existing_result
             result["config"] = normalized_config

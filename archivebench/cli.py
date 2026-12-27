@@ -1171,9 +1171,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         "and the same --output folder"
                     )
                 else:
-                    retry = (
-                        "rerun archivebench benchmark with the same saved configuration and output folder"
-                    )
+                    retry = "rerun archivebench benchmark with the same saved configuration and output folder"
             value["next_step"] = (
                 "Open report.html if available, or regenerate it with archivebench report "
                 "on this folder's results.json. Once the process has stopped, "
