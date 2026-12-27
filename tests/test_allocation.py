@@ -1,11 +1,12 @@
 import itertools
 import random
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from archivebench import contents
-from archivebench.allocation import GIB, allocate
+from archivebench.allocation import GIB, allocate, fit_contents, fit_lines, preset_evidence
 from archivebench.choices import option_presets
 from archivebench.contents import contents_text, preview_contents, shorten
 from test_choices import GB, preset, project, wedding  # noqa: F401  (pytest fixtures)
@@ -169,3 +170,129 @@ def test_contents_fit_stays_unknown_without_a_destination_drive(wedding, tmp_pat
             destination=tmp_path,
             fit_reserve_bytes=0,
         )
+
+
+def measured(floor_scores, fresh=None, **settings):
+    """A preset as a run records it: weakest tuning and fresh section over complete coverage."""
+    return {
+        "settings": {
+            "vmaf": floor_scores,
+            "coverage": 2,
+            "expected": 2,
+            "validation_vmaf": fresh,
+            "validation_coverage": 0 if fresh is None else 1,
+            "validation_expected": 1,
+            "evidence_status": "provisional" if fresh is None else "validated",
+            **settings,
+        }
+    }
+
+
+def test_preset_evidence_counts_only_complete_sections():
+    assert preset_evidence(measured(96.0, 94.5)) == (
+        [96.0, 94.5],
+        "checked on fresh sections (1 of 1, weakest 94.50 VMAF)",
+    )
+    assert preset_evidence(measured(96.0)) == ([96.0], "not checked on fresh sections")
+    for unproven in (
+        measured(96.0, coverage=1),
+        measured(96.0, evidence_status="incomplete"),
+        measured(96.0, evidence_status="failed"),
+        # A resolution given to a measured preset copies its scores, which prove nothing.
+        measured(96.0, 95.0, evidence_status="unmeasured-resolution"),
+        {"settings": {}},
+    ):
+        assert preset_evidence(unproven)[0] is None
+    # The offline report records one tuning section, so only a passed target bounds all of them.
+    exported = {"vmaf": 99.0, "validation_target": 93, "evidence_status": "validated"}
+    assert preset_evidence({"settings": exported})[0] == [93]
+    exported["evidence_status"] = "provisional"
+    assert preset_evidence({"settings": exported})[0] is None
+
+
+def fit_project(free, fewer_pixels_score=None, source="3840x2160", target="1920x1080", **inputs):
+    """Ten 100-byte clips; `smaller` halves them, `fewer-pixels` leaves a tenth."""
+    rows: list[dict[str, Any]]
+    width, height = (int(part) for part in source.split("x"))
+    info = {"streams": [{"codec_type": "video", "width": width, "height": height}]}
+    rows = [{"path": f"{n}.mp4", "bytes": 100, "group": "camera_clips"} for n in range(10)]
+    effect = {"kept_because": None, "measured_footage": True}
+    one = {
+        "smaller": {
+            **effect,
+            "output_bytes": 50,
+            "fewer_pixels": False,
+            "format": f"hevc/yuv420p/mkv/{source}",
+        },
+        "fewer-pixels": {
+            **effect,
+            "output_bytes": 10,
+            "fewer_pixels": True,
+            "format": f"hevc/yuv420p/mkv/{target}",
+        },
+    }
+    found = {str(row["path"]): one for row in rows}
+    small = {"settings": {}} if fewer_pixels_score is None else measured(fewer_pixels_score)
+    presets = {"smaller": measured(96.0, 95.0), "fewer-pixels": small}
+    return fit_contents(
+        rows,
+        found,
+        presets,
+        free_bytes=free,
+        reserve_bytes=0,
+        videos={str(row["path"]): info for row in rows},
+        **inputs,
+    )
+
+
+def test_a_floor_drops_options_without_evidence_and_keeps_the_shortfall():
+    # Working space is one clip.
+    assert fit_project(600)["chosen"] == {"camera_clips": "smaller"}
+    for score in (None, 90.0):
+        plan = fit_project(300, score, floor=93)
+        assert not plan["fits"] and plan["shortfall_bytes"] == 300
+        assert plan["floor"] == 93 and [x["option"] for x in plan["excluded"]] == ["fewer-pixels"]
+    proposed = fit_project(300, 94.0, floor=93)
+    assert proposed["chosen"] == {"camera_clips": "fewer-pixels"}
+    assert proposed["checks"] == {"camera_clips": "not checked on fresh sections"}
+    assert (
+        "checked on fresh sections (1 of 1" in fit_project(600, floor=93)["checks"]["camera_clips"]
+    )
+    with pytest.raises(ValueError, match="--fit-floor"):
+        fit_project(600, floor=float("nan"))
+
+
+def test_a_floor_needs_evidence_for_this_footage():
+    rows = [{"path": "a.mp4", "bytes": 100, "group": "camera_clips"}]
+    effect = {"kept_because": None, "output_bytes": 50, "fewer_pixels": False}
+    found = {"a.mp4": {"smaller": {**effect, "measured_footage": False}}}
+    presets = {"smaller": measured(96.0, 95.0)}
+    plan = fit_contents(rows, found, presets, free_bytes=60, reserve_bytes=0, floor=93)
+    # Only keeping is left, so no working space is added to the shortfall.
+    assert not plan["fits"] and plan["shortfall_bytes"] == 40
+    assert "did not measure" in plan["excluded"][0]["reason"]
+
+
+def test_delivery_crop_drops_sizes_with_too_little_room():
+    # A portrait 1080x1920 crop of a 1920x1080 picture would be enlarged.
+    short = fit_project(300, delivery="1080x1920")
+    assert not short["fits"] and "too little room" in short["excluded"][0]["reason"]
+    assert fit_project(300, delivery="640x360")["chosen"] == {"camera_clips": "fewer-pixels"}
+    # Near the edge the window is too small even for a delivery that fits in the middle.
+    near_edge = fit_project(300, delivery="640x360", position=(0.05, 0.5))
+    assert near_edge["excluded"][0]["option"] == "fewer-pixels"
+
+
+def test_contents_passes_the_fit_limits_through(wedding, tmp_path, monkeypatch):  # noqa: F811
+    presets = option_presets(preset(), None)
+    monkeypatch.setattr(contents.shutil, "disk_usage", lambda path: SimpleNamespace(free=453 * GB))
+    fit = preview_contents(
+        wedding.root, presets=presets, destination=tmp_path, fit_reserve_bytes=GB, fit_floor=93
+    )["fit"]
+    assert not fit["fits"] and fit["shortfall_bytes"] > 0 and fit["floor"] == 93
+    text = "\n".join(fit_lines(fit, str, dict.fromkeys(("camera_clips", "finished_exports"), "g")))
+    assert "not encoded" in text
+    with pytest.raises(ValueError, match="need --fit-reserve-bytes"):
+        preview_contents(wedding.root, presets=presets, fit_floor=93)
+    with pytest.raises(ValueError, match="needs --fit-delivery"):
+        preview_contents(wedding.root, fit_position=(0.5, 0.5), fit_reserve_bytes=0)

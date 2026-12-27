@@ -46,6 +46,7 @@ Every number is your own. The example below has sizes and hours only, so it show
 | `originals`, `viewing`, `backup` | `gib` (binary GiB) | Copy sizes and the `place` each sits in. `backup.kind` is `full`, `derivative` or `incomplete`. |
 | `encode_hours`, `verify_hours` | hours | One-off work for the viewing copy (add and replace). |
 | `operator_rate_per_hour` | currency per hour | Money for the work hours. |
+| `footage_hours` | hours | Running time of the footage behind the sizes. Needed for the next hour of encoding. |
 | `electricity_price_per_kwh` | currency per kWh | Money for energy. |
 | `places.<name>.cloud` | true or false | Required. A cloud place is billed per GB-month; a local or NAS place is priced by disks and power. |
 | `places.<name>.free_gib` | binary GiB | Free space before any purchase (local and NAS places). |
@@ -69,6 +70,15 @@ Units never mix inside one field: `gib` and `free_gib` are binary, `*_gb` is dec
 - A plan with no full copy of the originals is marked `full_originals_kept: false`.
 - A restore from a copy the plan does not keep is `unavailable`, and its money is unknown.
 
+## The next hour of encoding
+
+`next_hour` shows what one more hour of work would save: bytes, and money over the horizon. It uses this computer's recorded encode and verification times, from runs like the most recent one (at least 3 of each), and your `footage_hours`, sizes and prices.
+
+- It assumes the next footage is like this set, and that you approve replacing its originals. Without removal, an added viewing copy saves nothing.
+- Money is the difference between keeping and replacing over the horizon, per hour of work. A disk you do not have to buy counts only if your free space would have run out.
+- It is `unknown`, with the reason, without enough recorded runs or `footage_hours`. Money is also unknown when a price is missing.
+- It is advice only and changes no plan.
+
 ## Ranges and break-even
 
 - A `{"low", "high"}` pair on any number gives every combination of range ends. Each result is a single value if all combinations agree, and a `{"low", "high"}` span otherwise. More than 4096 combinations are refused.
@@ -77,7 +87,6 @@ Units never mix inside one field: `gib` and `free_gib` are binary, `*_gb` is dec
 
 ## Not modelled yet
 
-- No comparison of lifetime savings with the next hour of encoding.
 - No equipment or operator time beyond the hours you give.
 - No prices or sources are built in; `basis` is echoed, never checked.
 - Only one restore pattern per file.
