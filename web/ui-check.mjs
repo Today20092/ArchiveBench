@@ -631,6 +631,36 @@ try {
   assert.match(await page.innerText('#optimization'),/Scored every <fourth> frame & omitted 2 settings\./);
   assert.equal(await page.locator('#payback-hours').count(),0);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+  assert.equal(await page.isVisible('#bench-resume-btn'), false);
+
+  // A stopped Thorough goal has no upgrade buttons. Resume it by keyboard without a real run.
+  const resumes = [];
+  await page.route('**/api/bench/resume', route => {
+    resumes.push(route.request().postDataJSON());
+    return route.fulfill({status:202,json:{run_id:'saved',run_dir:'synthetic'}});
+  });
+  await page.route('**/api/state', route => route.fulfill({json:{
+    active_run_id:'saved',active_run_dir:'synthetic',bench_running:false,
+    last_result:{
+      status:'running',bench_notice:'The benchmark stopped.',resume_checkpoint:'snapshot',
+      config:{goal:'fastest',search:'bayesian',depth:'thorough',quality_floor:93,budget_minutes:7.25,
+        samples:[{}],variants:[{id:'source',pixel_format:'source',resolution:'original'}]},
+      trials:[],discovery:{frozen:true,winner:{encoder:'libx265',effort:'compact',quality:21}},
+    },
+  }}));
+  await page.reload();
+  const resume = page.getByRole('button',{name:'Resume benchmark'});
+  await resume.waitFor();
+  assert.equal(await page.isVisible('#bench-followup'), false);
+  await page.fill('#bench-budget','12');
+  assert.match(await page.innerText('#bench-resume-note'),/7\.25 min at Thorough.*only verifies that choice/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+  assert.deepEqual(resumes, []);
+  await resume.press('Enter');
+  await page.waitForSelector('#bench-stop-btn');
+  assert.deepEqual(resumes, [{run_id:'saved',checkpoint:'snapshot'}]);
+  assert.equal(await resume.isVisible(), false);
+  assert.match(await page.innerText('#global-status'), /7\.25 min budget/);
 
   // Project length is a local estimate, independent of saved limits and the run.
   const first = {encoder:'libx265',effort:'<compact>',quality:23,vmaf:96,bytes:2048,sample_seconds:8,encode_seconds:3};

@@ -317,8 +317,44 @@ def _current_pack(result: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _resume_config(result: dict[str, Any]) -> dict[str, Any] | None:
+    config = result.get("config", {})
+    budget = config.get("budget_minutes")
+    if (
+        result.get("strategy") != "progressive"
+        or config.get("strategy") != "progressive"
+        or result.get("status") not in ("running", "interrupted", "budget_exhausted")
+        or config.get("depth") not in DEPTHS
+        or type(budget) not in (int, float)
+        or not 0 < budget < float("inf")
+        or not config.get("samples")
+        or not config.get("variants")
+    ):
+        return None
+    try:
+        return _saved_config(result)
+    except KeyError, TypeError, ValueError:
+        return None
+
+
+def _saved_config(result: dict[str, Any], *, restore_variants: bool = True) -> dict[str, Any]:
+    config = result["config"].copy()
+    active = config.pop("active_variant_ids", None)
+    if restore_variants and active is not None:
+        policies = {v["id"]: v for v in config["variants"]}
+        if (
+            not isinstance(active, list)
+            or not active
+            or len(set(active)) != len(active)
+            or any(key not in policies for key in active)
+        ):
+            raise ValueError("Could not restore the selected formats")
+        config["variants"] = [policies[key] for key in active]
+    return config
+
+
 def _sanitize_result_for_ui(
-    result: dict[str, Any] | None, run_id: str | None, notice: str | None = None
+    result: dict[str, Any] | None, run_id: str | None, root: Path | None
 ) -> dict[str, Any] | None:
     if result is None:
         return None
@@ -327,7 +363,14 @@ def _sanitize_result_for_ui(
         cleaned["preset_pack"] = pack
         cleaned["pareto_analysis"] = pack.get("pareto_analysis")
     cleaned["run_id"] = run_id
-    cleaned["bench_notice"] = notice
+    busy = benchmark_blocker(root) if root else None
+    # The run ID names a folder. Bind the click to the checkpoint the user actually saw.
+    cleaned["resume_checkpoint"] = (
+        core.fingerprint(result) if root and not busy and _resume_config(result) else None
+    )
+    cleaned["bench_notice"] = busy
+    if root and not busy and result.get("status") == "running":
+        cleaned["bench_notice"] = benchmark_blocker(root, "running")
     return cleaned
 
 
@@ -522,12 +565,12 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 if path == "/api/state":
                     with state.lock:
                         result = state.last_result
-                        root = state.active_run_dir
-                        notice = None
-                        if root and not state.bench_running and (root / "results.json").is_file():
+                        root = None if state.bench_running else state.active_run_dir
+                        if root and (root / "results.json").is_file():
                             # A separate benchmark process may have stopped or resumed since launch.
                             result = json.loads((root / "results.json").read_bytes())
-                            notice = benchmark_blocker(root, result.get("status"))
+                        else:
+                            root = None
                         payload = {
                             "hardware": None,
                             "preset_directory": str(state.preset_dir),
@@ -540,7 +583,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                             if state.active_run_dir
                             else None,
                             "last_result": _sanitize_result_for_ui(
-                                result, state.active_run_id, notice
+                                result, state.active_run_id, root
                             ),
                             "last_archive_status": state.last_archive_status,
                             "depths": DEPTHS,
@@ -711,6 +754,24 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 self._start_bench(body, upgrade=True)
                 return
 
+            if path == "/api/bench/resume":
+                if body.keys() != {"run_id", "checkpoint"}:
+                    raise ValueError("Resume uses only the saved settings and budget")
+                with state.lock:
+                    root = state.completed_run(body["run_id"])
+                    if state.runs.get(body["run_id"]) != root:
+                        raise ValueError("The active run changed. Reload the results.")
+                    if reason := benchmark_blocker(root):
+                        raise ValueError(reason)
+                    saved = json.loads(safe(root / "results.json", root).read_bytes())
+                    cfg = _resume_config(saved)
+                    if not cfg or core.fingerprint(saved) != body["checkpoint"]:
+                        raise ValueError(
+                            "This checkpoint changed or cannot resume. Reload the results."
+                        )
+                    self._launch_bench(cfg, root)
+                return
+
             if path == "/api/bench/stop":
                 state.bench_stop.set()
                 self._send_json(HTTPStatus.OK, {"stopping": True})
@@ -759,7 +820,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         "quality": res.get("quality"),
                         "added_count": len(res.get("added", [])),
                         "note": res.get("note", ""),
-                        "result": _sanitize_result_for_ui(updated, run_id),
+                        "result": _sanitize_result_for_ui(updated, run_id, run_dir),
                     },
                 )
                 return
@@ -851,7 +912,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     {
                         **cal,
                         "run_id": run_id,
-                        "result": _sanitize_result_for_ui(updated, run_id),
+                        "result": _sanitize_result_for_ui(updated, run_id, run_dir),
                         "library": _list_presets(state),
                     },
                 )
@@ -884,7 +945,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     {
                         **res,
                         "run_id": run_id,
-                        "result": _sanitize_result_for_ui(updated, run_id),
+                        "result": _sanitize_result_for_ui(updated, run_id, run_dir),
                     },
                 )
                 return
@@ -1225,15 +1286,9 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     if reason := benchmark_blocker(run_dir):
                         raise ValueError(reason)
                     prior = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
-                    cfg.update(prior["config"])
+                    cfg.update(_saved_config(prior, restore_variants=not body.get("variants")))
                     if cfg.get("goal"):
                         raise ValueError("Start a new benchmark for a different goal or depth")
-                    active = cfg.pop("active_variant_ids", None)
-                    if active is not None and not body.get("variants"):
-                        policies = {v["id"]: v for v in cfg["variants"]}
-                        if not active or any(key not in policies for key in active):
-                            raise ValueError("Could not restore the selected formats")
-                        cfg["variants"] = [policies[key] for key in active]
                 else:
                     if not body.get("samples"):
                         raise ValueError("Select at least one scene sample")
@@ -1295,13 +1350,17 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         min_improvement_pct=body.get("min_improvement_pct"),
                     )
                 run_dir = safe(run_dir)
-                run_id = state.register_run(run_dir)
-                state.active_run_id = run_id
-                state.active_run_dir = run_dir
                 if not upgrade:
                     state.last_result = None
-                state.bench_running = True
-                state.bench_stop.clear()
+                self._launch_bench(cfg, run_dir)
+
+        def _launch_bench(self, cfg: dict[str, Any], run_dir: Path) -> None:
+            # The caller holds state.lock from the eligibility checks through worker startup.
+            run_id = state.register_run(run_dir)
+            state.active_run_id = run_id
+            state.active_run_dir = run_dir
+            state.bench_running = True
+            state.bench_stop.clear()
 
             def worker() -> None:
                 try:
@@ -1319,7 +1378,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                         "type": "bench_finished",
                         "run_id": run_id,
                         "status": res["status"],
-                        "result": _sanitize_result_for_ui(res, run_id),
+                        "result": _sanitize_result_for_ui(res, run_id, run_dir),
                     }
                     with state.lock:
                         state.last_result = res
@@ -1330,8 +1389,7 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                     state.broadcast(event)
 
             thread = threading.Thread(target=worker, daemon=True)
-            with state.lock:
-                state.bench_thread = thread
+            state.bench_thread = thread
             thread.start()
             self._send_json(
                 HTTPStatus.ACCEPTED,

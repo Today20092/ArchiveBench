@@ -745,6 +745,15 @@ function upgradeBudget(depth) {
 
 function syncUpgrades() {
   if (!state.result) return;
+  const resume = state.result.resume_checkpoint && !state.benchRunning;
+  $('bench-resume').hidden = !resume;
+  if (resume) {
+    const {depth, budget_minutes} = state.result.config;
+    const frozen = state.result.discovery?.frozen
+      ? ' The choice is frozen. Resume only verifies that choice. Start a new run to try other settings.'
+      : '';
+    $('bench-resume-note').textContent = `New allowance of ${budget_minutes} min at ${state.depths[depth].label} depth. Uses the same folder and saved settings.${frozen}`;
+  }
   const current = DEPTH_ORDER.indexOf(state.result.config?.depth || 'quick');
   const checks = {quick: 'target estimates', standard: 'effort checks on saved scenes', thorough: 'fresh footage checks'};
   for (const key of DEPTH_ORDER.slice(1)) {
@@ -758,7 +767,7 @@ function syncUpgrades() {
     : 'Each level includes earlier checks and reuses matching encodes. Saved scenes, formats and encoders stay selected. The time shown is a new budget. Edit Time budget to change it. Some checks may remain unfinished.';
 }
 
-async function startBenchmark(depthOverride = null, upgrade = false) {
+function startBenchmark(depthOverride = null, upgrade = false) {
   const goal = upgrade ? '' : $('bench-goal').value;
   const preset = selectedGoalPreset();
   const depth = depthOverride || (goal ? 'thorough' : state.selectedDepth);
@@ -793,18 +802,26 @@ async function startBenchmark(depthOverride = null, upgrade = false) {
     body.scoring = goal ? 'vmaf' : $('bench-scoring')?.value || 'auto';
     if (!preset && state.selectedEncoders.size) body.encoders = [...state.selectedEncoders];
   }
+  return launchBenchmark(upgrade ? 'upgrade' : 'start', body);
+}
+
+async function launchBenchmark(action, body, {depth, budget_minutes} = body) {
   const ticket = clearOptimization();
+  $('bench-resume-btn').disabled = true;
   try {
-    const endpoint = upgrade ? '/api/bench/upgrade' : '/api/bench/start';
-    const data = await apiPost(endpoint, body);
+    const data = await apiPost(`/api/bench/${action}`, body);
+    if (action === 'resume' && state.result?.resume_checkpoint !== body.checkpoint) return;
     state.activeRunId = data.run_id;
     state.activeRunDir = data.run_dir;
     state.benchRunning = true;
     state.packSaved = false;
-    if (!upgrade) {
+    if (action === 'start') {
       state.result = {status:'running', config:body, trials:[]};
       state.selectedPackSlots = new Set(['max_quality', 'balanced', 'smallest', 'fastest']);
       $('bench-results-section').hidden = true;
+    } else if (action === 'resume') {
+      state.result = {...state.result, status:'running', bench_notice:null, resume_checkpoint:null};
+      renderResults();
     }
     syncBench();
     $('bench-start-btn').disabled = true;
@@ -812,15 +829,24 @@ async function startBenchmark(depthOverride = null, upgrade = false) {
     $('bench-progress').hidden = false;
     $('bench-progress-stage').textContent = `Running ${depth} benchmark…`;
     $('bench-progress-meta').textContent = '';
-    setStatus(`Benchmark (${depth}) started with a ${body.budget_minutes} min budget.`);
+    setStatus(`Benchmark (${depth}) started with a ${budget_minutes} min budget.`);
+    if (action === 'resume') $('bench-stop-btn').focus();
   } catch (err) {
     restoreOptimization(ticket);
     setStatus(err.message, true);
     showToast(err.message);
+  } finally {
+    $('bench-resume-btn').disabled = false;
   }
 }
 
 $('bench-start-btn').addEventListener('click', () => startBenchmark(null, false));
+$('bench-resume-btn').addEventListener('click', () => {
+  const checkpoint = state.result?.resume_checkpoint;
+  if (checkpoint && !state.benchRunning) {
+    launchBenchmark('resume', {run_id: state.activeRunId, checkpoint}, state.result.config);
+  }
+});
 $('bench-stop-btn').addEventListener('click', async () => {
   await apiPost('/api/bench/stop');
   showToast('Stop requested; finishing current encode cleanly.');
@@ -2414,7 +2440,10 @@ function connectEvents() {
     try {
       const event = JSON.parse(msg.data);
       if (event.type === 'bench_event') {
-        state.benchRunning = true;
+        if (!state.benchRunning) {
+          state.benchRunning = true;
+          syncBench();
+        }
         clearOptimization();
         const inner = event.event || {};
         if (inner.type === 'progress') {

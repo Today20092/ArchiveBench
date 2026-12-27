@@ -555,37 +555,24 @@ def test_blind_test_rejects_stale_or_running_projects(live_server):
     assert _req(f"{url}-clip?run={state.active_run_id}&session=bad&view=normal")[0] == 400
 
 
-def test_running_checkpoint_is_read_only_until_resumed(live_server, monkeypatch):
-    import platform
-
-    from archivebench import locks, ui
+@pytest.fixture
+def checkpoint_server(live_server, monkeypatch):
+    from archivebench import ui
 
     base, state, root = live_server
     monkeypatch.setattr(state, "hardware_summary", lambda: {})
     monkeypatch.setattr(ui, "snapshot_sensors", lambda: {})
     monkeypatch.setattr(ui, "detect_scoring_backends", lambda: {})
     monkeypatch.setattr(ui, "load_eye_profile", lambda: None)
-    monkeypatch.setattr(ui, "save_pack_to_library", lambda *args, **kwargs: [])
     resumed = []
 
     def resume(config, output, **kwargs):
-        resumed.append(output)
-        return {"status": "interrupted", "config": config, "trials": []}
+        resumed.append((output, config))
+        return {"strategy": "progressive", "status": "interrupted", "config": config, "trials": []}
 
     monkeypatch.setattr(ui, "run_progressive", resume)
     state.active_run_dir = root
     run_id = state.active_run_id = state.register_run(root)
-    result = {
-        "status": "running",
-        "config": {"strategy": "progressive", "depth": "scout"},
-        "trials": [],
-        "preset_pack": {"quality_floor": 92, "slots": []},
-    }
-    state.last_result = result
-    path = root / "results.json"
-    path.write_text(json.dumps(result))
-    lock = root / ".lock"
-    owner = root / locks.OWNER
 
     def post(route, **body):
         return _req(
@@ -594,6 +581,35 @@ def test_running_checkpoint_is_read_only_until_resumed(live_server, monkeypatch)
             token=state.csrf_token,
             body={"run_id": run_id, **body},
         )
+
+    return base, state, root, post, resumed
+
+
+def test_running_checkpoint_is_read_only_until_resumed(checkpoint_server, monkeypatch):
+    import platform
+
+    from archivebench import locks, ui
+
+    base, state, root, post, resumed = checkpoint_server
+    monkeypatch.setattr(ui, "save_pack_to_library", lambda *args, **kwargs: [])
+    result = {
+        "strategy": "progressive",
+        "status": "running",
+        "config": {
+            "strategy": "progressive",
+            "depth": "scout",
+            "budget_minutes": 3,
+            "samples": [{"path": "clip.mkv"}],
+            "variants": [{"id": "source"}],
+        },
+        "trials": [],
+        "preset_pack": {"quality_floor": 92, "slots": []},
+    }
+    state.last_result = result
+    path = root / "results.json"
+    path.write_text(json.dumps(result))
+    lock = root / ".lock"
+    owner = root / locks.OWNER
 
     def check(message):
         before = {p: p.read_bytes() for p in root.iterdir() if p.is_file()}
@@ -613,22 +629,30 @@ def test_running_checkpoint_is_read_only_until_resumed(live_server, monkeypatch)
         ):
             assert post(route, **body) == (400, {"error": saved["bench_notice"]})
         assert {p: p.read_bytes() for p in root.iterdir() if p.is_file()} == before
+        return saved["resume_checkpoint"]
 
-    check("same output folder")
+    checkpoint = check("same output folder")
+    assert checkpoint
     lock.write_text("123")
-    check("Wait for the benchmark")
+    assert check("Wait for the benchmark") is None
+    assert post("bench/resume", checkpoint=checkpoint)[0] == 400
     owner.write_text(json.dumps({"host": "other-machine", "pid": 123}))
     monkeypatch.setattr(locks, "process_alive", lambda *_: False)
-    check("Wait for the benchmark")
+    assert check("Wait for the benchmark") is None
+    assert post("bench/resume", checkpoint=checkpoint)[0] == 400
     owner.write_text(json.dumps({"host": platform.node(), "pid": 123}))
     monkeypatch.setattr(locks, "process_alive", lambda *_: True)
-    check("Wait for the benchmark")
+    assert check("Wait for the benchmark") is None
+    assert post("bench/resume", checkpoint=checkpoint)[0] == 400
     assert post("bench/upgrade", depth="quick")[0] == 400
     monkeypatch.setattr(locks, "process_alive", lambda *_: False)
-    check("same output folder")
+    assert check("same output folder") == checkpoint
+    assert post("bench/resume", checkpoint=checkpoint)[0] == 202
+    state.bench_thread.join(5)
+    assert resumed.pop() == (root, result["config"])
     assert post("bench/upgrade", depth="quick")[0] == 202
     state.bench_thread.join(5)
-    assert resumed == [root]
+    assert resumed.pop()[0] == root
 
     for status in ("interrupted", "completed"):
         path.write_text(json.dumps({**result, "status": status}))
@@ -636,6 +660,112 @@ def test_running_checkpoint_is_read_only_until_resumed(live_server, monkeypatch)
         assert saved["status"] == status and not saved["bench_notice"]
         assert post("presets/save-pack")[0] == 200
         assert lock.read_text() == "123"
+
+
+def test_resume_uses_exact_saved_controls_and_active_formats(checkpoint_server):
+    base, state, root, post, resumed = checkpoint_server
+    lane = {"id": "source", "pixel_format": "source", "label": "Source"}
+    config = {
+        "strategy": "progressive",
+        "budget_minutes": 7.25,
+        "scoring": "vmaf",
+        "variants": [lane],
+        "encoders": ["libx265"],
+        "efforts": ["compact"],
+        "samples": [{"path": "clip.mkv", "start": 1, "seconds": 3}],
+        "predict_targets": [95.5],
+    }
+    for depth, goal in (
+        ("quick", {}),
+        ("standard", {}),
+        ("thorough", {}),
+        ("thorough", {"goal": "check", "seed_quality": 21, "quality_floor": 95.5}),
+        (
+            "thorough",
+            {
+                "goal": "fastest",
+                "search": "bayesian",
+                "min_improvement_pct": 3.5,
+                "max_gib_hour": 2,
+                "quality_floor": 95.5,
+                "purpose": "client",
+            },
+        ),
+    ):
+        expected = dict(config, depth=depth, **goal)
+        saved = dict(expected, active_variant_ids=["source"])
+        if not goal:
+            saved["variants"] = [{"id": "previous"}, lane]
+        result = {
+            "strategy": "progressive",
+            "config": saved,
+            "trials": [],
+            "status": "budget_exhausted" if depth == "thorough" else "interrupted",
+        }
+        if goal:
+            result["discovery"] = {
+                "frozen": True,
+                "winner": {"encoder": "libx265", "quality": 21, "effort": "compact"},
+            }
+        path = root / "results.json"
+        path.write_text(json.dumps(result))
+        checkpoint = _req(f"{base}/api/state")[1]["last_result"]["resume_checkpoint"]
+        assert checkpoint and not resumed
+        status, reply = post("bench/resume", checkpoint=checkpoint)
+        assert status == 202 and reply["run_id"] == state.active_run_id
+        state.bench_thread.join(5)
+        assert resumed.pop() == (root, expected)
+        assert json.loads(path.read_text()) == result
+
+
+def test_resume_refuses_changed_or_ineligible_checkpoints(checkpoint_server):
+    base, state, root, post, resumed = checkpoint_server
+    path = root / "results.json"
+    config = {
+        "strategy": "progressive",
+        "depth": "quick",
+        "budget_minutes": 3,
+        "samples": [{"path": "clip.mkv"}],
+        "variants": [{"id": "source"}],
+    }
+    result = {"strategy": "progressive", "status": "interrupted", "config": config}
+
+    def publish(**changes):
+        path.write_text(json.dumps({**result, **changes}))
+        return _req(f"{base}/api/state")[1]["last_result"]["resume_checkpoint"]
+
+    checkpoint = publish()
+    assert checkpoint
+    for extra in (
+        {"run_id": "old"},
+        {"run_dir": str(root)},
+        {"output_dir": "other"},
+        {"budget_minutes": 5},
+        {"depth": "thorough"},
+        {"goal": "fastest"},
+        {"search": "bayesian"},
+        {"variants": []},
+        {"quality_floor": 80},
+    ):
+        assert post("bench/resume", checkpoint=checkpoint, **extra)[0] == 400
+    assert post("bench/resume")[0] == 400
+    state.bench_running = True
+    assert post("bench/resume", checkpoint=checkpoint)[0] == 400
+    state.bench_running = False
+    assert publish(config={**config, "budget_minutes": 10}) != checkpoint
+    assert post("bench/resume", checkpoint=checkpoint)[0] == 400
+    for changes in (
+        {"strategy": "fixed"},
+        {"status": "completed"},
+        {"status": "failed"},
+        {"config": {**config, "strategy": "fixed"}},
+        {"config": {**config, "budget_minutes": 0}},
+        {"config": {**config, "active_variant_ids": ["old"]}},
+        {"config": {**config, "active_variant_ids": []}},
+    ):
+        assert publish(**changes) is None
+        assert post("bench/resume", checkpoint=checkpoint)[0] == 400
+    assert not resumed
 
 
 def test_optimization_active_run_profiles_and_exact_preset(live_server, monkeypatch):
