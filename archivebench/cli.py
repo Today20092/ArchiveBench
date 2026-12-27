@@ -735,6 +735,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also propose one option per group that fits on --destination, keeping this margin free",
     )
     contents.add_argument(
+        "--fit-floor",
+        type=float,
+        metavar="VMAF",
+        help="Propose only options whose measured sections all reach this score",
+    )
+    contents.add_argument(
+        "--fit-delivery",
+        metavar="WxH",
+        help="Propose fewer pixels only where a later crop still fills this delivery size",
+    )
+    contents.add_argument(
+        "--fit-position",
+        nargs=2,
+        type=float,
+        metavar=("X", "Y"),
+        help="Centre of that crop as shares of the picture as played, each between 0 and 1",
+    )
+    contents.add_argument(
         "--files", action="store_true", help="List every file with its group and reason"
     )
     explain = commands.add_parser(
@@ -804,6 +822,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="FILE",
         help="Protected original, as a path inside the folder; repeatable",
+    )
+    reframing.add_argument(
+        "--preset",
+        type=Path,
+        action="append",
+        help="Measured preset, one per picture size, for its forecast of bytes; repeatable",
+    )
+    reframing.add_argument(
+        "--preview",
+        type=Path,
+        metavar="FOLDER",
+        help="Write one still of one clip per size, cropped and scaled to the delivery",
+    )
+    reframing.add_argument(
+        "--at", type=float, default=0, metavar="SECONDS", help="Where the preview still is taken"
     )
     bench = commands.add_parser("benchmark", help="Run or resume a saved experiment")
     bench.add_argument("config", type=Path, help="Saved configuration from setup")
@@ -1948,7 +1981,15 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             from .reframe import reframe
 
             require_sources([args.source])
-            emit(reframe(args.source, args.delivery, args.position, args.compare, args.keep))
+            presets = [json.loads(p.read_text(encoding="utf-8")) for p in args.preset or []]
+            emit(
+                reframe(
+                    *(args.source, args.delivery, args.position, args.compare, args.keep),
+                    presets=presets,
+                    preview=args.preview,
+                    at=args.at,
+                )
+            )
         elif args.command == "contents":
             require_sources([args.source])
             if os.name == "nt" and any('"' in word for word in sys.argv):
@@ -1962,6 +2003,9 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 copy_of=args.copy_of,
                 destination=args.destination,
                 fit_reserve_bytes=args.fit_reserve_bytes,
+                fit_floor=args.fit_floor,
+                fit_delivery=args.fit_delivery,
+                fit_position=args.fit_position,
                 **choice_inputs(args),
             )
             steps = []

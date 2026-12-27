@@ -93,9 +93,21 @@ It takes the drive's free bytes and subtracts, without rounding:
 
 Camera clips and finished exports share the rest. Among the plans that fit, it takes the fewest steps down (keep, then smaller, then fewer pixels) and then the fewest bytes. It also says how many more bytes the next better plan needs and which group would gain.
 
+Three more options limit what it may propose:
+
+| Option | Meaning |
+|--------|---------|
+| `--fit-floor VMAF` | Propose a smaller option only if every section its preset measured reaches this score, never an average. The preset must have measured the same kind of footage (size, pixel format, frame rate and color). |
+| `--fit-delivery WxH` | Propose fewer pixels only if each file would still fill this delivery size without enlarging. A file whose picture cannot be measured counts as too small. |
+| `--fit-position X Y` | Centre of that crop, as for [`reframe`](reframe.md). Without it the middle is used. |
+
+A preset has no evidence for a floor when a check did not finish, a fresh section has no score, or its size was set by name (`--fewer-pixels 1080p`). A preset exported from the offline report records one section only, so it counts only up to a target it passed. Keeping a file is always allowed. If the floor or the delivery leaves no plan that fits, the shortfall is shown; neither limit is ever relaxed.
+
+Beside each proposed option, it says whether the preset was checked on fresh sections. Those sections come from the preset's own run, not from this project.
+
 An option of unknown size never proves a fit, so use presets with their own measurements. If nothing fits, it shows the shortfall, the smallest option per group and why other options were not eligible. It never leaves a file out.
 
-The plan assumes the destination receives every file. An archive job writes only the smaller copies, so copy the other files yourself. Sizes are forecasts from the presets, and no quality floor is checked. It does not pause a job that grows past the forecast.
+The plan assumes the destination receives every file. An archive job writes only the smaller copies, so copy the other files yourself. Sizes are forecasts from the presets, and a floor is checked against their sections, not against your files. It does not pause a job that grows past the forecast.
 
 ## Create the job
 

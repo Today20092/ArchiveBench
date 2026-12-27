@@ -501,6 +501,9 @@ def preview_contents(
     file_choices: list[str] | None = None,
     presets: dict[str, dict[str, Any]] | None = None,
     fit_reserve_bytes: int | None = None,
+    fit_floor: float | None = None,
+    fit_delivery: str | None = None,
+    fit_position: tuple[float, float] | None = None,
     ffprobe: str = "ffprobe",
 ) -> dict[str, Any]:
     """Every file under `source` with a suggested group, and what each storage choice would leave.
@@ -533,6 +536,10 @@ def preview_contents(
     chosen = bool(prefer or group_choices or file_choices)
     if chosen and copy_of:
         raise ValueError("Use --copy-of or the --prefer, --group and --pick choices, not both")
+    if fit_reserve_bytes is None and (fit_floor, fit_delivery, fit_position) != (None,) * 3:
+        raise ValueError("--fit-floor, --fit-delivery and --fit-position need --fit-reserve-bytes")
+    if fit_position and not fit_delivery:
+        raise ValueError("--fit-position needs --fit-delivery")
     if fit_reserve_bytes is not None:
         if chosen:
             raise ValueError("The fit proposes the choices; leave out --prefer, --group and --pick")
@@ -689,6 +696,10 @@ def preview_contents(
                 presets or {},
                 free_bytes=drive["available_bytes"],
                 reserve_bytes=fit_reserve_bytes,
+                floor=fit_floor,
+                delivery=fit_delivery,
+                position=fit_position,
+                videos=videos,
             )
         )
         report["untrusted_fields"].append("fit.excluded[].reason")

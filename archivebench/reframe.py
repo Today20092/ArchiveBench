@@ -1,19 +1,23 @@
 """How much room a smaller picture leaves to reframe for a named delivery size.
 
-Geometry only: nothing here judges quality, encodes, or changes a file.
+Geometry, byte forecasts from measured presets, and crop stills. Nothing here judges quality,
+encodes an archive copy, or changes a file that exists.
 """
 
 from __future__ import annotations
 
 import re
 import subprocess
+import tempfile
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 from .archive import candidates
-from .core import crop, primary, probe, rotation
+from .choices import effects
+from .core import crop, primary, probe, rotation, run
 from .formats import RESOLUTIONS, output_video
+from .presets import inspect_preset
 
 SMALLER_SIZES = tuple(name for name, bounds in RESOLUTIONS.items() if bounds)
 
@@ -70,6 +74,36 @@ def _room(
     }
 
 
+def _scaled(
+    video: dict[str, Any], width: Fraction, height: Fraction, turn: int, coded: tuple[int, int]
+) -> tuple[Fraction, Fraction]:
+    """The size as played of a copy whose stored picture is `coded`."""
+    scale = (Fraction(coded[0], video["width"]), Fraction(coded[1], video["height"]))
+    if turn % 180:
+        scale = scale[::-1]
+    return width * scale[0], height * scale[1]
+
+
+def fills(
+    video: dict[str, Any],
+    coded: tuple[int, int],
+    delivery: tuple[int, int],
+    position: tuple | None = None,
+) -> bool:
+    """Whether a copy stored at `coded` pixels still fills the delivery without enlarging."""
+    width, height, _, turn = _displayed(video)
+    return _room(*_scaled(video, width, height, turn, coded), delivery, position)["fills"]
+
+
+def parse_delivery(delivery: str, position: tuple | None = None) -> tuple[int, int]:
+    found = re.fullmatch(r"([1-9]\d{0,4})x([1-9]\d{0,4})", delivery)
+    if not found:
+        raise ValueError("Give the delivery size as WIDTHxHEIGHT in pixels, such as 1080x1920")
+    if position and not all(0 < value < 1 for value in position):
+        raise ValueError("The crop position is two shares of the picture, each between 0 and 1")
+    return int(found[1]), int(found[2])
+
+
 def _lost(source: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
     """What this size gives up against the original: shares of pixels and zoom, pixels of travel."""
     before, after = (part["move"] or {"x": 0, "y": 0} for part in (source, row))
@@ -119,12 +153,10 @@ def _clip(
             out = output_video(video, {"pixel_format": "yuv420p", "resolution": name})
         except ValueError:
             continue  # An odd size the preset would not reduce.
-        scale = (Fraction(out["width"], video["width"]), Fraction(out["height"], video["height"]))
-        if scale == (1, 1):
+        coded = (out["width"], out["height"])
+        if coded == (video["width"], video["height"]):
             continue
-        if turn % 180:
-            scale = scale[::-1]
-        rows.append(row(name, width * scale[0], height * scale[1]))
+        rows.append(row(name, *_scaled(video, width, height, turn, coded)))
     for item in rows:
         item["lost"] = _lost(source, item)
     duration = info.get("format", {}).get("duration")
@@ -138,6 +170,69 @@ def _clip(
     }
 
 
+def _estimate(
+    path: Path,
+    info: dict[str, Any],
+    preset: dict[str, Any] | None,
+    ffprobe: str,
+) -> dict[str, Any]:
+    """Forecast bytes from a preset's own measurements; unknown without them."""
+    unknown = {"output_bytes": None, "saved_bytes": None}
+    if preset is None:
+        return {**unknown, "unknown_because": "no measured preset for this size"}
+    size = path.stat().st_size
+    effect = effects(path, size, info, {"size": preset}, {}, ffprobe)["size"]
+    output = effect.get("output_bytes")
+    if output is None:
+        reason = effect["kept_because"] or "the preset has no measured size"
+        return {**unknown, "unknown_because": reason}
+    return {
+        "output_bytes": output,
+        "saved_bytes": size - output,
+        "measured_footage": effect["measured_footage"],
+        "kept_because": effect["kept_because"],
+    }
+
+
+def _stills(
+    path: Path,
+    rows: list[dict[str, Any]],
+    delivery: tuple[int, int],
+    at: float,
+    folder: Path,
+    ffmpeg: str,
+) -> list[dict[str, str]]:
+    """One frame per size, cropped as `rows` say and scaled to the delivery. Never overwrites."""
+    targets = [folder / f"{path.stem}-{at:g}s-{row['size']}.png" for row in rows]
+    if taken := next((t for t in targets if t.exists() or t.is_symlink()), None):
+        raise ValueError(f"{taken} already exists; name another folder")
+    with tempfile.TemporaryDirectory(prefix="archivebench-reframe-") as temporary:
+        made = []
+        for row, target in zip(rows, targets):
+            window = row["crop"]
+            x = window.get("x", (row["width"] - window["width"]) // 2)
+            y = window.get("y", (row["height"] - window["height"]) // 2)
+            chain = (
+                f"scale={row['width']}:{row['height']}:flags=lanczos,setsar=1,format=rgb24,"
+                f"crop={window['width']}:{window['height']}:{x}:{y},"
+                f"scale={delivery[0]}:{delivery[1]}:flags=lanczos"
+            )
+            # ffmpeg reads "%" in an image name as a pattern, so it writes a plain name first.
+            still = Path(temporary) / f"{row['size']}.png"
+            run(
+                [ffmpeg, "-v", "error", "-nostdin", "-ss", str(at), "-i", str(path)]
+                + ["-map", "0:V:0", "-vf", chain, "-frames:v", "1", str(still)]
+            )
+            if not still.is_file():
+                raise ValueError(f"No frame at {at:g} seconds")
+            made.append((row["size"], still, target))
+        folder.mkdir(parents=True, exist_ok=True)
+        for _, still, target in made:
+            with target.open("xb") as stream:
+                stream.write(still.read_bytes())
+    return [{"size": size, "path": str(target)} for size, _, target in made]
+
+
 def reframe(
     source: Path,
     delivery: str,
@@ -145,16 +240,31 @@ def reframe(
     compare: tuple[str, ...] | list[str] = (),
     keep: tuple[str, ...] | list[str] = (),
     ffprobe: str = "ffprobe",
+    presets: list[dict[str, Any]] | tuple = (),
+    preview: Path | None = None,
+    at: float = 0,
+    ffmpeg: str = "ffmpeg",
 ) -> dict[str, Any]:
-    """One entry per clip: the source size, then each smaller size named in `compare`."""
-    found = re.fullmatch(r"([1-9]\d{0,4})x([1-9]\d{0,4})", delivery)
-    if not found:
-        raise ValueError("Give the delivery size as WIDTHxHEIGHT in pixels, such as 1080x1920")
-    if position and not all(0 < value < 1 for value in position):
-        raise ValueError("The crop position is two shares of the picture, each between 0 and 1")
+    """One entry per clip: the source size, then each smaller size named in `compare`.
+
+    `presets` are measured presets, at most one per picture size; they give each size its byte
+    forecast. `preview` writes one still per size of one clip, `at` seconds in.
+    """
+    size = parse_delivery(delivery, position)
+    measured: dict[str, dict[str, Any]] = {}
+    for document in presets:
+        preset = inspect_preset(document)["preset"]
+        name = preset["settings"].get("resolution", "original")
+        name = "source" if name == "original" else name
+        if measured.setdefault(name, preset) is not preset:
+            raise ValueError(f"Give one preset per picture size; two are for {name}")
+    if preview:
+        if not source.is_file():
+            raise ValueError("A preview needs one clip, not a folder")
+        if not at >= 0:
+            raise ValueError("--at must be zero or more seconds")
     if unknown := set(compare) - set(SMALLER_SIZES):
         raise ValueError(f"Compare only {', '.join(SMALLER_SIZES)}; not {sorted(unknown)[0]}")
-    size = (int(found[1]), int(found[2]))
     paths = [source] if source.is_file() else candidates(source)
     names = [p.name if source.is_file() else p.relative_to(source).as_posix() for p in paths]
     protected = {Path(name).as_posix() for name in keep}
@@ -162,16 +272,27 @@ def reframe(
     if missing := protected - set(names):
         raise ValueError(f"No clip to protect named {sorted(missing)[0]}")
     ordered = tuple(name for name in SMALLER_SIZES if name in compare)
+    clips: list[dict[str, Any]] = []
+    for name, path in zip(names, paths):
+        clip = _clip(path, size, position, ordered, name in protected, ffprobe)
+        if "sizes" in clip and name not in protected:
+            info = probe(path, ffprobe)
+            for row in clip["sizes"]:
+                row["estimate"] = _estimate(path, info, measured.get(row["size"]), ffprobe)
+        clips.append({"file": name, **clip})
+    stills = []
+    if preview:
+        if "sizes" not in clips[0]:
+            raise ValueError(f"No preview: {clips[0]['reason']}")
+        stills = _stills(source, clips[0]["sizes"], size, at, preview, ffmpeg)
     return {
         "delivery": {"width": size[0], "height": size[1]},
         "position": list(position) if position else None,
         "limits": [
-            "Picture geometry only: quality, text, faces and file size were not checked",
+            "Quality, text and faces were not checked; byte figures are forecasts from presets",
             "Each clip is a full take; nothing was changed or approved",
         ],
-        "clips": [
-            {"file": name, **_clip(path, size, position, ordered, name in protected, ffprobe)}
-            for name, path in zip(names, paths)
-        ],
-        "untrusted_fields": ["clips[].file"],
+        "clips": clips,
+        "stills": stills,
+        "untrusted_fields": ["clips[].file", "stills[].path"],
     }
