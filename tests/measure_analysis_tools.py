@@ -679,6 +679,8 @@ def picks(binary: str, root: Path, reels: int) -> None:
 
     Every clip is scored once per quality, so a reel's preset is the smallest one at which
     all its chosen sections reach VMAF 93. Nothing is tuned, validated or timed here.
+    A clip played once is shorter than the gap between two looks, so a chosen window often
+    straddles two clips. Played twice, it fills the window more often.
     """
     seconds, floor = 5, 93
     qualities = range(29, 13, -3)
@@ -708,31 +710,28 @@ def picks(binary: str, root: Path, reels: int) -> None:
 
     with ThreadPoolExecutor(8) as pool:
         scores = dict(zip(REEL, pool.map(score, REEL)))
-    variants = ("current", "added", "replaced")
-    totals = {v: dict(found=0, missed=0, false_picks=0, encoded_seconds=0) for v in variants}
-    presets: dict[str, list[int]] = {v: [] for v in variants}
-    for seed in range(reels):
+
+    def compare_reel(layout: tuple[int, int]) -> dict:
+        plays, seed = layout
         order = list(REEL)
         if seed:
             random.Random(seed).shuffle(order)
-        listing = root / "reel.txt"
-        listing.write_text("".join(f"file '{name}-5s.mkv'\n" for name in order))
-        reel = root / f"reel-{seed}.mkv"
+        listing, reel = root / f"reel-{plays}-{seed}.txt", root / f"reel-{plays}-{seed}.mkv"
+        listing.write_text("".join(f"file '{name}-5s.mkv'\n" * plays for name in order))
         ffmpeg(
             binary,
             *("-f", "concat", "-i", listing.name, "-c", "copy", reel.name),
             cwd=root,
         )
+        levels = {q: [v for name in order for v in scores[name][q] * plays] for q in qualities}
 
         def weak(starts: list[float]) -> tuple[int, list[str]]:
             """The preset these sections lead to, and the clips it leaves below the floor."""
-
-            def level(quality: int, start: float) -> float:
-                frames = [v for name in order for v in scores[name][quality]]
-                first = round(start * FPS)
-                return mean(frames[first : first + seconds * FPS])
-
-            passing = [q for q in qualities if all(level(q, s) >= floor for s in starts)]
+            size = seconds * FPS
+            chosen = [round(start * FPS) for start in starts]
+            passing = [
+                q for q in qualities if all(mean(levels[q][i : i + size]) >= floor for i in chosen)
+            ]
             quality = passing[0] if passing else qualities[-1]
             return quality, [n for n in order if mean(scores[n][quality]) < floor]
 
@@ -743,8 +742,8 @@ def picks(binary: str, root: Path, reels: int) -> None:
             "added": scenes,
             "replaced": replace_redundant(scenes, 3),
         }
-        base = weak([s["start"] for s in chosen["current"]])
-        print(json.dumps(dict(reel=seed, order=order, weak_at_current=base[1])), flush=True)
+        base = set(weak([s["start"] for s in chosen["current"]])[1])
+        rows = {}
         for variant, sections in chosen.items():
             starts = [s["start"] for s in sections]
             quality, missed = weak(starts)
@@ -755,21 +754,43 @@ def picks(binary: str, root: Path, reels: int) -> None:
                 for s in hard
                 if weak([t for t in starts if t != s["start"]])[0] == quality
             ]
-            total = totals[variant]
-            total["found"] += len(set(base[1]) - set(missed))
-            total["missed"] += len(missed)
-            total["false_picks"] += len(false)
-            total["encoded_seconds"] += seconds * len(sections)
-            presets[variant].append(quality)
-            row = dict(
-                variant=variant,
-                sections={s["start"]: s["role"] for s in sections},
+            rows[variant] = dict(
+                sections={
+                    s["start"]: f"{s['role']}: {order[int(s['start'] // (seconds * plays))]}"
+                    for s in sections
+                },
                 quality=quality,
+                found=sorted(base - set(missed)),
                 missed=missed,
+                newly_weak=sorted(set(missed) - base),
                 false_picks=false,
+                encoded_seconds=seconds * len(sections),
             )
-            print(json.dumps(row), flush=True)
-    print(json.dumps(dict(reels=reels, totals=totals, presets=presets)))
+        return rows
+
+    for plays in (1, 2):
+        with ThreadPoolExecutor(6) as pool:
+            results = list(pool.map(compare_reel, [(plays, seed) for seed in range(reels)]))
+        for seed, rows in enumerate(results):
+            print(json.dumps(dict(plays=plays, reel=seed, **rows)))
+        for variant in results[0]:
+            rows = [r[variant] for r in results]
+            total = {
+                k: sum(len(r[k]) for r in rows)
+                for k in ("found", "missed", "newly_weak", "false_picks")
+            }
+            seconds_encoded = sum(r["encoded_seconds"] for r in rows)
+            print(
+                json.dumps(
+                    dict(
+                        section_seconds=seconds * plays,
+                        variant=variant,
+                        **total,
+                        encoded_seconds=seconds_encoded,
+                        presets=[r["quality"] for r in rows],
+                    )
+                )
+            )
 
 
 if __name__ == "__main__":

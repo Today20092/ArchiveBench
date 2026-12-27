@@ -141,6 +141,25 @@ A 140 s reel of 14 clips, 1280×720 10-bit HEVC, 3,500 frames, 133 MB. Each scan
 - **Best next step for #74:** keep the sparse sampler and add "darkest" and "flattest" windows to its picks. This needs its own test on footage.
 - **Operator review time was not measured.** No person took part. As a rough guide, A gives nothing to review, B 8 events and C 55.
 
+### Darkest and flattest picks
+
+Follow-up for #74, run 2026-12-27 with `uv run tests/measure_analysis_tools.py picks` (about 2 minutes). The 14 clips above, 5 s each, were joined in 12 different orders, with each clip played once (5 s sections) or twice (10 s sections). A reel's preset is the most compressed libx264 setting (CRF 14 to 29 in steps of 3) at which every chosen section reaches VMAF 93. Totals over 12 reels:
+
+| Sections | Picks | Lifted over the floor | Still or newly weak | Newly weak | Picks that changed nothing | Seconds encoded per setting |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 5 s | Three, as before | – | 27 | – | – | 180 |
+| 5 s | **Plus darkest and flattest** | 6 | 21 | 0 | 10 of 15 | 255 (+42%) |
+| 5 s | Same number, replacing similar picks | 6 | 33 | 12 | 9 of 15 | 180 |
+| 10 s | Three, as before | – | 20 | – | – | 180 |
+| 10 s | **Plus darkest and flattest** | 1 | 19 | 0 | 12 of 13 | 245 (+36%) |
+| 10 s | Same number, replacing similar picks | 1 | 20 | 1 | 12 of 13 | 180 |
+
+- **Added, not replaced.** Replacing lifts the same sections but drops picks that were holding the quality up.
+- **The gain is small.** The sampler looks at six moments, and a weak section between them stays unseen. Low light was the weak section left most often.
+- **Flattest rarely mattered:** 11 of its 12 picks changed nothing, against 11 of 16 for darkest.
+- **Scan time** on a 140 s 720p reel with both added: 2.01 s (1.88–2.06) against 1.58 s (1.57–1.64), five alternating rounds. The extra is two thumbnails.
+- The 10 s layout was added after the 5 s result, because most 5 s windows straddled two clips.
+
 ### Added loss in matched pairs
 
 Same clips, output against its source, middle of the clip (3–7 s). `cambi_full_reference` is the added banding.

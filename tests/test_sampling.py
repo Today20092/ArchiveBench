@@ -1,7 +1,10 @@
+import json
+import sys
 from pathlib import Path
 from subprocess import CompletedProcess
 
 from archivebench import progressive
+from archivebench.cli import main
 from archivebench.progressive import suggest_scenes
 from archivebench.validation import validation_sections
 
@@ -219,3 +222,28 @@ def test_footage_with_no_spare_window_keeps_its_exact_picks(tmp_path, monkeypatc
         (0, "clip.mp4 (representative)", "Near typical brightness, detail and motion"),
         (5, "clip.mp4 (demanding)", "Higher motion, detail or shadow variation"),
     ]
+
+
+def test_bench_names_its_sections_and_a_rerun_keeps_the_saved_ones(tmp_path, monkeypatch, capsys):
+    footage, output = tmp_path / "footage", tmp_path / "run"
+    footage.mkdir()
+    output.mkdir()
+    _folder(footage, monkeypatch, {"clip.mp4": ("24/1", "yuv420p")}, duration=60)
+    _observed(monkeypatch, {"clip.mp4": {18: (10, 2, 0), 27: (200, 3, 0)}})
+    plans = []
+    monkeypatch.setattr(progressive, "run_progressive", lambda plan, out: plans.append(plan) or {})
+    command = ["archivebench", "--json", "bench", str(footage / "clip.mp4"), "--output"]
+    command += [str(output), "--goal", "smallest", "--encoder", "libx264"]
+    monkeypatch.setattr(sys, "argv", command)
+    main()
+    assert len(plans[0]["samples"]) == 5
+    shown = capsys.readouterr().err
+    assert "Sections to encode for each setting: 5 (25 s of footage)" in shown
+    assert "clip.mp4 (darkest) at 18 s: Darkest of 6 windows looked at" in shown
+    # A run saved before the darkest and flattest picks existed holds three sections.
+    saved = {**plans[0], "samples": plans[0]["samples"][:3]}
+    results = {"strategy": "progressive", "config": saved}
+    (output / "results.json").write_text(json.dumps(results), encoding="utf-8")
+    main()
+    assert plans[1]["samples"] == saved["samples"]
+    assert "for each setting: 3 (15 s" in capsys.readouterr().err

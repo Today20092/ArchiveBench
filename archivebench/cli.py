@@ -1847,6 +1847,14 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         bench_config["purpose"] = args.purpose
                     if args.prior_run:
                         bench_config["prior_seed"] = prior_suggestion(args.prior_run, bench_config)
+                footage = sum(float(s["seconds"]) for s in scenes)
+                print(
+                    f"Sections to encode for each setting: {len(scenes)} ({footage:g} s of footage)",
+                    file=sys.stderr,
+                )
+                for scene in scenes:
+                    note = f": {scene['reason']}" if scene.get("reason") else ""
+                    print(f"  {scene['label']} at {scene['start']:g} s{note}", file=sys.stderr)
                 value = run_progressive(bench_config, args.output)
             if args.json:
                 next_cmds = [
