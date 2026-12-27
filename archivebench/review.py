@@ -10,7 +10,8 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from .core import digest, locked, reference_sha, run, save
+from .core import digest, reference_sha, run, save
+from .locks import locked
 
 
 CAVEATS = (

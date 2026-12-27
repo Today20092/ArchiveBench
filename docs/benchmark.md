@@ -69,7 +69,7 @@ Rerun the same benchmark command to resume. Successful trials and screening outp
 
 The time budget applies per invocation, including encoding, scoring and reference creation. Source hashing, preflight and process teardown can add wall-clock time. Repeated invocations can continue a budget-limited experiment. Screen timeouts are recorded as failures.
 
-Only one process may use a run or archive folder at a time. A `.lock` file records the process ID. After an abrupt shutdown, remove it only after checking that the recorded process is no longer running.
+Only one process may use a run or archive folder at a time. A `.lock` file records the process ID, and `.lock-owner` the computer. After a crash, the next command on the same computer sees that the process is gone and clears the lock itself. A lock written by an older version or by another computer sharing the folder stays: remove it only after checking that no run uses the folder.
 
 ## Share a report
 

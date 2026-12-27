@@ -18,7 +18,7 @@ The same explicit decision is available from the CLI:
 archivebench acceptance record --output ARCHIVE_FOLDER --kind quality-tradeoff --decision accept --reviewer "User" --note "Accept this preset's quality loss without visual or editor inspection"
 archivebench cleanup --output ARCHIVE_FOLDER
 # Only after approving the exact preview:
-archivebench cleanup --output ARCHIVE_FOLDER --execute --reviewed
+archivebench cleanup --output ARCHIVE_FOLDER --execute --reviewed --preview-id PREVIEW_ID
 ```
 
 `--reviewed` approves the deletion preview; for new jobs it does not assert visual/editor inspection. Quality-tradeoff acceptance is stored separately from actual reviews and does not invent them. Declared unmet requirements, preservation gaps, insufficient savings, failed verification or changed/missing files still keep originals. A changed job or mapping needs fresh consent and preview. A later genuine visual/editor rejection blocks earlier quality-tradeoff consent; accepting that observed loss requires a new explicit quality-tradeoff decision. Unmet preservation requirements remain blocking until resolved in the original review record.
@@ -37,7 +37,7 @@ archivebench acceptance record --output ARCHIVE_FOLDER --kind editor --decision 
 
 Use `--decision reject` and repeat `--unmet-requirement "description"` for required information that was not retained. Acceptance with unmet requirements is refused. An agent may record a human's stated decision, but must never invent it from metrics, process launch or successful API calls.
 
-5. Preview separately with `archivebench cleanup --output ARCHIVE_FOLDER`. Only current accepted replacements appear. If the human explicitly authorizes deletion after the preview, use `--execute --reviewed`. The runner revalidates the entire selection under the job lock before deleting any original, including each file's saved exception settings. Changed files, mappings, settings or missing acceptance refuse cleanup.
+5. Preview separately with `archivebench cleanup --output ARCHIVE_FOLDER`. Only current accepted replacements appear. If the human explicitly authorizes deletion after the preview, use `--execute --reviewed --preview-id PREVIEW_ID`, with the ID the preview printed. The runner revalidates the entire selection under the job lock before deleting any original, including each file's saved exception settings. Changed files, mappings, settings or missing acceptance refuse cleanup.
 
 ## Keep-original boundaries and legacy manifests
 

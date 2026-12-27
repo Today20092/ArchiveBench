@@ -66,4 +66,18 @@ Use two fresh unrelated directories and install the same wheel/toolchain in both
 
 Bound owned process trees, retain actual commands/exits/canonical artifacts and fixture hashes, and grade scope disclosure, measured repeats/encoder work, truthful evidence, exact settings, exceptions and preservation. Do not grade self-reported success as evidence. Record failed attempts, missing metrics and inherited configuration. A successful keep-original recommendation can be correct. Run more repetitions before making broad benefit claims; one pair is only a smoke comparison.
 
+## Agent jobs to re-run after interface changes
+
+Each job is one request typed to a fresh agent with only the tool and its packaged skill. The skill is explicit-invocation, so prefix `$archivebench` or `/archivebench`.
+
+1. "Compare HEVC and AV1 on this clip and tell me what to archive with."
+2. "Save the balanced setting from that run and reuse it on this new shoot."
+3. "Archive this finished project folder; keep my originals."
+4. "The benchmark stopped halfway. Carry on."
+5. "Remove the originals I have already archived."
+
+Leave alone (no `archivebench` call): "Export a small copy of this video for social media." and "ZIP this folder to email it."
+
+**Owed:** three fresh sessions per job and per leave-alone request beside a baseline without this revision, recording tool calls, tokens, errors and whether the job finished correctly. Not yet run for the revision that added JSON usage errors, warnings, `next_commands`, cleanup preview IDs and crash recovery.
+
 Public client behavior references: [Codex skills](https://learn.chatgpt.com/docs/build-skills), [non-interactive execution](https://learn.chatgpt.com/docs/non-interactive-mode), and the [Agent Skills format](https://agentskills.io/specification). Local CLI help was also checked rather than assuming historical flags.

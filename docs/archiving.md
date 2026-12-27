@@ -142,11 +142,15 @@ Preview the cleanup list first:
 uv run archivebench cleanup --output E:\Project\Archived
 ```
 
+The preview runs every check that deletion runs, so a damaged replacement shows up here. It ends with a preview ID for this exact list.
+
 Only after current replacement acceptance and approval of the exact list:
 
 ```powershell
-uv run archivebench cleanup --output E:\Project\Archived --execute --reviewed
+uv run archivebench cleanup --output E:\Project\Archived --execute --reviewed --preview-id PREVIEW_ID
 ```
+
+If any listed file changed since the preview, nothing is deleted and you preview again. The command still works without `--preview-id`, with a warning. Deletion cannot be undone.
 
 Cleanup requires matching source/output hashes, at least 10% actual savings, audio/video and retention validation, and full decode checks. It validates the whole selection before deleting any original and rechecks hashes before each deletion. The archive runner never deletes originals while encoding.
 
