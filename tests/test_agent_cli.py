@@ -1,8 +1,11 @@
+import argparse
 import json
 import shlex
 import sys
 
-from archivebench import cli
+import pytest
+
+from archivebench import cli, progressive
 from archivebench.core import run
 from archivebench.presets import encoder_options, resolve_settings, starter_paths
 
@@ -93,8 +96,6 @@ def test_keep_reasons_have_codes_and_fixes(tmp_path, monkeypatch, capsys):
 
 
 def test_invalid_flag_combination_is_refused_with_a_reason(tmp_path, monkeypatch, capsys):
-    import pytest
-
     card, job = make_card(tmp_path), tmp_path / "job.json"
     argv = ["archivebench", "--json", "job", "create", str(job), "--source", str(card)]
     argv += ["--output", str(tmp_path / "out"), "--preset", str(starter_paths()[0])]
@@ -111,11 +112,127 @@ def test_edited_preset_points_to_job_flags():
 
     document = json.loads(starter_paths()[0].read_text(encoding="utf-8"))
     document["settings"]["container"] = "mov"
-    import pytest
-
     with pytest.raises(ValueError, match="--container/--timecode/--data/--audio"):
         resolve_settings(document)
     assert keep_reason("Data stream 1 (rtmd) needs a data policy: preserve (MOV) or drop") == {
         "reason": "camera_data_policy",
         "fix": "--data preserve (with --container mov) or --data drop",
     }
+
+
+def cli_error(monkeypatch, capsys, *args, code=1):
+    with pytest.raises(SystemExit) as exit_info:
+        cli_json(monkeypatch, capsys, *args)
+    assert exit_info.value.code == code
+    return json.loads(capsys.readouterr().err)
+
+
+def fake_bench(monkeypatch, result):
+    scene = {"path": "clip.mov", "label": "clip", "start": 0, "seconds": 5}
+    monkeypatch.setattr(progressive, "suggest_scenes", lambda *a, **k: [scene])
+    monkeypatch.setattr(progressive, "run_progressive", lambda config, output: result)
+
+
+def test_usage_errors_are_one_json_document(monkeypatch, capsys):
+    error = cli_error(monkeypatch, capsys, "bench", "--depht", "scout", code=2)
+    assert set(error) == {"reason", "message", "hint", "usage", "next"}
+    assert error["reason"] == "usage_error" and error["next"] == ["archivebench bench --help"]
+
+
+def test_json_is_accepted_after_the_command(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["archivebench", "scan", str(tmp_path), "--json"])
+    cli.main()
+    assert json.loads(capsys.readouterr().out) == []
+
+
+def test_unknown_names_offer_the_closest_one(tmp_path, monkeypatch, capsys):
+    (tmp_path / "clip.mov").touch()
+    run_args = ["--output", str(tmp_path / "run")]
+    source = str(tmp_path / "clip.mov")
+    error = cli_error(monkeypatch, capsys, "bench", source, *run_args, "--encoder", "libx256")
+    assert error["reason"] == "invalid_input" and error["closest"] == "libx265"
+    assert "libx265" in error["valid"] and "--encoder libx265" in error["next"][0]
+    error = cli_error(monkeypatch, capsys, "bench", source, *run_args, "--lane", "match-sourse")
+    assert error["closest"] == "match-source"
+    error = cli_error(monkeypatch, capsys, "bench", str(tmp_path / "clip.mo"), *run_args)
+    assert error["reason"] == "file_error" and error["closest"] == source
+    job = ["job", "create", str(tmp_path / "job.json"), "--source", str(tmp_path)]
+    job += ["--output", str(tmp_path / "out"), "--preset", str(tmp_path / "balanced.json")]
+    error = cli_error(monkeypatch, capsys, *job)
+    assert error["starter_presets"] == [str(path) for path in starter_paths()]
+
+
+def test_held_lock_names_its_file_and_process(tmp_path):
+    lock = tmp_path / ".lock"
+    lock.write_text("123", encoding="utf-8")
+    error = cli.failure(FileExistsError(17, "File exists", str(lock)), ["benchmark"])
+    assert error["lock"] == str(lock) and error["pid"] == 123
+
+
+def test_bench_reports_skipped_work_and_keeps_choices(tmp_path, monkeypatch, capsys):
+    (tmp_path / "clip.mov").touch()
+    skipped = [{"encoder": "libx265", "reason": "x" * 1000}] * 25
+    fake_bench(monkeypatch, {"status": "completed", "trials": [], "skipped": skipped})
+    summary = cli_json(
+        monkeypatch,
+        capsys,
+        *("bench", str(tmp_path / "clip.mov"), "--output", str(tmp_path / "run")),
+        *("--depth", "scout", "--encoder", "libx265", "--lane", "match-source"),
+    )
+    assert summary["skipped_count"] == 25 and summary["skipped_truncated"] is True
+    assert len(summary["skipped"]) == 20 and len(summary["skipped"][0]["reason"]) == 300
+    assert "--depth quick --lane match-source --encoder libx265" in summary["next"][1]
+    # The shape callers parse; fields are only ever added.
+    assert set(summary) == set(
+        "status results skipped_count skipped skipped_truncated output report completed_trials "
+        "session_seconds selected_encoders validation_status scoring_backends pareto_analysis "
+        "advisories telemetry warnings preset_pack next".split()
+    )
+
+
+def test_pack_save_says_what_differs_from_the_request(tmp_path, monkeypatch, capsys):
+    preset = json.loads(starter_paths()[0].read_text(encoding="utf-8"))
+    slot = {"id": "balanced", "label": "Balanced", "encoder": "libx265", "quality": 24}
+    results = tmp_path / "results.json"
+    pack = {"slots": [{**slot, "preset": preset}]}
+    results.write_text(json.dumps({"preset_pack": pack}), encoding="utf-8")
+    args = ["pack", str(results), "--save", str(tmp_path / "library")]
+    first = cli_json(monkeypatch, capsys, *args)
+    assert set(first) == {"saved", "warnings", "next", "next_needs_values"}
+    assert first["warnings"] == []
+    # A rerun returns the same file instead of a numbered copy.
+    assert cli_json(monkeypatch, capsys, *args)["saved"] == first["saved"]
+    path = tmp_path / "library" / "balanced-libx265-q24.json"
+    path.write_text("{}", encoding="utf-8")
+    renamed = cli_json(monkeypatch, capsys, *args)
+    assert renamed["saved"][0]["requested_path"] == str(path)
+    assert "holds other settings" in renamed["warnings"][0]
+    missed = cli_json(monkeypatch, capsys, *args, "--slots", "balancd")
+    assert missed["saved"] == [] and "Did you mean balanced?" in missed["warnings"][0]
+
+
+def test_job_says_which_flags_it_ignored(tmp_path, monkeypatch, capsys):
+    card, job = make_card(tmp_path), tmp_path / "job.json"
+    paths = ["--source", str(card), "--output", str(tmp_path / "out")]
+    paths += ["--preset", str(starter_paths()[0])]
+    assert cli_json(monkeypatch, capsys, "job", "create", str(job), *paths)["warnings"] == []
+    report = cli_json(monkeypatch, capsys, "job", "inspect", str(job), "--container", "mov")
+    assert report["warnings"][0].startswith("--container has no effect on job inspect")
+
+
+def test_setup_without_input_names_the_command_that_needs_none(monkeypatch, capsys):
+    def no_input(*_):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", no_input)
+    error = cli_error(monkeypatch, capsys, "setup")
+    assert error["reason"] == "invalid_input" and "--depth scout" in error["message"]
+
+
+def test_every_command_help_leads_with_an_example_that_parses():
+    parser = cli.build_parser()
+    [commands] = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    assert set(cli.EXAMPLES) == set(commands.choices)
+    for name, command in commands.choices.items():
+        assert command.description.startswith(f"Example: {cli.EXAMPLES[name]}\n")
+        parser.parse_args(shlex.split(cli.EXAMPLES[name])[1:])

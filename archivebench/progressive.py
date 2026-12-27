@@ -1107,14 +1107,23 @@ def save_pack_to_library(
         )
         stem = f"{_slug(slot['id'])}{variant_part}-{_slug(slot['encoder'])}{effort_part}-q{int(slot['quality'])}"
         path = dest_dir / f"{stem}.json"
-        if not overwrite and path.exists():
+        requested = path
+        if not overwrite:
+            # A rerun reuses an identical file instead of piling up numbered copies.
+            content = json.dumps(preset, indent=2, allow_nan=False)
             suffix_num = 2
-            while (dest_dir / f"{stem}-{suffix_num}.json").exists():
+            while path.exists() and path.read_text(encoding="utf-8") != content:
+                path = dest_dir / f"{stem}-{suffix_num}.json"
                 suffix_num += 1
-            path = dest_dir / f"{stem}-{suffix_num}.json"
         core.save(path, preset)
         saved.append(
-            {"id": slot["id"], "label": slot["label"], "name": preset["name"], "path": str(path)}
+            {
+                "id": slot["id"],
+                "label": slot["label"],
+                "name": preset["name"],
+                "path": str(path),
+                **({"requested_path": str(requested)} if path != requested else {}),
+            }
         )
     return saved
 
