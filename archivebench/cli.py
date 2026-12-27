@@ -1057,7 +1057,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--count",
         type=int,
         default=3,
-        help="Number of scenes, 1 to 6. From 2 up, the darkest section can add one (six in all)",
+        help="Number of scenes, 1 to 6. From 2 up, the darkest and grainiest sections can add one each (six in all)",
     )
     scenes_cmd.add_argument(
         "--sample-seconds", type=float, default=5.0, help="Length of each scene"
@@ -1150,7 +1150,7 @@ def build_parser() -> argparse.ArgumentParser:
     pbench.add_argument(
         "--scenes",
         type=int,
-        help="Tuning sections (default one, up to three for a single goal). From 2 up, the darkest section can add one (six in all)",
+        help="Tuning sections (default one, up to three for a single goal). From 2 up, the darkest and grainiest sections can add one each (six in all)",
     )
     pbench.add_argument(
         "--scoring",
@@ -2135,8 +2135,11 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             if args.json and not args.thumbnails:
                 scenes = [{k: v for k, v in s.items() if k != "thumbnail"} for s in scenes]
                 thumbnails_omitted = True
+            scan = scenes[0].get("scan") if scenes else None
+            scenes = [{k: v for k, v in s.items() if k != "scan"} for s in scenes]
             payload = {
                 "scenes": scenes,
+                "scan": scan,
                 "thumbnails_omitted": thumbnails_omitted,
                 "next": [
                     shlex.join(
@@ -2317,6 +2320,15 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     f"Sections to encode for each setting: {len(scenes)} ({footage:g} s of footage)",
                     file=sys.stderr,
                 )
+                if not existing_samples and scenes and "scan" in scenes[0]:
+                    scan = scenes[0]["scan"]
+                    print(
+                        f"Scan: {scan['seconds']:g} s, {len(scan['not_looked_at'])} windows "
+                        f"not looked at (limit {scan['limit_seconds']:g} s), "
+                        f"{len(scan['outliers'])} outliers; "
+                        "`scenes` names them and what no section covers",
+                        file=sys.stderr,
+                    )
                 for scene in scenes:
                     note = f": {scene['reason']}" if scene.get("reason") else ""
                     print(f"  {scene['label']} at {scene['start']:g} s{note}", file=sys.stderr)
