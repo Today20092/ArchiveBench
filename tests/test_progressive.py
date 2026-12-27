@@ -994,7 +994,7 @@ def test_dropped_encoder_does_not_choose_the_scoring_group(
     notes = analyze(result)["scoring_notes"]
     backend = "libvmaf_cuda" if second_mode == "auto" else "libvmaf"
     assert f"backend {backend}." in next(iter(notes.values()))
-    monkeypatch.setattr(progressive.core, "reference_sha", lambda _: "sample-1")
+    monkeypatch.setattr(progressive.core, "reference_sha", lambda *_: "sample-1")
     for quality in (22, 20):
         refined = refine_progressive(
             tmp_path / "a",
@@ -1085,7 +1085,7 @@ def test_refinement_checks_run_identity_before_adding_trials(
     run("quick")
     folder = tmp_path / "a"
     snapshot = (folder / "results.json").read_bytes()
-    monkeypatch.setattr(progressive.core, "reference_sha", lambda _: "sample-1")
+    monkeypatch.setattr(progressive.core, "reference_sha", lambda *_: "sample-1")
     if changed == "source":
         Path(synthetic_thorough["samples"][0]["path"]).write_bytes(b"changed")
     else:

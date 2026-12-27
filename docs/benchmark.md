@@ -43,6 +43,8 @@ The separate progressive cache indexes measurements by reference content, output
 
 During preparation, `bench` hashes each lossless tuning or fresh reference once and uses that SHA-256 for the trial lookup. On reuse it reads the reference again and checks the saved hash, even if the file size is unchanged. Keep the original run intact if verification fails.
 
+If ArchiveBench says that Rec.709 reference handling changed, choose a new output folder. Older runs remain readable. When the container declares Rec.709 primaries, transfer and matrix but decoded frames lack those tags, older lossless references could contain converted pixels. ArchiveBench now preserves the decoded samples when it labels those references and excludes older measurements for that color declaration from reuse. A matching file hash alone cannot detect a conversion that happened while creating the file.
+
 ### Check scene coverage
 
 `scenes` groups clips by recording mode, including camera model when available. It samples across groups before taking more clips from a group. Check `group`, `reason`, `selection_method`, `observations`, `untested_groups` and `untested_sources`. Counts describe the suggestions. Check the actual selected sections again after changing them.

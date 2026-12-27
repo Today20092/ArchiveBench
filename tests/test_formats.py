@@ -509,9 +509,14 @@ def test_no_invented_color_tags():
     )
     assert "-bsf:v:0" not in color_args(video, "av1")
     assert "-bsf:v:0" not in color_args(video)
+    assert color_args(video, "ffv1") == [
+        "-vf",
+        "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=pc",
+    ]
     for field in ("color_transfer", "color_primaries", "color_space"):
         for value in (None, "unknown", "unspecified", "bt470bg"):
             assert "-bsf:v:0" not in color_args({**video, field: value}, "hevc")
+            assert "-vf" not in color_args({**video, field: value}, "ffv1")
 
 
 def test_odd_sizes_and_nvenc_limits_give_actionable_reasons():

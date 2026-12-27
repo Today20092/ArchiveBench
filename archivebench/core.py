@@ -208,11 +208,26 @@ def inspect_source(path: Path, start: float, seconds: float, ffprobe: str) -> di
     return video
 
 
-def color_args(video: dict[str, Any], codec: str | None = None) -> list[str]:
-    args: list[str] = []
-    signal_rec709 = codec in ("h264", "hevc") and all(
+# Older references could contain an implicit matrix conversion, even if their
+# codec was lossless and their hashes still match.
+REC709_POLICY = "native-samples-v1"
+
+
+def declares_rec709(video: dict[str, Any]) -> bool:
+    return all(
         video.get(key) == "bt709" for key in ("color_primaries", "color_transfer", "color_space")
     )
+
+
+def color_args(video: dict[str, Any], codec: str | None = None) -> list[str]:
+    args: list[str] = []
+    if codec == "ffv1" and declares_rec709(video):
+        # FFV1 references have no AVC/HEVC headers. Mark the frames in place.
+        params = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+        if video.get("color_range") in ("tv", "pc"):
+            params += f":range={video['color_range']}"
+        return ["-vf", params]
+    signal_rec709 = codec in ("h264", "hevc") and declares_rec709(video)
     for key, flag in [
         ("color_range", "-color_range"),
         ("color_space", "-colorspace"),
@@ -272,15 +287,18 @@ def file_version(path: Path) -> tuple[int, int, int]:
     return stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
-def reference_sha(reference: Path) -> str | None:
-    """The sha256 recorded beside a sample reference, or None if missing or the file changed."""
+def reference_sha(reference: Path, video: dict[str, Any] | None = None) -> str | None:
+    """Verify a saved reference. New measurements also require compatible color handling."""
     identity = reference.with_name("reference.json")
     if not reference.is_file() or not identity.is_file():
         return None
     marker = file_version(identity)
     try:
-        recorded = json.loads(identity.read_text(encoding="utf-8"))["sha256"]
+        metadata = json.loads(identity.read_text(encoding="utf-8"))
+        recorded = metadata["sha256"]
     except ValueError, KeyError, TypeError:
+        return None
+    if video and declares_rec709(video) and metadata.get("rec709_policy") != REC709_POLICY:
         return None
     before = file_version(reference)
     if digest(reference) != recorded or before != file_version(reference):
@@ -309,9 +327,12 @@ def sample_reference_with_sha(
     directory.mkdir(exist_ok=True)
     reference = directory / "reference.mkv"
     if reference.exists():
-        sha = reference_sha(reference)
+        sha = reference_sha(reference, video)
         if sha is None:
-            raise ValueError(f"Cached reference is unverified or changed: {directory.name}")
+            raise ValueError(
+                f"Cached reference is unverified or changed: {directory.name}. "
+                "Choose a new output folder."
+            )
         return reference, sha
     frames = video["width"] * video["height"] * 4 * video["frames"]
     if shutil.disk_usage(directory).free < frames + 256 * 1024**2:
@@ -350,7 +371,7 @@ def sample_reference_with_sha(
     if not used_x264:
         run(
             base_cmd
-            + ["-c:v", "ffv1", "-level", "3", "-pix_fmt", pix_fmt, *color_args(video)]
+            + ["-c:v", "ffv1", "-level", "3", "-pix_fmt", pix_fmt, *color_args(video, "ffv1")]
             + [str(temporary)],
             timeout,
         )
@@ -360,7 +381,10 @@ def sample_reference_with_sha(
     # Never publish the digest of a replacement as proof for the next resume.
     if before != file_version(reference):
         raise ValueError(f"Reference changed during preparation: {directory.name}")
-    save(reference.with_name("reference.json"), {"sha256": sha})
+    metadata = {"sha256": sha}
+    if declares_rec709(video):
+        metadata["rec709_policy"] = REC709_POLICY
+    save(reference.with_name("reference.json"), metadata)
     if before != file_version(reference):
         raise ValueError(f"Reference changed during preparation: {directory.name}")
     return reference, sha
@@ -1117,7 +1141,7 @@ def _benchmark(config: dict[str, Any], output: Path) -> dict[str, Any]:
                     "ffv1",
                     "-pix_fmt",
                     video["pix_fmt"],
-                    *color_args(video),
+                    *color_args(video, "ffv1"),
                     str(screen_reference),
                 ],
                 remaining(),

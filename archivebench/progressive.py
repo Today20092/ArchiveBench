@@ -267,9 +267,13 @@ def _cache_base_key(
     environment: dict[str, Any],
 ) -> str:
     controls = options(encoder, quality, target["pix_fmt"], effort=effort)
+    # A bit-identical reference does not prove that a past encode used the
+    # current signaling policy. Retain the original cache key for other inputs.
+    color = {"rec709_policy": core.REC709_POLICY} if core.declares_rec709(target) else {}
     return core.fingerprint(
         {
             "protocol": 1,
+            **color,
             "reference_sha": ref_sha,
             "target": {
                 "pix_fmt": target["pix_fmt"],
@@ -1717,6 +1721,10 @@ def _checked_inputs(
     result: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, str]]:
     """Resume and point refinement must measure the same sources on the same setup."""
+    if result.get("rec709_policy") != core.REC709_POLICY and any(
+        core.declares_rec709(sample.get("video", {})) for sample in result.get("samples", [])
+    ):
+        raise ValueError("Rec.709 reference handling changed. Choose a new output folder.")
     config = result["config"]
     ffmpeg = config.get("ffmpeg", "ffmpeg")
     ffprobe = config.get("ffprobe", "ffprobe")
@@ -2073,6 +2081,7 @@ def run_progressive(
             )
             result.update(
                 identity=identity,
+                rec709_policy=core.REC709_POLICY,
                 tools=versions,
                 environment=environment,
                 source_fingerprints={**result.get("source_fingerprints", {}), **source_fps},
@@ -2997,10 +3006,10 @@ def refine_progressive(
             idx = int(sid.split("-")[-1]) - 1
             sample_cfg = config["samples"][idx]
             ref_path = output / sid / "reference.mkv"
-            ref_sha = core.reference_sha(ref_path)
+            video = sample_meta["video"]
+            ref_sha = core.reference_sha(ref_path, video)
             if ref_sha is None:
                 raise ValueError(f"Reference missing or changed for {sid}")
-            video = sample_meta["video"]
             target = output_video(video, {**variant, "encoder": encoder})
             trial = _measure_trial(
                 result=result,
