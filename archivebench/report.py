@@ -7,7 +7,7 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
-from . import brand
+from . import brand, optimization
 from .formats import format_variants
 from .media import safe_asset_path
 from .validation import quality_targets
@@ -60,6 +60,24 @@ def public_result(result: dict[str, Any]) -> dict[str, Any]:
     # Capability diagnostics include device identifiers, executable and source paths.
     # Keep that detailed evidence in local canonical results, not portable reports.
     value.pop("capabilities", None)
+    value.pop("source_fingerprints", None)
+    floor = None
+    if value["config"].get("strategy") == "progressive":
+        from .progressive import _config_key, aggregate_configs, build_preset_pack, saved_floor
+
+        # Check intervals and resolved output properties before removing local paths.
+        rows = {_config_key(r): r for r in aggregate_configs(result)}
+        for candidate in value.get("validation_shortlist", []):
+            row = rows.get(_config_key(candidate))
+            candidate["evidence_complete"] = bool(row and row["evidence_status"] == "complete")
+        floor = saved_floor(result)
+        if value.get("preset_pack"):
+            value["preset_pack"] = build_preset_pack(result, quality_floor=floor)
+            value["pareto_analysis"] = value["preset_pack"].get("pareto_analysis")
+    # Validate source intervals before redaction. Never embed a cached choice or local profile.
+    value["optimization"] = optimization.analyze(result, quality_floor=floor)
+    for name in ("ffmpeg", "ffprobe"):
+        value["config"].pop(name, None)
     for item in value.get("work", []):
         item.pop("capability", None)
         if "reason" in item:
@@ -150,6 +168,9 @@ def write_report(result: dict[str, Any], directory: Path) -> Path:
     ]
     payload = json.dumps(public, ensure_ascii=True, allow_nan=False).replace("<", "\\u003c")
     template = brand.add((assets / "report.html").read_text(encoding="utf-8"))
+    template = template.replace(
+        "__OPTIMIZATION_CSS__", (assets / "optimization.css").read_text(encoding="utf-8")
+    )
     decisions = (
         '<section class="section" aria-label="Saved visual decisions"><h2>Saved visual decisions</h2><p>User attestations, separate from metric validation. Invalid decisions cannot support replacement.</p><ul>'
         + "".join(
@@ -248,6 +269,19 @@ def write_report(result: dict[str, Any], directory: Path) -> Path:
         if has_efforts
         else "|---|---|---|---:|---:|---:|---:|---:|",
     ]
+    if decision := result.get("discovery"):
+        lines = [
+            f"Single goal **{result['config']['goal']}** at VMAF {result['config']['quality_floor']:g} — {decision['status']}."
+        ]
+        if decision.get("search_complete") is False:
+            lines.append("Search incomplete. Scores apply only to the settings checked.")
+        if winner := decision.get("winner"):
+            lines.append(
+                f"Tuning choice — {winner['encoder']} {winner['effort']} Q{winner['quality']}."
+            )
+        if weakest := decision.get("weakest"):
+            lines.append(f"Weakest section — {weakest['sample']} at VMAF {weakest['vmaf']:g}.")
+        summary[3:3] = lines
     for row in result["trials"]:
         vmaf_text = (
             f"{row['vmaf']:.2f}"

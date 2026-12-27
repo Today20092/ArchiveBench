@@ -28,7 +28,10 @@ from .selection import selected_job
 from .contents import contents_text, preview_contents, shorten
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
+from . import recovery as archive_recovery
 from .hardware_limits import check_capability, LAYOUTS
+from . import optimization
+from .calibration import PURPOSES
 
 
 def wizard(config_path: Path, comparison: str = "initial", strategy: str = "tune") -> None:
@@ -253,10 +256,12 @@ EXAMPLES = {
     "preset": "archivebench preset list",
     "job": "archivebench --json job inspect D:/Jobs/project.json",
     "review": "archivebench review inspect --results runs/my-test/results.json",
+    "recovery": "archivebench --json recovery history D:/Recovery",
     "acceptance": "archivebench acceptance inspect --output E:/Archive",
     "matrix": "archivebench --json matrix D:/Footage/clip.mov",
     "scenes": "archivebench --json scenes D:/Footage/clip.mov --count 3",
     "bench": "archivebench --json bench D:/Footage/clip.mov --output runs/scout --depth scout",
+    "optimize": "archivebench --json optimize runs/scout --priority time",
     "pack": "archivebench --json pack runs/scout/results.json --save D:/ArchivePresets",
     "calibrate": "archivebench --json calibrate apply runs/scout/results.json --floor 90",
     "workspace": "archivebench --json workspace init D:/ArchiveWorkspace",
@@ -701,6 +706,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     review.add_argument("--objections", default="", help="Comma-separated sample-relative seconds")
     review.add_argument("--note", default="", help="record: the user's reason")
+    recover = commands.add_parser("recovery", help="Export, recheck or search portable inventories")
+    actions = recover.add_subparsers(dest="operation", required=True, help="Inventory action")
+    export = actions.add_parser("export", help="Create a new recovery folder beside your archives")
+    export.add_argument("archive", type=Path, help="Root of the finished archive")
+    export.add_argument("bundle", type=Path, help="New recovery folder")
+    export.add_argument("--project", required=True, help="Project name for local searches")
+    export.add_argument("--assets-from", type=Path, help="Root for explicitly listed companions")
+    export.add_argument(
+        "--asset", action="append", default=[], help="One relative file, repeatable"
+    )
+    check = actions.add_parser("check", help="Check inventoried files on this or another drive")
+    check.add_argument("bundle", type=Path, help="Existing recovery folder")
+    check.add_argument("archive", type=Path, help="Current root of the archived files")
+    history = actions.add_parser(
+        "history", help="Search recovery folders directly under a directory"
+    )
+    history.add_argument("directory", type=Path, help="Parent of the recovery folders")
+    history.add_argument("--search", default="", help="Filter by project name")
+    for action in actions.choices.values():
+        action.add_argument(
+            "--json", action="store_true", default=argparse.SUPPRESS, help="Machine output"
+        )
     acceptance = commands.add_parser(
         "acceptance", help="Inspect job mapping or record review/quality-tradeoff acceptance"
     )
@@ -775,8 +802,43 @@ def build_parser() -> argparse.ArgumentParser:
     pbench.add_argument(
         "--depth",
         choices=("scout", "quick", "standard", "thorough"),
-        default="quick",
-        help="How much to test; start with scout and go deeper in the same --output",
+        help="Defaults to quick, or thorough with a goal. Use the same --output to go deeper",
+    )
+    pbench.add_argument(
+        "--goal",
+        choices=("check", "smallest", "fastest"),
+        help="Search one goal with full scoring and fresh validation",
+    )
+    pbench.add_argument(
+        "--search",
+        metavar="bayesian",
+        help="For smallest or fastest, try the highest expected improvement per second",
+    )
+    pbench.add_argument(
+        "--min-improvement-pct",
+        type=float,
+        help="Bayesian only. Minimum expected reduction in best passing bytes or encode seconds (0–100%%, default 0)",
+    )
+    pbench.add_argument(
+        "--prior-run",
+        type=Path,
+        help="Suggest a Bayesian starting setting from compatible tuning data in RUN or results.json",
+    )
+    pbench.add_argument(
+        "--preset",
+        type=Path,
+        help="Use this preset's encoder, effort and format. Defaults to --goal check",
+    )
+    pbench.add_argument(
+        "--floor", type=float, help="Minimum VMAF on every section for a single goal (default 93)"
+    )
+    pbench.add_argument(
+        "--max-gib-hour", type=float, help="Maximum measured video GiB per hour on tuning samples"
+    )
+    pbench.add_argument(
+        "--purpose",
+        choices=("keep", "edit", "client"),
+        help="Start from compatible local calibration history",
     )
     pbench.add_argument("--budget", type=float, help="Wall-clock allowance in minutes")
     pbench.add_argument(
@@ -804,7 +866,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Encoder speed profile, repeatable",
     )
     pbench.add_argument("--sample-seconds", type=float, default=5.0, help="Length of each scene")
-    pbench.add_argument("--scenes", type=int, default=1, help="Number of scenes")
+    pbench.add_argument(
+        "--scenes", type=int, help="Tuning sections (default one, up to three for a single goal)"
+    )
     pbench.add_argument(
         "--scoring",
         choices=("auto", "vmaf", "fast"),
@@ -819,6 +883,36 @@ def build_parser() -> argparse.ArgumentParser:
     pbench.add_argument(
         "--refine",
         help="Refine one point in an existing progressive run: variant:encoder:effort:quality",
+    )
+    optimize = commands.add_parser(
+        "optimize", help="Compare measured tradeoffs without changing a run"
+    )
+    optimize.add_argument("run", type=Path, help="Run directory or results.json")
+    optimize.add_argument("--quality-floor", type=float, help="Minimum VMAF on every section")
+    optimize.add_argument(
+        "--tolerance",
+        type=float,
+        help="Maximum VMAF loss from the best eligible setting for all choices (default 0.5)",
+    )
+    optimize.add_argument(
+        "--priority", choices=optimization.PRIORITIES, help="How to rank eligible settings"
+    )
+    optimize.add_argument("--max-hours-per-hour", type=float, help="Encoding hours per source hour")
+    optimize.add_argument(
+        "--min-saving-pct", type=float, help="Minimum estimated video savings vs original (percent)"
+    )
+    optimize.add_argument(
+        "--max-minutes-per-gib",
+        type=float,
+        help="Extra minutes per GiB saved vs the fastest eligible setting",
+    )
+    optimize.add_argument(
+        "--load-preferences",
+        choices=PURPOSES,
+        help="Use this purpose's local limits and priorities",
+    )
+    optimize.add_argument(
+        "--save-preferences", choices=PURPOSES, help="Save only these preferences locally"
     )
     pack = commands.add_parser(
         "pack",
@@ -1046,7 +1140,19 @@ def main() -> None:
 
 def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
     try:
-        if args.command == "acceptance":
+        if args.command == "recovery":
+            if args.operation == "export":
+                result = archive_recovery.export_inventory(
+                    args.archive, args.bundle, args.project, args.assets_from, args.asset
+                )
+            elif args.operation == "check":
+                result = archive_recovery.recheck(args.bundle, args.archive)
+            else:
+                result = archive_recovery.history(args.directory, args.search)
+            emit(result)
+            if result.get("ok") is False:
+                raise SystemExit(1)
+        elif args.command == "acceptance":
             value = (
                 inspect_acceptance(args.output)
                 if args.operation == "inspect"
@@ -1068,16 +1174,20 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             emit(experiment_plan(config))
         elif args.command == "status":
             progress = args.output / "progress.json"
+            results_path = args.output / "results.json"
+            saved_result = None
             if progress.exists():
                 value = json.loads(progress.read_text(encoding="utf-8"))
+                if results_path.exists():
+                    saved_result = json.loads(results_path.read_text(encoding="utf-8"))
             else:
-                result = json.loads((args.output / "results.json").read_text(encoding="utf-8"))
-                progress = args.output / "results.json"
+                saved_result = json.loads(results_path.read_text(encoding="utf-8"))
+                progress = results_path
                 value = {
-                    "status": result.get("status", "unknown"),
-                    "stage": result.get("stage", "unknown"),
-                    "completed_trials": len(result.get("trials", [])),
-                    "completed_screens": len(result.get("screening", [])),
+                    "status": saved_result.get("status", "unknown"),
+                    "stage": saved_result.get("stage", "unknown"),
+                    "completed_trials": len(saved_result.get("trials", [])),
+                    "completed_screens": len(saved_result.get("screening", [])),
                     "remaining_work": "unknown; older run has no stage telemetry",
                 }
             from datetime import datetime, timezone
@@ -1088,17 +1198,25 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 value.get("updated_at")
                 or datetime.fromtimestamp(progress.stat().st_mtime, timezone.utc).isoformat()
             )
-            value["activity_note"] = "Saved checkpoint; current process activity is not observed."
-            results_path = args.output / "results.json"
-            if results_path.exists():
-                value["outcome"] = comparison_summary(
-                    json.loads(results_path.read_text(encoding="utf-8"))
+            value["activity_note"] = "Saved checkpoint. Current process activity is unknown."
+            retry = "repeat the original command with the same output folder"
+            if saved_result is not None:
+                value["outcome"] = comparison_summary(saved_result)
+                strategy = saved_result.get("strategy") or saved_result.get("config", {}).get(
+                    "strategy"
                 )
+                if strategy == "progressive":
+                    retry = (
+                        "rerun archivebench bench with the original sources and options "
+                        "and the same --output folder"
+                    )
+                else:
+                    retry = "rerun archivebench benchmark with the same saved configuration and output folder"
             value["next_step"] = (
                 "Open report.html if available, or regenerate it with archivebench report "
-                "on this folder's results.json. To retry unfinished work, rerun benchmark "
-                "with the same saved configuration and output folder; completed measurements "
-                "are checked before reuse. Interrupted trials restart from the beginning."
+                "on this folder's results.json. Once the process has stopped, "
+                f"{retry} to retry unfinished work. ArchiveBench checks completed measurements "
+                "before reuse. Interrupted trials restart from the beginning."
             )
             emit(value)
         elif args.command == "job":
@@ -1512,18 +1630,41 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             }
             emit(payload)
         elif args.command == "bench":
+            from .discovery import configure, validate_search
             from .encoders import EFFORTS, SPECS
             from .progressive import (
                 DEPTH_ORDER,
                 DEPTHS,
                 default_progressive_encoders,
                 hardware_matrix,
+                prior_suggestion,
                 refine_progressive,
                 run_progressive,
                 suggest_scenes,
             )
 
             selected_encoders: list[str] = []
+            goal = args.goal or ("check" if args.preset else None)
+            validate_search(goal, args.search, args.min_improvement_pct)
+            if args.prior_run and (not args.search or args.preset):
+                raise ValueError("Use --prior-run with --search bayesian and without --preset")
+            if not goal and any(
+                v is not None for v in (args.floor, args.max_gib_hour, args.purpose)
+            ):
+                raise ValueError("Use --goal or --preset with --floor, --max-gib-hour or --purpose")
+            if goal and (
+                args.refine or args.depth not in (None, "thorough") or args.scoring == "fast"
+            ):
+                raise ValueError(
+                    "A single goal uses Thorough scoring and cannot be combined with --refine or fast scoring"
+                )
+            if args.preset and (args.encoders or args.all_encoders or args.efforts or args.lanes):
+                raise ValueError("A saved preset already selects the encoder, effort and format")
+            if goal == "check" and not args.preset:
+                raise ValueError("Supply --preset to check a saved preset")
+            args.depth = args.depth or ("thorough" if goal else "quick")
+            if args.scenes is not None and args.scenes < 1:
+                raise ValueError("Supply a positive number of scenes")
             if args.refine:
                 parts = args.refine.split(":")
                 if len(parts) != 4:
@@ -1559,7 +1700,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     if lane_id not in lanes:
                         raise BadArgument("lane id", lane_id, list(lanes))
                 depth_cfg = DEPTHS[args.depth]
-                scene_count = max(1, args.scenes or int(depth_cfg["max_scenes"]))
+                scene_count = args.scenes or (int(depth_cfg["max_scenes"]) if goal else 1)
                 existing_samples = []
                 existing_results_path = args.output / "results.json"
                 if existing_results_path.is_file():
@@ -1585,21 +1726,24 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     scenes = suggest_scenes(
                         args.sources,
                         count=scene_count,
+                        reserve_validation=bool(goal),
                         sample_seconds=args.sample_seconds or depth_cfg["default_sample_seconds"],
                     )
                 variants = [dict(lanes[lane_id]) for lane_id in args.lanes or ["match-source"]]
                 if args.encoders:
                     selected_encoders = list(args.encoders)
-                elif not args.all_encoders:
+                elif not args.all_encoders and not args.preset:
                     mx = hardware_matrix(args.sources, probe=False)
                     hw_full = inventory()
                     selected_encoders = default_progressive_encoders(hw_full, mx["clips"], variants)
-                bench_config = {
+                bench_config: dict[str, Any] = {
                     "version": 1,
                     "strategy": "progressive",
                     "depth": args.depth,
                     "scoring": args.scoring,
-                    "budget_minutes": args.budget or depth_cfg["budget_minutes"],
+                    "budget_minutes": args.budget
+                    if args.budget is not None
+                    else depth_cfg["budget_minutes"],
                     "variants": variants,
                     "samples": [
                         {
@@ -1607,6 +1751,17 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                             "label": s["label"],
                             "start": s["start"],
                             "seconds": s["seconds"],
+                            **{
+                                key: s[key]
+                                for key in (
+                                    "group",
+                                    "reason",
+                                    "selection_method",
+                                    "untested_groups",
+                                    "untested_sources",
+                                )
+                                if key in s
+                            },
                         }
                         for s in scenes
                     ],
@@ -1615,6 +1770,23 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     bench_config["encoders"] = selected_encoders
                 if args.efforts:
                     bench_config["efforts"] = args.efforts
+                if goal:
+                    configure(
+                        bench_config,
+                        goal=goal,
+                        floor=args.floor if args.floor is not None else 93.0,
+                        preset=json.loads(args.preset.read_text(encoding="utf-8"))
+                        if args.preset
+                        else None,
+                        max_gib_hour=args.max_gib_hour,
+                        search=args.search,
+                        min_improvement_pct=args.min_improvement_pct,
+                    )
+                    selected_encoders = bench_config.get("encoders", [])
+                    if args.purpose:
+                        bench_config["purpose"] = args.purpose
+                    if args.prior_run:
+                        bench_config["prior_seed"] = prior_suggestion(args.prior_run, bench_config)
                 value = run_progressive(bench_config, args.output)
             if args.json:
                 next_cmds = [
@@ -1629,28 +1801,35 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         ]
                     )
                 ]
-                cur_depth = args.depth if not args.refine else None
+                if goal and value.get("discovery", {}).get("status") != "validated":
+                    next_cmds = []
+                cur_depth = args.depth if not args.refine and not goal else None
                 if cur_depth in DEPTH_ORDER and DEPTH_ORDER.index(cur_depth) + 1 < len(DEPTH_ORDER):
                     next_depth = DEPTH_ORDER[DEPTH_ORDER.index(cur_depth) + 1]
-                    next_cmds.append(
-                        shlex.join(
-                            [
-                                "archivebench",
-                                "--json",
-                                "bench",
-                                *(str(p) for p in args.sources),
-                                "--output",
-                                str(args.output.resolve()),
-                                "--depth",
-                                next_depth,
-                                *(a for v in args.lanes or [] for a in ("--lane", v)),
-                                *(a for v in args.encoders or [] for a in ("--encoder", v)),
-                                *(a for v in args.efforts or [] for a in ("--effort", v)),
-                                *(["--all-encoders"] if args.all_encoders else []),
-                                *(["--scoring", args.scoring] if args.scoring != "auto" else []),
-                            ]
-                        )
-                    )
+                    upgrade = [
+                        "archivebench",
+                        "--json",
+                        "bench",
+                        *(str(p) for p in args.sources),
+                        "--output",
+                        str(args.output.resolve()),
+                        "--depth",
+                        next_depth,
+                    ]
+                    for flag, choices in (
+                        ("--lane", args.lanes),
+                        ("--encoder", args.encoders),
+                        ("--effort", args.efforts),
+                    ):
+                        for choice in choices or []:
+                            upgrade.extend([flag, choice])
+                    if args.all_encoders:
+                        upgrade.append("--all-encoders")
+                    for key in ("sample_seconds", "scenes", "budget", "scoring"):
+                        setting = getattr(args, key)
+                        if setting is not None:
+                            upgrade.extend(["--" + key.replace("_", "-"), str(setting)])
+                    next_cmds.append(shlex.join(upgrade))
                 pack_out, omitted = value.get("preset_pack"), {}
                 if pack_out and not args.full:
                     # Both repeat what this document already holds.
@@ -1669,6 +1848,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     "completed_trials": len(value.get("trials", value.get("added", []))),
                     "session_seconds": round(float(value.get("session_seconds", 0.0)), 2),
                     "selected_encoders": selected_encoders,
+                    "session_timing": value.get("session_timing"),
+                    "discovery": value.get("discovery"),
                     "validation_status": value.get("validation_status", "measured starting points"),
                     "scoring_backends": value.get("scoring_backends"),
                     "pareto_analysis": value.get("pareto_analysis")
@@ -1685,16 +1866,89 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                 print(
                     comparison_summary(value) if "trials" in value else json.dumps(value, indent=2)
                 )
+                if discovery := value.get("discovery"):
+                    print(f"Single goal {goal} — {discovery['status']}")
+                    if discovery.get("search_complete") is False:
+                        print("Search incomplete. Results only cover settings tested so far.")
+                    if discovery.get("search") == "bayesian":
+                        print(
+                            f"Bayesian search, minimum expected improvement {discovery['min_improvement_pct']:g}%"
+                        )
+                    for stop in discovery.get("stops", []):
+                        print(
+                            f"  {stop['encoder']} {stop['effort']} — {stop['reason']}, {stop['untested']} settings untested"
+                        )
+                    if winner := discovery.get("winner"):
+                        print(
+                            f"Tuning choice — {winner['encoder']} {winner['effort']} q{winner['quality']}"
+                        )
+                    if weakest := discovery.get("weakest"):
+                        print(f"Weakest section — {weakest['sample']} at VMAF {weakest['vmaf']:g}")
+                    for attempt in discovery["attempts"]:
+                        scores = ", ".join(
+                            f"{sid} {value:g}" for sid, value in attempt["scores"].items()
+                        )
+                        print(
+                            f"  {attempt['encoder']} {attempt['effort']} q{attempt['quality']} — {attempt['status']} ({scores})"
+                        )
+                        if prediction := attempt.get("prediction"):
+                            if goal == "smallest":
+                                objective, cost = "bytes", optimization.size_text
+                            else:
+                                objective, cost = "encode_seconds", optimization.duration_text
+                            estimate = prediction[objective]
+                            actual = cost(attempt[objective]) if "vmaf" in attempt else "incomplete"
+                            print(
+                                f"    Expected {prediction['expected_improvement_pct']:.3g}% "
+                                f"({prediction['expected_improvement_pct_per_second']:.3g}%/s), "
+                                f"{cost(estimate['mean'])} ± {cost(estimate['sd'])} (measured {actual}), "
+                                f"VMAF {prediction['vmaf']['mean']:.2f} ± {prediction['vmaf']['sd']:.2f}, "
+                                f"evaluation {optimization.duration_text(prediction['evaluation_seconds']['mean'])} "
+                                f"(measured {optimization.duration_text(attempt['evaluation_seconds'])})"
+                            )
+                        elif attempt.get("reason"):
+                            print(f"    Starting point or fallback — {attempt['reason']}")
                 print(args.output / "report.html")
+        elif args.command == "optimize":
+            path = args.run / "results.json" if args.run.is_dir() else args.run
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("config"), dict)
+                or not all(isinstance(data.get(k), list) for k in ("samples", "trials"))
+            ):
+                raise ValueError("Expected a benchmark run directory or results.json")
+            values = (
+                optimization.load_preferences(args.load_preferences)
+                if args.load_preferences
+                else {}
+            )
+            for key in (
+                "quality_floor",
+                "priority",
+                "tolerance",
+                "max_hours_per_hour",
+                "min_saving_pct",
+                "max_minutes_per_gib",
+            ):
+                if (setting := getattr(args, key)) is not None:
+                    values[key] = setting
+            try:
+                analysis = optimization.analyze(data, **values)
+            except (KeyError, TypeError, AttributeError, OverflowError) as error:
+                raise ValueError("Invalid benchmark measurements or configuration") from error
+            if args.save_preferences:
+                optimization.save_preferences(args.save_preferences, analysis["preferences"])
+            if args.json:
+                emit(analysis)
+            else:
+                print(optimization.describe(analysis))
         elif args.command == "pack":
-            from .progressive import build_preset_pack, save_pack_to_library
+            from .progressive import build_preset_pack, saved_floor, save_pack_to_library
 
             data = json.loads(args.results.read_text(encoding="utf-8"))
-            built = (
-                build_preset_pack(data, quality_floor=args.quality_floor)
-                if args.quality_floor is not None
-                else (data.get("preset_pack") or build_preset_pack(data))
-            )
+            floor = args.quality_floor if args.quality_floor is not None else saved_floor(data)
+            built = build_preset_pack(data, quality_floor=floor)
             warnings = []
             if args.save_dir:
                 slot_list = (
@@ -1765,7 +2019,9 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                                 "presets",
                             ]
                         )
-                    ],
+                    ]
+                    if built["slots"] and built.get("goal_qualified", True)
+                    else [],
                 }
                 emit(built_out)
         elif args.command == "calibrate":

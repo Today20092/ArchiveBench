@@ -56,6 +56,25 @@ The browser checks use Playwright's bundled Chromium; install it once with `pnpm
 
 Synthetic examples contain no personal footage. Do not present their performance figures as real camera results. Keep generated media, local configs, logs and private paths out of Git.
 
+## Remeasure optimization
+
+These optional experiments run from a source checkout. Keep the [earlier timing baseline](roadmap.md#windows-results-on-26-december-2026) separate from new measurements.
+
+```powershell
+uv run --python 3.15 tests/compare_search.py --full-grid
+uv run --python 3.15 tests/compare_search.py --stress
+uv run --python 3.15 tests/time_discovery.py --compare-search
+uv run --python 3.15 tests/time_discovery.py --compare-search --goal fastest
+uv run --python 3.15 tests/time_discovery.py --example-4k
+uv run --python 3.15 tests/measure_tradeoffs.py
+```
+
+- [Search simulation](../tests/compare_search.py) needs no FFmpeg. Without flags it runs 27 selected cases. Choose either `--full-grid` or `--stress` for the [accuracy table](roadmap.md#compare-search-accuracy). Check exact choices, misses, missing answers, false passes, false Fastest completions, section calls, simulated cost and worst excess.
+- [Discovery timing](../tests/time_discovery.py) and [tradeoff measurement](../tests/measure_tradeoffs.py) generate temporary footage and need FFmpeg with libx264 and libvmaf. Run one at a time on an otherwise idle machine. Record the revision, machine, tools, workload, errors and missing saves.
+- Discovery defaults to the [pack versus single goal comparison](roadmap.md#repeat-the-synthetic-comparison). `--compare-search` runs the default and three Bayesian policies in eight balanced orders, first cold and then with the same runs cached. `--goal` accepts `smallest` (default) or `fastest`. Compare paired changes through validated save and reload, alongside the selected quality, sample bytes and encode seconds. A cached replay may have no new first pass.
+- `--example-4k` compares all four searches once per phase on 60 seconds of generated 3840×2160 video. It uses three 10-second tuning sections. Four-hour projections exclude scoring, audio and verification. One order cannot establish a speedup.
+- `measure_tradeoffs.py` takes no options. It measures seven fixed controls on six patterns with three timings each. Check 42 trials and 126 timings. The 30 read-and-analyze calls exclude HTTP and rendering. Check both curves and choices at tolerances 0, 0.5 and 1. Fixed results cannot validate a choice. Generated patterns cannot establish variation across cameras.
+
 ## Pull request documentation review
 
 Before creating or merging a PR:

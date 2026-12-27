@@ -16,6 +16,8 @@ from typing import Any
 
 from . import core
 from .locks import locked
+from .encoders import SPECS, available_efforts
+from .optimization import matched_scoring
 from .progressive import (
     aggregate_configs,
     build_preset_pack,
@@ -55,13 +57,24 @@ def save_eye_profile(
     source_run: str | None = None,
     note: str = "",
     profile_path: Path | None = None,
+    preference: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Persist the user's personal VMAF floor without altering hardware fingerprints."""
-    clamped = round(max(75.0, min(99.0, float(floor))) * 2.0) / 2.0
+    clamped = max(75.0, min(99.0, float(floor)))
     path = _profile_file(profile_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    history = (load_eye_profile(path) or {}).get("preferences", {})
+    if not isinstance(history, dict):
+        history = {}
+    if preference:
+        history[core.fingerprint(preference["scope"])] = {
+            **preference,
+            "floor": clamped,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
     record = {
         "version": 1,
+        "preferences": history,
         "personal_vmaf_floor": clamped,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "source_run": source_run,
@@ -85,6 +98,74 @@ PURPOSES = {
     "edit": "Footage to edit again",
     "client": "Client work",
 }
+
+
+def preference_scope(result: dict, purpose: str, variant_id: str) -> dict | None:
+    """Match a camera mode and output policy independently of project, path and old scores."""
+    if purpose not in PURPOSES:
+        raise ValueError("Choose keep, edit or client")
+    variant = next((v for v in result["config"].get("variants", []) if v["id"] == variant_id), None)
+    if not variant:
+        return None
+    modes = {}
+    for sample in result.get("samples", []):
+        if sample.get("stage", "tuning") != "tuning":
+            continue
+        video = sample.get("video", {})
+        if not all(video.get(k) for k in ("codec_name", "width", "height", "pix_fmt", "fps")):
+            return None
+        mode = {
+            k: video.get(k)
+            for k in (
+                "codec_name",
+                "width",
+                "height",
+                "pix_fmt",
+                "fps",
+                "color_transfer",
+                "color_range",
+                "color_primaries",
+                "color_space",
+            )
+        }
+        tags = video.get("tags", {})
+        mode["model"] = tags.get("model") or tags.get("com.apple.quicktime.model")
+        modes[core.fingerprint(mode)] = mode
+    if not modes:
+        return None
+    return {
+        "purpose": purpose,
+        "modes": [modes[k] for k in sorted(modes)],
+        "pixel_format": variant["pixel_format"],
+        "resolution": variant.get("resolution", "original"),
+    }
+
+
+def preferred_setting(
+    result: dict, encoders: list[str], profile_path: Path | None = None
+) -> dict | None:
+    config = result["config"]
+    if not config.get("purpose") or "seed_quality" in config:
+        return None
+    scope = preference_scope(result, config["purpose"], config["variants"][0]["id"])
+    history = (load_eye_profile(profile_path) or {}).get("preferences")
+    if not scope or not isinstance(history, dict):
+        return None
+    entry = history.get(core.fingerprint(scope))
+    if not isinstance(entry, dict) or entry.get("scope") != scope:
+        return None
+    encoder, effort, q = entry.get("encoder"), entry.get("effort"), entry.get("quality")
+    if (
+        encoder not in encoders
+        or effort not in config["efforts"]
+        or effort not in available_efforts(encoder)
+        or type(q) is not int
+        or not SPECS[encoder][2] <= q <= SPECS[encoder][3]
+    ):
+        return None
+    return {"encoder": encoder, "effort": effort, "quality": q}
+
+
 MAX_STOPS = 5
 CLIP_SECONDS = 6
 COLUMNS = 2
@@ -103,16 +184,23 @@ def _slider_stops(result: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str
         if row["complete"]
         and row["video_bytes_per_second"]
         and (original_rate is None or row["video_bytes_per_second"] < original_rate)
-        and all(Path(t["output"]).is_file() for t in row["trials"])
+        and all(t.get("output") and Path(t["output"]).is_file() for t in row["trials"])
     ]
     if not rows:
         raise ValueError("No tested setting with intact files makes this footage smaller")
     # One output format only, so the slider changes the compression and nothing else.
     variants = [row["variant"] for row in rows]
     variant = "match-source" if "match-source" in variants else statistics.mode(variants)
+    matched, note = matched_scoring(
+        [r for r in rows if r["variant"] == variant],
+        result.get("config", {}),
+        status=result.get("status"),
+    )
+    if not matched:
+        raise ValueError(note)
     frontier: list[dict[str, Any]] = []
     for row in sorted(
-        (r for r in rows if r["variant"] == variant),
+        matched,
         key=lambda r: (r["video_bytes_per_second"], -r["vmaf"]),
     ):
         if not frontier or row["vmaf"] > frontier[-1]["vmaf"]:
@@ -179,7 +267,8 @@ def _render_stops(
         args += ["-i", str(clip)]
     args += ["-filter_complex", ";".join(graph)]
     for view, (name, _) in views.items():
-        args += ["-map", f"[{name}]", "-r", str(fps / step), "-t", str(CLIP_SECONDS)]
+        args += ["-map", f"[{name}]", "-map_metadata", "-1"]
+        args += ["-r", str(fps / step), "-t", str(CLIP_SECONDS)]
         args += ["-c:v", "libx264", "-preset", "fast", "-crf", "14", "-pix_fmt", "yuv420p"]
         args += ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709"]
         args += ["-color_trc", "bt709", "-movflags", "+faststart", str(partial[view])]
@@ -208,7 +297,16 @@ def prepare_eye_calibration(run_dir: Path, *, seconds: float = 300.0) -> dict[st
         raise ValueError("Sample reference clip missing or modified")
     trials = [next(t for t in row["trials"] if t["sample"] == sample["id"]) for row in rows]
 
-    identity = json.dumps(["slider-1", reference_sha, *(t["sha256"] for t in trials)])
+    identity = json.dumps(
+        [
+            "slider-2",
+            reference_sha,
+            [
+                (t["sha256"], t["vmaf"], t.get("subsample"), t.get("scoring_backend"))
+                for t in trials
+            ],
+        ]
+    )
     session_id = hashlib.sha256(identity.encode()).hexdigest()[:12]
     session_dir = root / "calibration" / session_id
     session_path = session_dir / "stops.json"
@@ -282,6 +380,8 @@ def submit_eye_calibration(
 
     with locked(root):
         result = json.loads(result_path.read_text(encoding="utf-8"))
+        if result["config"].get("goal"):
+            raise ValueError("Use a Preset Pack for calibration. A single-goal choice is frozen.")
         keys = ("variant", "encoder", "effort", "quality")
         row = next(
             (r for r in aggregate_configs(result) if all(r[k] == stop[k] for k in keys)), None
@@ -291,7 +391,7 @@ def submit_eye_calibration(
         # Round down, so the floor never excludes the setting that was just accepted.
         floor = max(75.0, min(99.0, math.floor(row["vmaf"] * 2) / 2))
         slot = {"id": purpose, "label": PURPOSES[purpose], "target_vmaf": floor}
-        preset = make_slot_preset(result, row, slot, row["vmaf"] >= floor)
+        preset = make_slot_preset(result, row, slot)
         saved = save_pack_to_library({"slots": [{**row, **slot, "preset": preset}]}, library_dir)
         pack = build_preset_pack(result, quality_floor=floor)
         summary = {
@@ -310,8 +410,17 @@ def submit_eye_calibration(
         write_report(result, root)
 
     if save_profile:
+        scope = preference_scope(result, purpose, row["variant"])
         save_eye_profile(
-            floor, source_run=str(root), note=preset["name"], profile_path=profile_path
+            floor,
+            source_run=str(root),
+            note=preset["name"],
+            profile_path=profile_path,
+            preference=(
+                {"scope": scope, **{k: row[k] for k in ("encoder", "effort", "quality")}}
+                if scope and row["complete"]
+                else None
+            ),
         )
     return {**summary, "saved": saved[0], "preset_pack": pack}
 
@@ -328,14 +437,12 @@ def apply_quality_floor(
     result_path = root / "results.json"
     if not result_path.is_file():
         raise ValueError("No results.json found in run directory")
-    clamped = (
-        round(max(75.0, min(99.0, float(quality_floor))) * 2.0) / 2.0
-        if quality_floor is not None
-        else None
-    )
     with locked(root):
         result = json.loads(result_path.read_text(encoding="utf-8"))
-        pack = build_preset_pack(result, quality_floor=clamped)
+        if result["config"].get("goal"):
+            raise ValueError("A single-goal floor is frozen. Use optimize for a stricter check.")
+        pack = build_preset_pack(result, quality_floor=quality_floor)
+        clamped = pack["quality_floor"]
         result["preset_pack"] = pack
         result["pareto_analysis"] = pack.get("pareto_analysis")
         core.save(result_path, result)

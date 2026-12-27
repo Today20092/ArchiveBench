@@ -1,5 +1,21 @@
 # Run a reusable archive
 
+Read `summary.project` from `archivebench --json job inspect JOB.json --files`. Report selected and kept originals, unselected video, recognized assets, estimated video and retained streams, scratch versus free space, encode and verification time and unknowns. Counting assets does not copy them. Separate potential savings from actual reclamation.
+
+## Recovery
+
+Export before moving a saved job archive. Use a new bundle outside originals and outputs. Copy only explicitly selected companion files with relative slash-separated names. Copy the archive media separately.
+
+```powershell
+archivebench recovery export ARCHIVE BUNDLE --project Shoot --assets-from PROJECT --asset Edit.drp
+archivebench recovery check BUNDLE MOVED_ARCHIVE
+archivebench recovery history BUNDLE_PARENT --search Shoot
+```
+
+History shows export snapshots. Read check results even on exit 1. Check `complete` and `originals_needed`. Report missing, changed, duplicate and unarchived items and unknown selection. Keep originals for every gap even when `ok` is true. Restore companions separately. Use `relink.txt` on a project copy only. Reopen and verify paths, edits, sync, channels, color, timecode and metadata. The bundle grants no editor acceptance, replacement consent or deletion approval.
+
+## Job execution
+
 For human-driven archival, launch `archivebench ui` (or `archivebench-ui`) with optional folder/file arguments, `--preset-directory`, and `--view archive|cleanup`. Review preflight before running. Stop waits for the active file to finish; completed records remain and interrupted clips restart. Use the noninteractive CLI below for agent automation. Cleanup remains separate. Do not infer Explorer compatibility from a direct launch test.
 
 For interactive Windows selection, use `archivebench-desktop --root PROJECT`. It selects an Original Footage subtree by default, proposes Archived Footage, and exposes explicit MOV/MP4/MKV, audio, data and timecode policies. Review the selected file list and chroma statement. The GUI saves an immutable shared job; preflight and a typed ARCHIVE confirmation precede full encoding. Use the CLI for automation. Desktop jobs display encode progress and continue individual encode/verification failures while preserving originals; identity conflicts and storage problems stop the batch. Legacy Proxy Watcher jobs remain with their old runner.
@@ -33,7 +49,7 @@ Resume the same saved job after approved cleanup of completed originals. Deleted
 
 Preflight reports `suitability.status`. An `acceptance-required` job cannot encode until the user explicitly accepts uncertain suitability: use `--accept-uncertain-suitability` with inspect/run, or check the suitability checkbox in the Web UI before running. The consent-only `suitability-acceptance.json` binds that decision to the immutable job, actual probed footage characteristics, source sizes and modification times. Changed settings, selection, scope or source identity require a fresh decision; older jobs receive no invented consent. This stat/probe binding is not a content-hash attestation. Archive and cleanup hash verification remains authoritative. The executed decision appears in the manifest and offline summary, separately from visual/editor and replacement/deletion acceptance.
 
-On rejection, preflight also tries up to four bundled alternatives on the selected footage, one frame per file with a 30-second limit per probe. Both passed candidates and failed candidates/reasons appear in the CLI plan and Web UI preflight table. These are technical compatibility probes; quality and size/time estimates remain untested/unknown. Offer the actual passed choices for explicit selection, then create/review a job with that exact preset and policy and preflight again. Never select, convert or replace the current snapshot automatically. A failed current choice continues to keep originals.
+On rejection, preflight can try up to four bundled alternatives on the selected footage, one frame per file with a 30-second limit per probe. It skips these probes for gaps that every bundled choice shares. Execution probes only the selected plan. Both passed candidates and failed candidates/reasons appear in the CLI plan and Web UI preflight table. These are technical compatibility probes; quality and size/time estimates remain untested/unknown. Offer the actual passed choices for explicit selection, then create/review a job with that exact preset and policy and preflight again. Never select, convert or replace the current snapshot automatically. A failed current choice continues to keep originals.
 
 The legacy runner writes `.archive.mkv`, rejects unsupported streams and discards encodes below its savings threshold. Check timecode, data streams, sidecars and proprietary metadata before replacement. Reusable jobs can preserve camera data streams such as Sony `rtmd` (lens/gyro) with `data_mode: preserve` and MOV output; MP4/MKV cannot carry them. Vertical clips keep their stored frame and rotation; MOV crop boxes are kept in MOV/MP4 output. Variable frame rate, HDR, odd sizes and frames above NVENC limits keep the original with a specific reason. Container or filename changes can affect project relinking. Unsupported cases keep originals until a tested adaptation exists; a converted video playing successfully does not certify an editing project.
 

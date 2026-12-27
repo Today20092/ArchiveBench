@@ -13,6 +13,7 @@ from .core import (
     crop,
     color_args,
     digest,
+    encoding_filter,
     fingerprint,
     inspect_source,
     primary,
@@ -25,7 +26,7 @@ from .core import (
 from .encoders import EFFORTS, SPECS, options
 from .camera_boxes import describe as camera_boxes, restore as restore_camera_boxes
 from .mux import camera_data, validate_mux, suffix, mux_args, stream_gaps, timecode
-from .formats import output_video, retention, scale_filter, validate_formats
+from .formats import output_video, retention, validate_formats
 from .job_summary import refresh_summary
 from .locks import locked
 from .hardware_limits import check_capability, require_capability
@@ -203,12 +204,12 @@ def encode_command(
             settings["encoder"],
             settings["quality"],
             target["pix_fmt"],
-            scale_filter(video, target),
+            encoding_filter(video, SPECS[settings["encoder"]][0], target),
             effort=settings.get("effort", "balanced"),
         ),
         "-g",
         str(round(float(Fraction(video["fps"])) * 8)),
-        *color_args(video),
+        *color_args(video, SPECS[settings["encoder"]][0]),
         "-c:a",
         "aac" if policy["audio_mode"] == "aac" else "copy",
     ]

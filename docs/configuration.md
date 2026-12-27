@@ -1,5 +1,26 @@
 # Experiment configuration
 
+This guide covers saved `setup` plans. For progressive `bench` searches, see [goals, floors and restart rules](benchmark.md#check-a-preset-or-search-for-one-goal) and [local camera preferences](web-ui.md#manage-local-preferences).
+
+## Search and analysis options
+
+Use these controls on the indicated command. Leave them out of `setup` plans.
+
+| Command | Option | Allowed values and defaults |
+| --- | --- | --- |
+| `bench` | `--goal smallest` or `--goal fastest` | One format, Thorough, full VMAF. `--floor` defaults to 93 and accepts 75–99 in 0.5 steps. Optional `--max-gib-hour` must be positive. |
+| `bench` | `--search bayesian` | Optional for those two goals only. Incompatible with a pack, `check`, `--refine`, `--scoring fast` and shallower depths. |
+| `bench` | `--min-improvement-pct` | Bayesian only, 0–100. Default 0 disables the percentage stop. |
+| `bench` | `--prior-run` | Bayesian only, CLI only. Supply a [compatible run](benchmark.md#reuse-a-starting-setting) without `--preset`. |
+| `bench` | `--purpose` | `keep`, `edit` or `client` for a single goal. Omit to skip local slider history. |
+| `optimize` | `--priority` | `balanced` (default), `quality`, `time` or `storage`. |
+| `optimize` | `--quality-floor` | Greater than 0 through 100. Omit for the [run default](optimization.md#set-your-limits). |
+| `optimize` | `--tolerance` | 0–100 VMAF points below the best eligible score, default 0.5. The `tolerance` in a tuning plan controls convergence instead. |
+| `optimize` | `--max-hours-per-hour`, `--min-saving-pct`, `--max-minutes-per-gib` | Optional. Respectively positive, 0–100 and nonnegative. All numeric limits must be finite. |
+| `optimize` | `--save-preferences`, `--load-preferences` | Each takes `keep`, `edit` or `client`. Load first, override with explicit flags, then optionally save. |
+
+Each purpose has one local `optimization-<purpose>.json` under `%LOCALAPPDATA%\ArchiveBench` or `~/.config/ArchiveBench`. Saving replaces the priority, tolerance and four optional limits for that purpose. It stores no footage, paths, votes or presets. Loading is explicit. These settings do not change `bench` or a saved pack.
+
 ## Default: fixed settings within a wall-clock allowance
 
 New `setup` defaults to `strategy: "fixed"`. See [quick comparison](quick-comparison.md) for five-second sections, explicit `fixed_settings`, selected/all encoders, work estimates, measured starting presets and hardware threading. `budget_minutes` includes initialization/scoring/review for this strategy. It does not tune quality or claim fresh validation. `setup --strategy tune` opts into the target-search behavior described below. Configurations without `strategy` retain legacy tuning semantics and cache identity.

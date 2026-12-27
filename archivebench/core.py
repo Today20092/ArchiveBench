@@ -41,6 +41,20 @@ def fingerprint(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def source_aliases(fingerprints: dict[str, str]) -> dict[str, str]:
+    """Group matching content for statistics only, in the runners' source ID order."""
+    first: dict[str, str] = {}
+    aliases = {}
+    for index, value in enumerate(fingerprints.values(), 1):
+        if not isinstance(value, str) or not value:
+            continue
+        source = f"source-{index}"
+        original = first.setdefault(value, source)
+        if original != source:
+            aliases[source] = original
+    return aliases
+
+
 @contextmanager
 def locked(root: Path) -> Generator[None]:
     """Hold `root/.lock` as the folder's single writer; raises FileExistsError if another run holds it."""
@@ -57,7 +71,16 @@ def save(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(value, indent=2, allow_nan=False), encoding="utf-8")
-    temporary.replace(path)
+    # A Windows reader (e.g. the UI loading a checkpoint) can briefly prevent
+    # replacement. Keep the last complete file visible throughout the retry.
+    for delay in (0.01, 0.02, 0.04, 0):
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError as error:
+            if not delay or getattr(error, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
 
 
 def run(args: list[str], timeout: float = 120) -> str:
@@ -132,10 +155,14 @@ def inspect_source(path: Path, start: float, seconds: float, ffprobe: str) -> di
         )
     if video.get("field_order", "unknown") not in ("progressive", "unknown"):
         raise ValueError("Interlaced footage is unsupported")
-    fps = Fraction(video["avg_frame_rate"])
-    if fps <= 0 or fps != Fraction(video.get("r_frame_rate", "0/1")):
+    try:
+        fps = Fraction(video.get("avg_frame_rate", "0/1"))
+        nominal = Fraction(video.get("r_frame_rate", "0/1"))
+    except ValueError, ZeroDivisionError, TypeError:
+        raise ValueError("Variable/unknown frame rate is unsupported; keep the original") from None
+    if fps <= 0 or fps != nominal:
         raise ValueError(
-            f"Variable/unknown frame rate (average {video['avg_frame_rate']}, nominal "
+            f"Variable/unknown frame rate (average {video.get('avg_frame_rate')}, nominal "
             f"{video.get('r_frame_rate')}; typical of phone and screen recordings) is "
             "unsupported; keep the original, or conform it to a constant rate first"
         )
@@ -181,16 +208,63 @@ def inspect_source(path: Path, start: float, seconds: float, ffprobe: str) -> di
     return video
 
 
-def color_args(video: dict[str, Any]) -> list[str]:
+# Older references could contain a matrix conversion or a mismatched range
+# declaration, even if their codec was lossless and their hashes still match.
+REC709_POLICY = "native-samples-v3"
+
+
+def declares_rec709(video: dict[str, Any]) -> bool:
+    return all(
+        video.get(key) == "bt709" for key in ("color_primaries", "color_transfer", "color_space")
+    )
+
+
+def encoding_filter(video: dict[str, Any], codec: str, target: dict[str, Any] | None = None) -> str:
+    # A bitstream filter alone can leave the container describing a different
+    # range. Label frames without converting samples, before any scale or upload.
+    filters = []
+    declared = video.get("color_range")
+    if codec in ("h264", "hevc") and declares_rec709(video) and declared in ("tv", "pc"):
+        filters.append(f"setparams=range={declared}")
+    if target is not None and (scale := scale_filter(video, target)):
+        filters.append(scale)
+    return ",".join(filters)
+
+
+def color_args(video: dict[str, Any], codec: str | None = None) -> list[str]:
     args: list[str] = []
+    if codec == "ffv1" and declares_rec709(video):
+        # FFV1 references have no AVC/HEVC headers. Mark the frames in place.
+        params = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+        if video.get("color_range") in ("tv", "pc"):
+            # FFV1 can negotiate limited range even after a full-range frame
+            # label. Match the encoder to the label to avoid an implicit rescale.
+            declared = video["color_range"]
+            return ["-vf", f"{params}:range={declared}", "-color_range", declared]
+        return ["-vf", params]
+    signal_rec709 = codec in ("h264", "hevc") and declares_rec709(video)
+    declared_range = video.get("color_range")
     for key, flag in [
         ("color_range", "-color_range"),
         ("color_space", "-colorspace"),
         ("color_transfer", "-color_trc"),
         ("color_primaries", "-color_primaries"),
     ]:
+        # Requesting an output matrix or range can make FFmpeg convert decoded
+        # frames, even with a lossless encoder. Signal these after encoding.
+        if signal_rec709 and key in ("color_space", "color_range"):
+            continue
         if video.get(key) not in (None, "unknown", "unspecified"):
             args.extend([flag, video[key]])
+    # If only the container signals Rec.709, decoded frames can lack primaries
+    # and transfer. Carry the explicit declaration into the coded video too.
+    if signal_rec709:
+        signal = (
+            f"{codec}_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"
+        )
+        if declared_range in ("tv", "pc"):
+            signal += f":video_full_range_flag={int(declared_range == 'pc')}"
+        args.extend(["-bsf:v:0", signal])
     return args
 
 
@@ -223,18 +297,41 @@ def machine(hardware: dict[str, Any], ffmpeg: str | None = None) -> dict[str, An
     return environment
 
 
-def reference_sha(reference: Path) -> str | None:
-    """The sha256 recorded beside a sample reference, or None if missing or the file changed."""
+def file_version(path: Path) -> tuple[int, int, int]:
+    """Detect a replacement during a read. Never use this instead of a content hash."""
+    stat = path.stat()
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def reference_sha(reference: Path, video: dict[str, Any] | None = None) -> str | None:
+    """Verify a saved reference. New measurements also require compatible color handling."""
     identity = reference.with_name("reference.json")
     if not reference.is_file() or not identity.is_file():
         return None
-    recorded = json.loads(identity.read_text())["sha256"]
-    return recorded if digest(reference) == recorded else None
+    marker = file_version(identity)
+    try:
+        metadata = json.loads(identity.read_text(encoding="utf-8"))
+        recorded = metadata["sha256"]
+    except ValueError, KeyError, TypeError:
+        return None
+    if video and declares_rec709(video) and metadata.get("rec709_policy") != REC709_POLICY:
+        return None
+    before = file_version(reference)
+    if digest(reference) != recorded or before != file_version(reference):
+        return None
+    return recorded if marker == file_version(identity) else None
 
 
 def sample_reference(
     directory: Path, source: Path, start: float, video: dict[str, Any], ffmpeg: str, timeout: float
 ) -> Path:
+    """Prepare and verify a lossless reference for callers that only need its path."""
+    return sample_reference_with_sha(directory, source, start, video, ffmpeg, timeout)[0]
+
+
+def sample_reference_with_sha(
+    directory: Path, source: Path, start: float, video: dict[str, Any], ffmpeg: str, timeout: float
+) -> tuple[Path, str]:
     """The lossless reference for one sample in `directory`, made once and verified on reuse.
 
     Uses bit-exact libx264 ultrafast (-qp 0) when supported for this exact pixel format (faster
@@ -246,9 +343,13 @@ def sample_reference(
     directory.mkdir(exist_ok=True)
     reference = directory / "reference.mkv"
     if reference.exists():
-        if reference_sha(reference) is None:
-            raise ValueError(f"Cached reference is unverified or changed: {directory.name}")
-        return reference
+        sha = reference_sha(reference, video)
+        if sha is None:
+            raise ValueError(
+                f"Cached reference is unverified or changed: {directory.name}. "
+                "Choose a new output folder."
+            )
+        return reference, sha
     frames = video["width"] * video["height"] * 4 * video["frames"]
     if shutil.disk_usage(directory).free < frames + 256 * 1024**2:
         raise ValueError("Insufficient scratch space for a lossless reference")
@@ -263,9 +364,11 @@ def sample_reference(
     ]
     used_x264 = False
     if pix_fmt in LOSSLESS_X264_PIX_FMTS and pix_fmt in x264_lossless_pix_fmts(ffmpeg):
+        filters = encoding_filter(video, "h264")
         try:
             run(
                 base_cmd
+                + (["-vf", filters] if filters else [])
                 + [
                     "-c:v",
                     "libx264",
@@ -275,7 +378,7 @@ def sample_reference(
                     "0",
                     "-pix_fmt",
                     pix_fmt,
-                    *color_args(video),
+                    *color_args(video, "h264"),
                     str(temporary),
                 ],
                 timeout,
@@ -286,13 +389,23 @@ def sample_reference(
     if not used_x264:
         run(
             base_cmd
-            + ["-c:v", "ffv1", "-level", "3", "-pix_fmt", pix_fmt, *color_args(video)]
+            + ["-c:v", "ffv1", "-level", "3", "-pix_fmt", pix_fmt, *color_args(video, "ffv1")]
             + [str(temporary)],
             timeout,
         )
     temporary.replace(reference)
-    save(reference.with_name("reference.json"), {"sha256": digest(reference)})
-    return reference
+    before = file_version(reference)
+    sha = digest(reference)
+    # Never publish the digest of a replacement as proof for the next resume.
+    if before != file_version(reference):
+        raise ValueError(f"Reference changed during preparation: {directory.name}")
+    metadata = {"sha256": sha}
+    if declares_rec709(video):
+        metadata["rec709_policy"] = REC709_POLICY
+    save(reference.with_name("reference.json"), metadata)
+    if before != file_version(reference):
+        raise ValueError(f"Reference changed during preparation: {directory.name}")
+    return reference, sha
 
 
 def encode_args(
@@ -335,12 +448,12 @@ def encode_args(
             encoder,
             quality,
             pixel_format,
-            scale_filter(video, target or video),
+            encoding_filter(video, SPECS[encoder][0], target),
             effort=effort,
         ),
         "-g",
         str(max(1, round(float(Fraction(video["fps"])) * 8))),
-        *color_args(video),
+        *color_args(video, SPECS[encoder][0]),
         "-f",
         "matroska",
         str(output),
@@ -766,6 +879,8 @@ def _benchmark(config: dict[str, Any], output: Path) -> dict[str, Any]:
     )
     if result["identity"] != identity:
         raise ValueError("Config, source content or toolchain changed. Use another output folder")
+    if aliases := source_aliases(source_hashes):
+        result["source_aliases"] = aliases
     for trial in result["trials"] + result["screening"]:
         if not Path(trial["output"]).is_file() or digest(Path(trial["output"])) != trial["sha256"]:
             raise ValueError("Cached output missing/modified; use a new output folder")
@@ -1044,7 +1159,7 @@ def _benchmark(config: dict[str, Any], output: Path) -> dict[str, Any]:
                     "ffv1",
                     "-pix_fmt",
                     video["pix_fmt"],
-                    *color_args(video),
+                    *color_args(video, "ffv1"),
                     str(screen_reference),
                 ],
                 remaining(),

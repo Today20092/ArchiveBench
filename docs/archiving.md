@@ -59,9 +59,8 @@ archivebench job run project-job.json --execute
 ```
 
 Run without `--execute` to inspect first. Preflight lists source/destination mappings, resolved
-settings, unsupported preservation cases, a scratch planning allowance and historical video-only
-estimates when the preset supplies measured byte/time rates. Unknown estimates remain unknown;
-retained streams and verification time are excluded. [Hardware/FFmpeg capability checks](hardware.md)
+settings, unsupported preservation cases and a [project space estimate](#plan-project-space).
+[Hardware/FFmpeg capability checks](hardware.md)
 reject known unsupported combinations before scratch encoding. Remaining candidates, including
 unknown hardware, still need short encode/mux probes before full encoding.
 A successful probe does not certify editor compatibility or proprietary metadata.
@@ -94,6 +93,37 @@ files without useful actual savings retain their originals and are recorded as n
 New workflow jobs require current replacement acceptance before separate cleanup. Timecode follows the explicit preserve/reject/drop job policy: preservation requires supported MOV/MP4 and verification; reject blocks timecoded input; drop explicitly removes timecode.
 
 [Back to the README](../README.md) · [Configuration and retention options](configuration.md)
+
+## Plan project space
+
+Run `archivebench --json job inspect project-job.json --files`. Use `summary.project` for the project and the per-file estimates to find gaps.
+
+- **Today.** The scan counts selected originals (including those to keep), unselected video and recognized assets under the source root. Examples include project files, audio, LUTs and sidecars. It skips proxies, archive folders and hidden items. It does not find every dependency or copy these files. Check scan errors and external assets separately.
+- **During encoding.** Allow room for originals and outputs together. Compare scratch and available bytes. Scratch uses source sizes and can underestimate peak use. Historical video rates project video size and encode time. The plan adds retained audio, subtitles, attachments and camera data using available rates, AAC targets or attachment sizes. Container overhead is extra. Missing rates or verification timings mean unknown, never zero.
+- **After cleanup.** Potential savings assume outputs below the minimum saving will be discarded. Hard links can make savings uncertain. Only completed deletions contribute to `actual_reclaimed_bytes`. A smaller verified copy still takes extra space while you keep both files.
+
+## Check a moved archive
+
+Before moving a saved job's archive, export from its original output folder with the job manifest intact. Choose a **new** bundle folder outside the archive and originals. This example also copies two files you select. Omit both `--assets-from` and all `--asset` options to export only the inventory and relink guide.
+
+```powershell
+archivebench recovery export "D:\Project\Archived" "E:\Recovery\Shoot-A" --project "Shoot A" --assets-from "D:\Project" --asset "Edit.drp" --asset "Color/Look.cube"
+archivebench recovery history "E:\Recovery" --search "Shoot A"
+```
+
+Use forward slashes for paths relative to the asset root. Export verifies each selected copy under `companions/`. Keep `inventory.json` and `relink.txt` with that folder. Protect the bundle as project data. It contains filenames and may contain private material.
+
+**Copy the archive media separately.** Keep its relative paths. On the destination, point `check` at the bundle first and the copied archive second. The source drive can be offline.
+
+```powershell
+archivebench recovery check "E:\Recovery\Shoot-A" "E:\Archived\Shoot-A"
+```
+
+Read the JSON even when the command exits with code 1. Export and check report `ok: false` for missing or changed files or no matching archived output. Restore affected items from a trusted copy and recheck. A duplicate means two files in a group have the same content. Keep both paths if the project uses them.
+
+Even when `ok` is true, inspect `complete`, `originals_needed` and the file statuses. The check compares SHA-256 hashes for listed outputs and companions only. A partial archive can pass these checks. The result reports `complete` only when the selection is known and every listed source has a matching archived output. Keep originals for skipped, failed, pending or unarchived items. History searches immediate subfolders and shows settings, size differences and checks **at export**. A new check leaves that snapshot unchanged.
+
+Use [a copy of the editing project](editor-acceptance.md#relink-a-project-copy) for relinking. The bundle carries no replacement acceptance or deletion approval.
 
 ## Review the settings
 
@@ -150,7 +180,9 @@ Only after current replacement acceptance and approval of the exact list:
 uv run archivebench cleanup --output E:\Project\Archived --execute --reviewed --preview-id PREVIEW_ID
 ```
 
-If any listed file changed since the preview, nothing is deleted and you preview again. The command still works without `--preview-id`, with a warning. Deletion cannot be undone.
+If the preview ID no longer matches, nothing is deleted. Preview again and obtain fresh approval. Omitting `--preview-id` skips this comparison and produces a warning. Deletion cannot be undone.
+
+If cleanup stops during deletion, inspect the manifest. In [JSON mode](terminal-workflow.md#read-command-results), look for `stopped_midway` in `cause`. Check the `deleted` and `remaining` lists before making another preview.
 
 Cleanup requires matching source/output hashes, at least 10% actual savings, audio/video and retention validation, and full decode checks. It validates the whole selection before deleting any original and rechecks hashes before each deletion. The archive runner never deletes originals while encoding.
 
