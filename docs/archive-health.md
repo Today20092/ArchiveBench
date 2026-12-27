@@ -1,0 +1,65 @@
+# Archive health checks
+
+[Archiving](archiving.md#check-a-moved-archive) · [Recovery inventory](recovery-inventory.md) · [Back to the README](../README.md)
+
+These two commands work from a [recovery folder](recovery-inventory.md) and the archived files. They need no originals, no evidence database and not the computer that made the archive.
+
+## Check what is known
+
+```powershell
+archivebench recovery health "E:\Recovery\Shoot-A" "E:\Archived\Shoot-A"
+```
+
+This reads and hashes every listed file and writes nothing. It exits with code 1 unless every listed file matches now.
+
+To keep the result, add `--record`. It adds a dated entry to `checks.json` in the recovery folder. Earlier entries stay. A recorded hash is never changed, and no file is repaired.
+
+```powershell
+archivebench recovery health "E:\Recovery\Shoot-A" "E:\Archived\Shoot-A" --record --next-review 2028-01-15
+```
+
+`--next-review` is your own choice of date, kept with the record. The result shows `review_due` from that day. Nothing runs or reminds you by itself.
+
+### Status of each file
+
+| `status` | Meaning |
+| --- | --- |
+| `verified now` | Read now; the bytes match the inventory. |
+| `verified earlier` | Not read now. The last recorded read matched, on `last_verified`. |
+| `changed or corrupt` | The bytes differ now, or they differed at the last recorded read and the file cannot be read now. |
+| `missing` | The folder is there; this file is not. |
+| `not mounted` | The archive folder is absent or empty, and no earlier read is recorded. A wrong path looks the same. |
+| `unknown` | The system could not read the file, and no earlier read is recorded. |
+| `keep_original`, `failed` and other archive states | The file has no replacement in this archive. |
+
+`now` always shows what this run saw. `changed_on` keeps the last date of a recorded difference, also after a good copy matches again. Only recorded checks are remembered.
+
+### Separate facts
+
+| Fact | Values | What it says |
+| --- | --- | --- |
+| `integrity` | `verified now`, `failed`, `unknown` | Whether the bytes are the recorded ones. |
+| `completeness` | `complete`, `incomplete`, `unknown` | Whether every selected original has a replacement and every listed file is there. |
+| `decoding` | `not checked` | These commands decode nothing. |
+| `playback` | `problem reported`, `unknown` | From your [playback problem reports](problem-reports.md) in the archive folder. A matching hash never says that a file plays on your device. |
+
+## Rehearse a restore
+
+```powershell
+archivebench recovery rehearse "E:\Recovery\Shoot-A" "E:\Archived\Shoot-A" "D:\Rehearsal" --file "day1/C0001.mov" --file "companions/Edit.drp"
+```
+
+Name originals as the inventory lists them, and companions as `companions/NAME`. The chosen files are copied into the target and hashed there. This restores the archived replacement, not the original.
+
+- The target must be new or empty, and outside the archive and the recovery folder.
+- The command stops before it writes when the drive has too little free space.
+- Nothing is overwritten. A copy that was interrupted keeps the ending `.partial`. Delete that folder yourself, or choose another.
+- A copy that does not match is kept and reported as `changed or corrupt`.
+- The check reads the new copy, which the computer may still hold in memory. It does not prove that the drive stored it.
+- Open the copies in your player or editor yourself; only that shows that they play.
+
+## Limits
+
+- `checks.json` does not record which copy of the archive was read. After checking two copies, the newest entry can come from either.
+- The file is not signed, so anyone who can write the folder can edit it.
+- There is no list of independent copies, no decode test and no picture or audio analysis.
