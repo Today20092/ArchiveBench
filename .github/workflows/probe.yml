@@ -1,0 +1,22 @@
+name: probe
+on: {push: {branches: [fix/linux-installer]}}
+permissions: {contents: read}
+jobs:
+  probe:
+    runs-on: ${{ matrix.r }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:24.04', 'ubuntu:26.04', 'debian:stable', 'fedora:latest']
+        r: [ubuntu-latest]
+        include: [{image: 'ubuntu:24.04', r: ubuntu-24.04-arm}]
+    container: ${{ matrix.image }}
+    steps:
+      - run: |
+          . /etc/os-release; echo "== $PRETTY_NAME $(uname -m)"
+          for c in curl xz tar sha256sum unzip python3 git grep bash; do command -v $c || echo "MISSING $c"; done
+          if command -v apt-get; then apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg >/dev/null 2>&1
+          else dnf install -y ffmpeg 2>&1 | tail -3; dnf install -y ffmpeg-free >/dev/null 2>&1; fi
+          ffmpeg -version | head -1
+          ffmpeg -hide_banner -filters 2>/dev/null | grep -i vmaf || echo "NO libvmaf"
+          for e in libx264 libx265 libsvtav1 ffv1; do ffmpeg -hide_banner -encoders 2>/dev/null | grep -w " $e" || echo "NO $e"; done
