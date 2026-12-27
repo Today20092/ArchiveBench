@@ -71,7 +71,16 @@ def save(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(value, indent=2, allow_nan=False), encoding="utf-8")
-    temporary.replace(path)
+    # A Windows reader (e.g. the UI loading a checkpoint) can briefly prevent
+    # replacement. Keep the last complete file visible throughout the retry.
+    for delay in (0.01, 0.02, 0.04, 0):
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError as error:
+            if not delay or getattr(error, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
 
 
 def run(args: list[str], timeout: float = 120) -> str:
