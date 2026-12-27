@@ -9,7 +9,7 @@ from subprocess import CompletedProcess
 
 import pytest
 
-from archivebench import budget, progressive, sampling
+from archivebench import budget, core, progressive, sampling
 from archivebench.cli import main
 from archivebench.progressive import suggest_scenes
 from archivebench.validation import validation_sections
@@ -46,6 +46,34 @@ def test_goal_suggestions_leave_a_full_fresh_interval(tmp_path, monkeypatch):
     assert len(scenes) == 2
     fresh = validation_sections(scenes, {str(tmp_path / "clip.mp4"): 20.016})
     assert fresh[0]["seconds"] == 10
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_the_fresh_section_holds_every_frame_it_asks_for(tmp_path):
+    """At 29.97 fps, six seconds rounds up to 180 frames; a section ending at the end had 179."""
+    clip = tmp_path / "clip.mov"
+    make = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=30000/1001"]
+    subprocess.run([*make, "-frames:v", "400", "-c:v", "libx264", str(clip)], check=True)
+    duration = float(core.probe(clip, "ffprobe")["format"]["duration"])
+    scenes = suggest_scenes([clip], count=3, sample_seconds=3, reserve_validation=True)
+    assert len(scenes) == 2
+    # The last scene sits right before the fresh section.
+    [fresh] = sampling.fresh_sections(scenes, {str(clip.resolve()): duration})
+    video = core.inspect_source(clip, fresh["start"], fresh["seconds"], "ffprobe")
+    reference = core.sample_reference(tmp_path / "fresh", clip, fresh["start"], video, "ffmpeg", 60)
+    count = ["ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=nb_read_frames"]
+    made = subprocess.run(
+        [*count, "-of", "csv=p=0", str(reference)], capture_output=True, text=True, check=True
+    )
+    assert int(made.stdout.strip().strip(",")) == video["frames"] == 180
+
+
+def test_a_tight_clip_keeps_its_fresh_section():
+    clip = str(Path("clip.mov").resolve())
+    samples = [{"path": clip, "start": 0, "seconds": 5}]
+    assert sampling.fresh_sections(samples, {clip: 15})[0]["start"] == 5
+    assert sampling.fresh_sections(samples, {clip: 20})[0]["start"] == pytest.approx(9.9)
+    assert "unavailable" in sampling.fresh_sections(samples, {clip: 14})[0]
 
 
 def test_folder_spreads_groups_before_repeating(tmp_path, monkeypatch):
@@ -231,7 +259,7 @@ def test_bench_names_its_sections_and_a_rerun_keeps_the_saved_ones(tmp_path, mon
     footage, output = tmp_path / "footage", tmp_path / "run"
     footage.mkdir()
     output.mkdir()
-    _folder(footage, monkeypatch, {"clip.mp4": ("24/1", "yuv420p")}, duration=60)
+    _folder(footage, monkeypatch, {"clip.mp4": ("24/1", "yuv420p")}, duration=60.1)
     _observed(monkeypatch, {"clip.mp4": {18: (10, 2, 0)}})
     plans = []
     monkeypatch.setattr(progressive, "run_progressive", lambda plan, out: plans.append(plan) or {})

@@ -19,7 +19,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from . import core, programs
+from . import core, programs, sampling
 from .advisories import clip_summary, collect_advisories
 from .archive import candidates, safe
 from .budget import deadline
@@ -645,8 +645,9 @@ def suggest_scenes(
         reserve = min(60, 2 * seconds)
         if reserve_validation and duration >= seconds + reserve:
             duration -= reserve
-            # Keep a small gap for fractional timestamps without dropping a whole scene.
-            duration -= min(0.01, duration % seconds)
+            # Keep the fresh section clear of the clip's end without dropping a whole scene.
+            spare = duration - seconds * min(6, int(duration / seconds))
+            duration -= min(sampling.END_GAP_SECONDS, spare)
         windows = min(6, int(duration / seconds))
         starts = [round((duration - seconds) * i / max(1, windows - 1), 6) for i in range(windows)]
         demanding_first = index % 2 == 1
@@ -2127,8 +2128,11 @@ def run_progressive(
                     path: float(core.probe(Path(path), ffprobe)["format"]["duration"])
                     for path in paths
                 }
-                proposals = validation_sections(sources_cfg, durations)
+                proposals = sampling.fresh_sections(sources_cfg, durations)
                 saved_plan = normalized_config.get("validation_samples", [])
+                if proposals[: len(saved_plan)] != saved_plan:
+                    # Runs saved before the end gap keep the sections they started with.
+                    proposals = validation_sections(sources_cfg, durations)
                 if proposals[: len(saved_plan)] != saved_plan:
                     raise ValueError(
                         "The fresh sections changed. Use a new output folder to keep the old checks."
