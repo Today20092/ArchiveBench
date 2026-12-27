@@ -251,6 +251,7 @@ EXAMPLES = {
     "doctor": "archivebench doctor",
     "scan": "archivebench --json scan D:/Footage",
     "contents": "archivebench contents D:/Projects/Finished --copy-gb 150 --destination E:/Archive",
+    "selections": "archivebench selections D:/Projects/Finished --edit D:/Edits/film.otio",
     "benchmark": "archivebench benchmark local-config.json --output runs/my-test",
     "plan": "archivebench plan local-config.json",
     "status": "archivebench status runs/my-test",
@@ -709,6 +710,17 @@ def build_parser() -> argparse.ArgumentParser:
     add_policy_arguments(contents)
     contents.add_argument(
         "--files", action="store_true", help="List every file with its group and reason"
+    )
+    marked = commands.add_parser(
+        "selections",
+        help="Show what your marks and an editor's timeline say about each file; changes nothing",
+    )
+    marked.add_argument("source", type=Path, help="Project folder (read only)")
+    marked.add_argument(
+        "--marks", type=Path, metavar="LIST.json", help="Your saved decision list of marks"
+    )
+    marked.add_argument(
+        "--edit", type=Path, metavar="EDIT.otio", help="OpenTimelineIO export of one edit"
     )
     bench = commands.add_parser("benchmark", help="Run or resume a saved experiment")
     bench.add_argument("config", type=Path, help="Saved configuration from setup")
@@ -1655,6 +1667,22 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     )
             if contents["status"] == "interrupted":
                 raise KeyboardInterrupt
+        elif args.command == "selections":
+            from .selections import contents_words, preview_selections, selections_text
+
+            require_sources([path for path in (args.source, args.marks, args.edit) if path])
+            selected = preview_selections(args.source, marks=args.marks, edit=args.edit)
+            if words := contents_words(selected):
+                selected["next"] = [shell_join(words)]
+                needs = [name for name in ("PRESET.json", "FEWER-PIXELS.json") if name in words]
+                if needs:
+                    selected["next_needs_values"] = needs
+            if args.json:
+                emit(selected)
+            else:
+                print(selections_text(selected))
+                if words:
+                    print(f"\nNext: preview these choices.\n  {selected['next'][0]}")
         elif args.command == "benchmark":
             with recoverable(args.output), identified(args.output):
                 result = benchmark(args.config, args.output)
