@@ -56,7 +56,10 @@ def read_manifest(output_root: Path) -> dict[str, Any] | None:
     for record in manifest.get("records", []):
         check_hash(record.get("source_hash"))
         # Unfinished and discarded files have an empty output hash.
-        if record.get("output_hash") or record.get("status") in ("verified", "original_deleted"):
+        if record.get("output_hash") != "" or record.get("status") in (
+            "verified",
+            "original_deleted",
+        ):
             check_hash(record.get("output_hash"))
     return manifest
 

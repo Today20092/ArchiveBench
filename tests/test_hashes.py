@@ -127,6 +127,11 @@ BAD_HASHES = [
     ("output_hash", "original_deleted", "", "Missing or invalid hash"),
     ("output_hash", "verified", "blake3:bad", "Missing or invalid hash"),
     ("output_hash", "verified", "A" * 64, "Missing or invalid hash"),
+    # Every version writes an empty text for an unfinished file, so nothing else counts as empty.
+    *(
+        ("output_hash", "pending", value, "Missing or invalid hash")
+        for value in (MISSING, None, False, 0, [], {})
+    ),
 ]
 
 

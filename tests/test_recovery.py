@@ -46,7 +46,12 @@ def archive(tmp_path):
             }
         )
     records.append(
-        {"source": str(source / "kept.mov"), "status": "keep_original", "source_hash": "a" * 64}
+        {
+            "source": str(source / "kept.mov"),
+            "status": "keep_original",
+            "source_hash": "a" * 64,
+            "output_hash": "",
+        }
     )
     manifest = {
         "version": 1,
