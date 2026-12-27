@@ -76,6 +76,33 @@ def test_reference_rejects_damage_to_marker_or_a_change_during_verification(tmp_
     assert reference_sha(clip) is None
 
 
+def test_replacement_during_initial_hash_cannot_be_verified_on_resume(tmp_path, monkeypatch):
+    from archivebench import core
+
+    directory = tmp_path / "sample"
+    clip = directory / "reference.mkv"
+    video = dict(width=16, height=16, frames=5, pix_fmt="yuv420p", index=0)
+    args = (directory, tmp_path / "source", 0, video, "ffmpeg", 5)
+    digest = core.digest
+
+    def prepare(*_):
+        (directory / "reference.partial.mkv").write_bytes(b"expected")
+
+    def replace_before_read(path):
+        path.write_bytes(b"unexpected replacement")
+        return digest(path)
+
+    monkeypatch.setattr("archivebench.scoring.x264_lossless_pix_fmts", lambda _: set())
+    monkeypatch.setattr(core, "run", prepare)
+    monkeypatch.setattr(core, "digest", replace_before_read)
+    with pytest.raises(ValueError, match="changed during preparation"):
+        sample_reference(*args)
+    monkeypatch.setattr(core, "digest", digest)
+    assert reference_sha(clip) is None
+    with pytest.raises(ValueError, match="Cached reference"):
+        sample_reference(*args)
+
+
 def test_machine_records_inventory_facts(monkeypatch):
     from archivebench import core
 
