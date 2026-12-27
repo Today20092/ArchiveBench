@@ -124,10 +124,12 @@ export function renderOptimization(root, analysis, config, action, choose) {
   if (variants.includes(previous)) selector.value = previous;
   const draw = () => {
     const {validated, exploration} = analysis.variants[selector.value];
+    const scoringNote = analysis.scoring_notes?.[selector.value];
     const hasPick = Boolean(validated.choices.personal);
     const tuning = domainView(analysis, exploration, 'exploration', analysis.frozen ? '' : action);
     const floor = analysis.quality_floor;
     content.innerHTML = `<p>${variants.length === 1 ? esc(selector.options[0].text) + ' · ' : ''}All tuning sections · ${floor ? 'minimum VMAF ' + esc(floor) : 'no minimum VMAF'}${analysis.max_gib_hour == null ? '' : ' · up to ' + num(analysis.max_gib_hour) + ' GiB/input h'} · ${esc(analysis.preferences.priority)} priority</p>
+      ${scoringNote ? `<p>${esc(scoringNote)}</p>` : ''}
       ${hasPick ? domainView(analysis, validated, 'validated', action) :
         '<p><strong>No validated recommendation.</strong></p>'}
       ${hasPick ? details('Explore tuning measurements separately', tuning) : tuning}

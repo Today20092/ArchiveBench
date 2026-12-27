@@ -62,7 +62,14 @@ def _matches_clip(trial: Row, video: Row, ffprobe: str) -> bool:
     )
 
 
-def _scene(root: Path, result: Row, purpose: str) -> tuple[Row, list[Row], str]:
+def _version(path: Path) -> tuple[int, int, int]:
+    stat = path.stat()
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _scene(
+    root: Path, result: Row, purpose: str
+) -> tuple[Row, list[Row], str, dict[Path, tuple[int, int, int]]]:
     sample, rows = _slider_stops(result)
     variant = rows[0]["variant"]
     policy = preference_scope(result, purpose, variant)
@@ -75,6 +82,7 @@ def _scene(root: Path, result: Row, purpose: str) -> tuple[Row, list[Row], str]:
     ):
         raise ValueError(_MISSING)
     reference = safe(root / sample["id"] / "reference.mkv", root)
+    files = {p: _version(p) for p in (reference, reference.with_suffix(".json"))}
     ref_sha = core.reference_sha(reference)
     if not ref_sha:
         raise ValueError(_MISSING)
@@ -84,6 +92,7 @@ def _scene(root: Path, result: Row, purpose: str) -> tuple[Row, list[Row], str]:
         trial = next(t for t in row["trials"] if t["sample"] == sample["id"])
         encoder = row["encoder"]
         path = safe(Path(trial["output"]), root)
+        version = _version(path)
         if (
             trial.get("sha256") in seen
             or trial.get("scoring_backend") not in (None, "libvmaf", "libvmaf_cuda")
@@ -92,7 +101,7 @@ def _scene(root: Path, result: Row, purpose: str) -> tuple[Row, list[Row], str]:
             or not 0 <= trial["vmaf"] <= 100
             or path.parent.parent != root / variant / sample["id"]
             or path.name != "encoded.mkv"
-            or path.stat().st_size != trial["bytes"]
+            or version[1] != trial["bytes"]
             or core.digest(path) != trial.get("sha256")
         ):
             continue
@@ -102,11 +111,24 @@ def _scene(root: Path, result: Row, purpose: str) -> tuple[Row, list[Row], str]:
         except ValueError, KeyError, RuntimeError, ArithmeticError:
             continue
         seen.add(trial["sha256"])
+        files[path] = version
         stops.append({**trial, "effort": row["effort"]})
-    if len(stops) < 2:
+    if (
+        len(stops) < 2
+        or len({(t.get("subsample", 1), t.get("scoring_backend")) for t in stops}) != 1
+    ):
         raise ValueError(_MISSING)
     # Scope follows the measurements, not the changing pack, review status or floor.
-    keys = ("variant", "encoder", "effort", "quality", "sha256", "vmaf", "subsample")
+    keys = (
+        "variant",
+        "encoder",
+        "effort",
+        "quality",
+        "sha256",
+        "vmaf",
+        "subsample",
+        "scoring_backend",
+    )
     scope = core.fingerprint(
         [
             "blind-1",
@@ -120,7 +142,7 @@ def _scene(root: Path, result: Row, purpose: str) -> tuple[Row, list[Row], str]:
             [[t.get(k) for k in keys] for t in stops],
         ]
     )
-    return sample, stops, scope
+    return sample, stops, scope, files
 
 
 def _history(path: Path, scope: str, gaps: dict[str, float]) -> Counts | None:
@@ -147,8 +169,8 @@ def _history(path: Path, scope: str, gaps: dict[str, float]) -> Counts | None:
     return None
 
 
-def _summary(counts: Counts | None, gaps: dict[str, float], scope: str) -> Row:
-    revision = core.fingerprint([scope, counts])
+def _summary(counts: Counts | None, gaps: dict[str, float], evidence: str) -> Row:
+    revision = core.fingerprint([evidence, counts])
     if counts is None:
         return {"revision": revision, "status": "invalid", "tolerance": None}
     tied = [gaps[p] for p, c in counts.items() if c["tie"]]
@@ -233,34 +255,58 @@ class BlindComparison:
                 pending["seen"].add(body["side"])
                 return {}
             try:
-                with core.locked(root), deadline.set(time.monotonic() + 120):
+                with deadline.set(time.monotonic() + 120):
                     return self._compare(root, body)
             except subprocess.TimeoutExpired, RuntimeError, OSError, ArithmeticError:
                 raise ValueError("The clips could not be checked. Reopen the blind test.") from None
 
     def _compare(self, root: Path, body: Row) -> Row:
-        result = json.loads((root / "results.json").read_text(encoding="utf-8"))
+        # A preview is a reader. Taking the run's exclusive lock would fail a concurrent upgrade.
+        lock = root / ".lock"
+        if lock.exists():
+            raise ValueError("Wait for the benchmark to finish")
+        results = root / "results.json"
+        snapshot = results.read_bytes()
+        result = json.loads(snapshot)
         if result.get("status") == "running":
             raise ValueError("Wait for the benchmark to finish")
         purpose, action = body["purpose"], body["action"]
         try:
-            sample, stops, scope = _scene(root, result, purpose)
+            sample, stops, scope, files = _scene(root, result, purpose)
         except ValueError, TypeError, KeyError, AttributeError, StopIteration:
             raise ValueError(_MISSING) from None
         path = _profile_file().parent / "blind" / f"{scope}.json"
         pairs = {f"{i}-{j}": (a, b) for (i, a), (j, b) in combinations(enumerate(stops), 2)}
         gaps = {key: abs(a["vmaf"] - b["vmaf"]) for key, (a, b) in pairs.items()}
         counts = _history(path, scope, gaps)
-        summary = _summary(counts, gaps, scope)
+        # Keep scene counts, but expire live actions when other settings change in the same run.
+        evidence = core.fingerprint(
+            [scope, result["config"].get("variants"), result["samples"], result["trials"]]
+        )
+        summary = _summary(counts, gaps, evidence)
+
+        def check_current() -> None:
+            if (
+                _history(path, scope, gaps) != counts
+                or any(_version(p) != version for p, version in files.items())
+                or results.read_bytes() != snapshot
+                or lock.exists()
+            ):
+                raise ValueError(_STALE)
+
+        check_current()
         if action == "summary":
             self._discard()
             return summary
         if action != "vote" and body["revision"] != summary["revision"]:
             raise ValueError(_STALE)
         if action == "reset":
-            self._discard()
-            path.unlink(missing_ok=True)
-            return _summary({}, gaps, scope)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with core.locked(path.parent):
+                check_current()
+                self._discard()
+                path.unlink(missing_ok=True)
+            return _summary({}, gaps, evidence)
         if counts is None:
             raise ValueError("Reset the unreadable local comparison history first.")
         if action == "apply":
@@ -281,13 +327,22 @@ class BlindComparison:
             video = sample["video"]
             temp = TemporaryDirectory(prefix="archivebench-blind-")
             directory = Path(temp.name)
-            views = _render_stops(
-                config.get("ffmpeg", "ffmpeg"),
-                [Path(t["output"]) for t in pair],
-                {**video, "width": pair[0]["width"], "height": pair[0]["height"]},
-                directory,
-                120,
-            )
+            try:
+                views = _render_stops(
+                    config.get("ffmpeg", "ffmpeg"),
+                    [Path(t["output"]) for t in pair],
+                    {**video, "width": pair[0]["width"], "height": pair[0]["height"]},
+                    directory,
+                    120,
+                )
+                hashes = {v: core.digest(directory / f"{v}.mp4") for v in views}
+                check_current()
+                if _scene(root, result, purpose)[2] != scope:
+                    raise ValueError(_STALE)
+                check_current()
+            except Exception:
+                temp.cleanup()
+                raise
             token = secrets.token_hex(16)
             self.pending = {
                 "session": token,
@@ -297,7 +352,7 @@ class BlindComparison:
                 "key": key,
                 "pair": pair,
                 "temp": temp,
-                "hashes": {v: core.digest(directory / f"{v}.mp4") for v in views},
+                "hashes": hashes,
                 "loaded": False,
                 "seen": set(),
             }
@@ -315,12 +370,19 @@ class BlindComparison:
         if choice != "tie":
             chosen, other = (a, b) if choice == "A" else (b, a)
             outcome = "higher" if chosen["vmaf"] > other["vmaf"] else "lower"
-        counts.setdefault(key, dict.fromkeys(_OUTCOMES, 0))[outcome] += 1
-        core.save(path, {"scope": scope, "counts": counts})
+        for view, digest in pending["hashes"].items():
+            if core.digest(Path(pending["temp"].name) / f"{view}.mp4") != digest:
+                self._discard()
+                raise ValueError(_STALE)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with core.locked(path.parent):
+            check_current()
+            counts.setdefault(key, dict.fromkeys(_OUTCOMES, 0))[outcome] += 1
+            core.save(path, {"scope": scope, "counts": counts})
         self._discard()
         fields = ("encoder", "effort", "quality", "variant", "vmaf", "bytes")
         return {
-            **_summary(counts, gaps, scope),
+            **_summary(counts, gaps, evidence),
             "reveal": {
                 "settings": [{k: t[k] for k in fields} for t in (a, b)],
                 "gap": gaps[key],

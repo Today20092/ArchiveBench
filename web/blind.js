@@ -4,6 +4,11 @@ const $ = id => document.getElementById(id);
 const number = value => Number(value.toPrecision(10)).toString();
 const count = (n, label) => `${n} ${label}${n === 1 ? '' : 's'}`;
 
+// An upgrade or refinement can replace measurements without changing the run ID.
+export function blindEvidence({identity, config, samples, trials}) {
+  return JSON.stringify([identity, config?.variants, samples, trials]);
+}
+
 export function blindSummary(summary) {
   if (summary.status === 'invalid') return 'Reset the unreadable local history to start again.';
   if (summary.available === 1) return 'Only one pair is available. Replaying it cannot show whether your preference holds for a different pair. Try a deeper run.';

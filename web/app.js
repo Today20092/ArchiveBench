@@ -17,7 +17,7 @@ import { portal } from '@tanstack/charts/tooltip/portal';
 import { scaleLinear } from '@tanstack/charts/scales/linear';
 import { pareto } from '../report/math.js';
 import { esc, renderOptimization, searchTrace } from '../report/optimization.js';
-import { openBlind } from './blind.js';
+import { blindEvidence, openBlind } from './blind.js';
 
 const $ = (id) => document.getElementById(id);
 const csrfToken = document.querySelector('meta[name="archivebench-csrf"]')?.getAttribute('content') ?? '';
@@ -1313,7 +1313,20 @@ const optForm = $('opt-form');
 const output = $('optimization');
 let optRequest = 0;
 let optRun;
+let optFloor;
+let blindSnapshot;
 let previousTolerance;
+
+function resetBlind() {
+  $('blind-dialog').close();
+  if (previousTolerance !== undefined) optForm.elements.tolerance.value = previousTolerance;
+  previousTolerance = undefined;
+  blindSnapshot = undefined;
+}
+
+function checkBlindEvidence() {
+  if (blindSnapshot && blindSnapshot !== blindEvidence(state.result)) resetBlind();
+}
 
 function clearOptimization() {
   ++optRequest;
@@ -1326,6 +1339,7 @@ function clearOptimization() {
 function restoreOptimization(ticket) {
   if (ticket !== optRequest || state.benchRunning || !optRun || optRun !== state.activeRunId ||
       !state.result || state.result.status === 'running') return;
+  checkBlindEvidence();
   $('opt-section').hidden = false;
   optimize();
 }
@@ -1393,15 +1407,16 @@ $('opt-load').onclick = () => optimize('load');
 $('opt-retry').onclick = () => optimize();
 optForm.elements.tolerance.oninput = () => { previousTolerance = undefined; };
 $('opt-purpose').onchange = () => {
-  if (previousTolerance !== undefined) optForm.elements.tolerance.value = previousTolerance;
-  previousTolerance = undefined;
+  resetBlind();
   optimize();
 };
 $('open-blind-btn').onclick = () => {
   const run_id = state.activeRunId;
   const purpose = $('opt-purpose').value;
+  blindSnapshot = blindEvidence(state.result);
   openBlind({run_id, purpose}, apiPost, tolerance => {
-    if (state.benchRunning || run_id !== state.activeRunId || purpose !== $('opt-purpose').value) return;
+    if (state.benchRunning || run_id !== state.activeRunId || purpose !== $('opt-purpose').value ||
+        blindSnapshot !== blindEvidence(state.result)) return;
     previousTolerance ??= optForm.elements.tolerance.value;
     optForm.elements.tolerance.value = tolerance;
     optForm.elements.tolerance.focus();
@@ -1455,14 +1470,16 @@ function renderResults() {
   if (!runId || state.benchRunning || result.status === 'running') clearOptimization();
   else {
     if (runId !== optRun) {
-      $('blind-dialog').close();
-      previousTolerance = undefined;
+      resetBlind();
+      optFloor = undefined;
       optForm.reset();
       optRun = runId;
       $('opt-purpose').value = result.config.purpose ?? 'keep';
       output.replaceChildren();
-    }
-    optForm.elements.quality_floor.value = pack.quality_floor ?? result.config.quality_floor ?? '';
+    } else checkBlindEvidence();
+    const floor = pack.quality_floor ?? result.config.quality_floor ?? '';
+    if (floor !== optFloor) optForm.elements.quality_floor.value = floor;
+    optFloor = floor;
     $('opt-section').hidden = false;
     optimize();
   }
@@ -2380,7 +2397,7 @@ function connectEvents() {
     $('conn-text').textContent = 'Reconnecting…';
     $('conn-badge').dataset.state = 'warn';
   };
-  source.onmessage = (msg) => {
+  source.onmessage = async (msg) => {
     try {
       const event = JSON.parse(msg.data);
       if (event.type === 'bench_event') {
@@ -2405,7 +2422,18 @@ function connectEvents() {
           renderResults();
         }
       } else if (event.type === 'bench_updated' && state.activeRunId === event.run_id && state.result) {
-        state.result.preset_pack = event.preset_pack;
+        // Another tab's refinement broadcasts only the pack, without its new trials.
+        if (previousTolerance !== undefined || $('blind-dialog').open) {
+          const ticket = clearOptimization();
+          const current = await apiGet('/api/state').catch(() => null);
+          if (ticket !== optRequest || event.run_id !== state.activeRunId) return;
+          if (current?.active_run_id === event.run_id && current.last_result) {
+            state.result = current.last_result;
+          } else {
+            resetBlind();
+            state.result.preset_pack = event.preset_pack;
+          }
+        } else state.result.preset_pack = event.preset_pack;
         renderResults();
       } else if (event.type === 'bench_finished') {
         state.benchRunning = false;

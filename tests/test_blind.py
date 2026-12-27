@@ -176,7 +176,20 @@ def test_one_pair_never_suffices_and_inconsistent_votes_block(run, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "change", ["hash", "timing", "format", "scene", "score", "run", "missing", "validation"]
+    "change",
+    [
+        "hash",
+        "timing",
+        "format",
+        "scene",
+        "score",
+        "run",
+        "missing",
+        "validation",
+        "backend",
+        "preview",
+        "other_scene",
+    ],
 )
 def test_stale_or_unmatched_round_cannot_vote(run, change):
     ui = BlindComparison()
@@ -202,8 +215,83 @@ def test_stale_or_unmatched_round_cannot_vote(run, change):
             Path(first["output"]).unlink()
         case "validation":
             first["stage"] = "validation"
+        case "backend":
+            for trial in data["trials"]:
+                trial["scoring_backend"] = "libvmaf_cuda"
+        case "preview":
+            assert ui.pending is not None
+            (Path(ui.pending["temp"].name) / "normal.mp4").write_bytes(b"changed after playback")
+        case "other_scene":
+            data["trials"][-1]["vmaf"] -= 0.01
     core.save(path, data)
     with pytest.raises(ValueError):
+        request(ui, run, "vote", session=token, choice="tie")
+    assert not (run.parent / "private" / "blind").exists()
+
+
+@pytest.mark.parametrize("change", ["results", "clip", "reference", "history"])
+def test_preparing_does_not_lock_the_run_or_publish_stale_clips(run, monkeypatch, change):
+    ui = BlindComparison()
+    summary = vote(ui, run)
+    render = blind._render_stops
+    probe = blind._matches_clip
+    results = run / "results.json"
+    data = json.loads(results.read_text())
+    history = next((run.parent / "private" / "blind").glob("*.json"))
+
+    def check(*args):
+        assert not (run / ".lock").exists()
+        return probe(*args)
+
+    def concurrent_update(*args):
+        views = render(*args)
+        with core.locked(run):
+            if change == "results":
+                data["trials"][0]["vmaf"] += 0.1
+                core.save(results, data)
+            elif change == "clip":
+                Path(data["trials"][0]["output"]).write_bytes(b"x")
+            elif change == "reference":
+                (run / "sample-1" / "reference.mkv").write_bytes(b"new")
+            else:
+                history.unlink()
+        return views
+
+    monkeypatch.setattr(blind, "_matches_clip", check)
+    monkeypatch.setattr(blind, "_render_stops", concurrent_update)
+    with pytest.raises(ValueError):
+        request(ui, run, "start", revision=summary["revision"])
+    assert ui.pending is None
+
+
+@pytest.mark.parametrize("change", ["results", "clip"])
+def test_writer_during_vote_invalidates_recording(run, monkeypatch, change):
+    ui = BlindComparison()
+    token = start(ui, run)
+    watch(ui, run, token)
+    results = run / "results.json"
+
+    def refine(trial, *_):
+        with core.locked(run):
+            if change == "clip":
+                Path(trial["output"]).write_bytes(b"replaced during probe")
+            else:
+                data = json.loads(results.read_text())
+                data["trials"][0]["vmaf"] += 0.01
+                core.save(results, data)
+        return True
+
+    monkeypatch.setattr(blind, "_matches_clip", refine)
+    with pytest.raises(ValueError, match="changed"):
+        request(ui, run, "vote", session=token, choice="tie")
+    assert not (run.parent / "private" / "blind").exists()
+
+
+def test_busy_run_rejects_vote(run):
+    ui = BlindComparison()
+    token = start(ui, run)
+    watch(ui, run, token)
+    with core.locked(run), pytest.raises(ValueError, match="finish"):
         request(ui, run, "vote", session=token, choice="tie")
     assert not (run.parent / "private" / "blind").exists()
 

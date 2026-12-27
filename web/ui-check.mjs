@@ -75,6 +75,14 @@ try {
     }
   });
 
+  await page.addInitScript(() => {
+    window.EventSource = class extends EventSource {
+      constructor(...args) {
+        super(...args);
+        window.benchEvents = this;
+      }
+    };
+  });
   await page.goto(url, { waitUntil: 'domcontentloaded' });
   serverUrl = url;
   csrfToken = await page.evaluate(
@@ -339,6 +347,49 @@ try {
   await page.keyboard.press('Escape');
   await page.selectOption('#opt-purpose','edit');
   await page.setViewportSize({width:1440,height:960});
+  // A rejected refinement keeps the applied value. Changed measurements restore the exact input.
+  await tolerance.fill('0.123456789012');
+  await openBlind();
+  await page.click('#blind-apply');
+  await page.waitForSelector('#blind-dialog', {state:'hidden'});
+  await page.waitForSelector('#optimization [data-choice]');
+  assert.equal(Number(await tolerance.inputValue()),applied.preferences.tolerance);
+  await page.route('**/api/bench/refine', route => route.fulfill({body:'invalid'}), {times:1});
+  await page.click('#refine-btn');
+  await page.waitForSelector('#optimization [data-choice]');
+  assert.equal(Number(await tolerance.inputValue()),applied.preferences.tolerance);
+  const refined = JSON.parse(before.toString());
+  refined.trials[0].vmaf += 0.01;
+  await page.route('**/api/bench/refine', route => route.fulfill({json:{
+    run_id:applied.run_id, result:refined, quality:24,
+  }}), {times:1});
+  const rechecked = page.waitForRequest('**/api/bench/optimize');
+  await page.click('#refine-btn');
+  const restored = (await rechecked).postDataJSON().preferences;
+  assert.equal(await tolerance.inputValue(), '0.123456789012');
+  assert.equal(restored.tolerance, 0.123456789012);
+  assert.equal(restored.priority,'time');
+  assert.equal(restored.quality_floor,75);
+
+  // A same-ID upgrade can finish in another tab while Apply is in flight.
+  await tolerance.fill('0.65');
+  await openBlind();
+  const releaseApply = Promise.withResolvers();
+  await page.route('**/api/bench/blind', async route => {
+    await releaseApply.promise;
+    await route.fulfill({json:{tolerance:2}});
+  }, {times:1});
+  const applying = page.waitForRequest('**/api/bench/blind');
+  await page.click('#blind-apply');
+  await applying;
+  await page.evaluate(event => window.benchEvents.dispatchEvent(
+    new MessageEvent('message', {data:JSON.stringify(event)})),
+    {type:'bench_finished', run_id:applied.run_id, result:JSON.parse(before.toString()), status:'completed'});
+  const lateApply = page.waitForResponse('**/api/bench/blind');
+  releaseApply.resolve();
+  await (await lateApply).finished();
+  await page.waitForSelector('#blind-dialog', {state:'hidden'});
+  assert.equal(await tolerance.inputValue(), '0.65');
   await openBlind();
   assert.match(await blind.innerText(), /4 rounds/);
   await shot('blind-results.png');
@@ -545,6 +596,7 @@ try {
   // Reopen a check that tried an alternative without a qualified winner.
   await page.route('**/api/bench/optimize', route => route.fulfill({json:{
     analysis:{quality_floor:93,frozen:true,preferences:{priority:'balanced',tolerance:0.5},
+      scoring_notes:{source:'Scored every <fourth> frame & omitted 2 settings.'},
       uncertainty:{},variants:{source:Object.fromEntries(['exploration','validated'].map(key=>[key,{
         choices:{reason:'Fresh checks failed'},time:{frontier:[]},storage:{frontier:[]},
       }]))}},
@@ -576,6 +628,7 @@ try {
   await page.waitForSelector('#optimization');
   assert.equal(await page.locator('#optimization [data-choice]').count(),0);
   assert.match(await page.innerText('#optimization'),/No validated recommendation/);
+  assert.match(await page.innerText('#optimization'),/Scored every <fourth> frame & omitted 2 settings\./);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
 
   assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`);
