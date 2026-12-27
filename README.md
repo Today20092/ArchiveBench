@@ -113,7 +113,7 @@ Testing every setting would take hours. ArchiveBench starts small and adds tests
 
 Upgrade in the same folder to reuse finished encodes. These times are default allowances per run. The CLI starts with one scene for a pack. Use `--scenes 3` to request more.
 
-For a single size or speed goal, [Bayesian search](docs/optimization.md#choose-the-next-test) can estimate which setting is worth testing next. It can take more tests. Compare [search accuracy and cost](docs/roadmap.md#compare-search-accuracy) before setting an early stop. After a Fastest run, check [how much footage would repay the extra testing](docs/optimization.md#did-the-extra-testing-pay-off).
+For a single size or speed goal, [Bayesian search](docs/optimization.md#choose-the-next-test) can estimate which setting is worth testing next. It can take more tests. Compare [measured wait times](docs/roadmap.md#time-to-a-saved-preset-on-windows) and [simulated search accuracy](docs/roadmap.md#compare-search-accuracy) before setting an early stop. After a Fastest run, check [how much footage would repay the extra testing](docs/optimization.md#did-the-extra-testing-pay-off).
 
 Quality is measured with [VMAF](https://github.com/Netflix/vmaf), a model that predicts how viewers rate a picture. It is not a percentage of the original quality, and it does not show whether footage will grade well. Read the [method and limits](docs/benchmark.md) before you rely on a score.
 

@@ -72,6 +72,75 @@ All 20 runs saved and reloaded libx264 balanced Q28 for Smallest. The two tuning
 
 The first complete tuning pass arrived earlier in all five cold pairs, by a median 1.68 seconds. The single-goal save finished earlier in four of five cold pairs, by a median 0.54 seconds across all pairs. The ranges overlap. Results for cached runs were mixed. This small synthetic comparison cannot establish a general speedup or a 100× gain on camera footage.
 
+## Time to a saved preset on Windows
+
+**The 5% stop shortened the search for Fastest. Regular search found a smaller file than the 9% stop for Smallest.** The regular search remains the default. A quicker test can lead to a larger file or a slower final encode.
+
+For [the search comparison](development.md#remeasure-optimization), we used revision `341b8d7` on Windows with a Ryzen 9 3950X, Python 3.15.3 and FFmpeg 9.1. Each method used libx264 balanced on the same four-second, 320×180, 24 fps generated clip. We set a floor of 93, two one-second tuning sections, a separate two-second check and a two-minute budget per search. Each group of four searches rotated the order so each method ran in each position twice over eight groups. We repeated the same runs with their saved measurements.
+
+Times below cover starting the runner through saving and reloading the validated preset. They exclude choosing footage, making the test clip and encoding a whole project. Cold means an empty ArchiveBench cache. A replay reopens the **same** study. It tells us little about a new project shot on the same camera.
+
+| Goal | Search | Cold seconds, median (range) | Replay seconds, median (range) | Cold change vs regular | Earlier / 8 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Fastest | Regular | 11.958 (10.734–14.044) | 3.180 (3.045–3.613) | — | — |
+| Fastest | Bayesian | 13.073 (12.381–14.052) | 3.401 (3.117–3.506) | +1.264 s (+10.47%) | 0 |
+| Fastest | Bayesian 5% | 9.603 (8.366–10.995) | 3.115 (2.997–3.559) | −2.597 s (−21.50%) | 8 |
+| Fastest | Bayesian 9% | 9.723 (8.197–10.791) | 3.281 (3.095–3.602) | −2.393 s (−19.85%) | 8 |
+| Smallest | Regular | 8.667 (7.899–11.359) | 3.263 (3.078–3.580) | — | — |
+| Smallest | Bayesian | 9.698 (9.060–11.050) | 3.276 (3.005–3.531) | +0.989 s (+11.16%) | 2 |
+| Smallest | Bayesian 5% | 9.954 (9.178–10.857) | 3.350 (3.094–3.535) | +1.338 s (+15.77%) | 1 |
+| Smallest | Bayesian 9% | 8.432 (7.711–9.958) | 3.246 (3.093–3.563) | −0.165 s (−1.84%) | 4 |
+
+We subtracted regular search time within each group, then took the median across groups. Negative means earlier. Percentages use each group's regular time as the baseline. The paired medians can differ from comparing the two columns of medians.
+
+All 64 cold runs and 64 replays saved and reloaded a validated preset. There were no failures, skips, missing answers or changed controls on replay. Section counts include fresh validation. Background activity and the operating system cache were uncontrolled.
+
+### Fastest
+
+Both percentage stops finished earlier than the regular search in all eight groups. The 5% stop saved 0.562–5.163 seconds per group. The 9% stop saved 0.865–4.167 seconds. With the percentage stop off, Bayesian search took 0.008–2.194 seconds longer. Every Fastest search left some settings untested.
+
+| Search | Median settings tried | New section measurements across eight runs | Winners (count) | Median seconds to encode both tuning sections |
+| --- | ---: | ---: | --- | ---: |
+| Regular | 6 | 88 | Q23 (3), Q24 (3), Q26, Q28 | 0.4650 |
+| Bayesian | 7 | 109 | Q12, Q18, Q21 (2), Q23 (2), Q24, Q28 | 0.4395 |
+| Bayesian 5% | 4 | 63 | Q12 (2), Q23 (3), Q24 (3) | 0.4795 |
+| Bayesian 9% | 4 | 65 | Q23, Q24 (5), Q28 (2) | 0.4675 |
+
+The 5% stop chose a different setting from the regular search in all eight groups. Its median paired change was +5,058 video bytes and +0.0025 seconds to encode the two tuning sections. For 9%, five controls changed and the median changes were zero bytes and +0.005 seconds. For Bayesian without a percentage stop, seven changed and the medians were +8,772.5 bytes and −0.016 seconds. Differences this small on two seconds of footage make long-project estimates sensitive to startup and timing noise.
+
+Q23 passed first in all 32 cold searches. In five of the eight 5% searches, extra tests found a faster measured setting. In the other three, the first setting won, so extra testing saved no encoding time. Compare [the payback calculation](optimization.md#did-the-extra-testing-pay-off) with the time to find a setting.
+
+### Smallest
+
+Regular search, Bayesian without a percentage stop and Bayesian 5% all chose Q28. The 5% rule never triggered. Those two Bayesian variants needed four controls and nine section measurements each per run, compared with three controls and seven measurements for regular search. They reached the quality boundary.
+
+**The 9% stop missed the smaller passing setting in all eight groups.** It stopped at Q27 after three controls and seven measurements each time. The best remaining expected improvement was 8.058%, below 9%. The setting used 3,071 more video bytes (+7.79%) than Q28. The paired change in waiting time ranged from 3.027 seconds earlier to 1.523 seconds later. The median time to encode both tuning sections was 0.4835 seconds for regular, 0.4790 for Bayesian, 0.4610 for 5% and 0.5010 for 9%.
+
+### Quality and size of the selected controls
+
+These figures cover the generated clip only. Tuning bytes cover two seconds of video. The fresh score comes from the held-out two seconds.
+
+| Selected control | Lowest tuning VMAF | Fresh VMAF | Tuning bytes |
+| --- | ---: | ---: | ---: |
+| Q12 | 99.70 | 99.91 | 119,792 |
+| Q18 | 98.92 | 99.60 | 85,738 |
+| Q21 | 98.22 | 98.96 | 69,691 |
+| Q23 | 97.19 | 97.98 | 61,186 |
+| Q24 | 96.63 | 97.55 | 56,128 |
+| Q26 | 95.68 | 96.40 | 47,088 |
+| Q27 | 94.15 | 95.75 | 42,502 |
+| Q28 | 93.45 | 94.57 | 39,431 |
+
+The largest selected setting used more than three times the bytes of the smallest. Both passed the same quality floor. Use a size limit if a fast encode with a large output would be unacceptable.
+
+### Change priorities without encoding again
+
+On the same Windows build, [the fixed comparison](../tests/measure_tradeoffs.py) took 39.561 seconds for six generated patterns, seven libx264 settings and three timings per section. That produced 42 measurements and 126 encode timings. Reopening the saved JSON and recomputing the choice took a median **8.271 milliseconds** over 30 calls (7.984–8.792 ms), excluding HTTP and display time. This answers a different question from finding a new preset. It can only compare settings already measured.
+
+With a floor of 93 and storage priority, tolerances of 0 and 0.5 picked Q14 at 96.402 weakest VMAF and 158,124 video bytes. A tolerance of 1 picked Q16 at 95.698 and 137,895 bytes. That saved 12.8% for a loss of 0.704 points on the weakest section. The storage knee across all points was Q24 at 89.145, below the floor. Two efficient time points were too few for a time knee.
+
+Moving from Q16 to Q14 gave a median change of +0.227 VMAF across six matched patterns (95% sign interval +0.042 to +0.704). The median change in encoding hours per input hour was +0.00537 (−0.00312 to +0.01220). That interval includes zero, so the time difference was inconclusive. The median within-section coefficient of variation was 2.70% for Q16 and 4.71% for Q14. The patterns illustrate the calculation. They cannot establish variation across shoots or validate a preset on fresh footage.
+
 ## Compare search accuracy
 
 **Bayesian search without a percentage stop found more exact winners, at higher simulated cost.** It can keep testing for faster encodes after finding the quality boundary. A higher minimum expected gain can cut that work and miss better choices.
