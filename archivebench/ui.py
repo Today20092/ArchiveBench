@@ -1304,6 +1304,8 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
             if path == "/api/cleanup/preview":
                 output_root = safe(Path(body["output_root"]))
                 inspection = inspect_acceptance(output_root)
+                if refusal := inspection.get("client_rule"):
+                    raise ValueError(refusal)
                 eligible = []
                 total_bytes = 0
                 for item in inspection["eligible"]:

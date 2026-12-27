@@ -58,6 +58,7 @@ def chosen_job(
     preview: dict[str, Any],
     presets: dict[str, dict[str, Any]],
     replace_unused: bool = False,
+    client_rules: dict[str, Any] | None = None,
 ) -> dict:
     """A job for exactly the files and choices that a contents preview showed."""
     main, files, others = job_parts(preview, presets)
@@ -66,6 +67,7 @@ def chosen_job(
         choices=preview["choices"],
         identities={row["path"]: row.get("identity") for row in preview["files"]},
         replace_unused=replace_unused,
+        client_rules=client_rules,
     )
 
 
@@ -79,6 +81,7 @@ def selected_job(
     choices: dict[str, Any] | None = None,
     identities: dict[str, str] | None = None,
     replace_unused: bool = False,
+    client_rules: dict[str, Any] | None = None,
 ) -> dict:
     """A job for exactly these files. `identities` are the ones a preview showed, if any.
 
@@ -108,4 +111,8 @@ def selected_job(
             [n for n, seen in job["source_identities"].items() if identities.get(n) != seen],
             "the preview",
         )
+    if client_rules is not None:
+        from .clients import bind
+
+        bind(job, client_rules)
     return job if replace_unused else resume_destination(job)

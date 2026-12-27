@@ -116,6 +116,13 @@ def resume_destination(job: dict[str, Any]) -> dict[str, Any]:
             "Destination job was saved with other choices; resume that job file or choose "
             "another destination"
         )
+    if "client_rules" in job and (
+        saved.get("client_rules", {}).get("rules") != job["client_rules"]["rules"]
+    ):
+        raise ValueError(
+            "Destination job was saved with other client rules; resume that job file or choose "
+            "another destination"
+        )
     before = saved.get("source_identities", {})
     refuse_changed(
         [
@@ -322,6 +329,10 @@ def validate_job(job: dict[str, Any]) -> None:
         from .choices import validate_choices
 
         validate_choices(job["choices"])
+    if "client_rules" in job:
+        from .clients import validate_bound
+
+        validate_bound(job)
     seen = set()
     for item in job.get("exceptions", []):
         if (
@@ -873,6 +884,7 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
             )
             candidate["selected_files"] = [row["relative"] for row in rows]
             candidate.pop("source_identities", None)  # Checked above for the job itself.
+            candidate.pop("client_rules", None)  # Sealed to the job; a new one is checked itself.
             candidate["exceptions"] = [
                 item for name, item in exceptions.items() if name not in deleted
             ]
@@ -965,6 +977,13 @@ def run_job(
     log: Callable[..., None] = print,
 ) -> dict[str, Any]:
     job = json.loads(job_path.read_text(encoding="utf-8"))
+    ruled = None
+    if isinstance(job, dict) and "client_rules" in job:
+        from .clients import check_bound, require_fit
+
+        ruled = check_bound(job)
+        if execute:
+            require_fit(ruled)
     log(
         "Job preflight performs up to one frame per eligible file in temporary scratch (30-second limit per probe). "
         + (
@@ -979,6 +998,11 @@ def run_job(
         raise KeyboardInterrupt
     plan["suitability"] = suitability_decision(job, plan, accept_uncertain_suitability)
     plan["summary"]["acceptance_required"] = plan["suitability"]["status"] == "acceptance-required"
+    if ruled:
+        plan["client_rules"] = ruled
+        log(f"Client rules: {ruled['verdict']}", flush=True)
+        for row in ruled["findings"]:
+            log(f"- {row['rule']} ({row['file'] or 'job'}): {row['status']}. {row['why']}")
     encodes = plan["summary"]["encode"]["files"]
     log(
         summary_text(plan["summary"]) + "\n"
