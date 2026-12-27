@@ -39,6 +39,13 @@ MANIFEST = "archive-manifest.json"
 MINIMUM_SAVING = 0.1
 
 
+def meets_minimum_saving(
+    source_bytes: int, output_bytes: int, minimum: float = MINIMUM_SAVING
+) -> bool:
+    """Compare byte counts against the configured decimal share without rounding at the limit."""
+    return source_bytes > 0 and source_bytes - output_bytes >= source_bytes * Fraction(str(minimum))
+
+
 def read_manifest(output_root: Path) -> dict[str, Any] | None:
     """The archive checkpoint manifest in `output_root`, or None before the first run."""
     path = safe(output_root / MANIFEST, output_root)
@@ -628,12 +635,16 @@ def archive(
                     verify_archive(output, path, settings, ffmpeg, ffprobe)
                 if digest(path) != original_hash:
                     raise ValueError("Source changed during encoding")
-                record["saving"] = 1 - output.stat().st_size / path.stat().st_size
-                record["source_bytes"] = path.stat().st_size
-                record["output_bytes"] = output.stat().st_size
+                source_bytes = path.stat().st_size
+                output_bytes = output.stat().st_size
+                record["saving"] = (source_bytes - output_bytes) / source_bytes
+                record["source_bytes"] = source_bytes
+                record["output_bytes"] = output_bytes
                 record["output_hash"] = digest(output)
                 record["status"] = "verified"
-                if record["saving"] < settings.get("minimum_saving", MINIMUM_SAVING):
+                if not meets_minimum_saving(
+                    source_bytes, output_bytes, settings.get("minimum_saving", MINIMUM_SAVING)
+                ):
                     output.unlink()
                     record["status"] = "not_worth_encoding"
                     record["output_hash"] = ""
@@ -688,8 +699,10 @@ def _legacy_replacements(
                 or digest(output) != record["output_hash"]
             ):
                 raise ValueError("Source/output changed or path mismatch; cleanup refused")
-            if 1 - output.stat().st_size / source.stat().st_size < settings.get(
-                "minimum_saving", MINIMUM_SAVING
+            if not meets_minimum_saving(
+                source.stat().st_size,
+                output.stat().st_size,
+                settings.get("minimum_saving", MINIMUM_SAVING),
             ):
                 raise ValueError("Insufficient actual savings")
             verify_archive(output, source, settings, ffmpeg, ffprobe)

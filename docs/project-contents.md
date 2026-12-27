@@ -32,7 +32,7 @@ For 500 GB of camera clips, a 10 GB film and a 150 GB copy:
 | Keep everything and add the copy | 660 GB | 660 GB | 0 |
 | Replace the originals later | 160 GB | 660 GB | 350 GB possible, 0 until cleanup |
 
-The preview shows no saving when the copy would save less than 10%, because the [archive runner](archiving.md) then keeps the original. If no file can be copied, `--copy-gb` changes nothing.
+The preview uses the default 10% minimum saving for the whole group. A 450 GB copy of 500 GB meets that limit exactly. A larger copy falls short. The [archive runner](archiving.md) checks each file against the job's minimum, so the actual saving can differ. If no file can be copied, `--copy-gb` changes nothing.
 
 Replacing originals needs verified copies, [replacement acceptance](editor-acceptance.md) and a separate approval of the exact deletion list.
 
@@ -43,14 +43,14 @@ Free space is shown for the project's drive and the drive that holds `--destinat
 The total becomes `unknown`, and the output shows only what was "seen during the scan", when the preview:
 
 - cannot read a file or folder
-- finds a link or junction, which it does not follow
+- finds a symbolic link or junction, which it does not follow
 - finds a file that is stored online only, which it does not download
 - sees a file change during the scan
 - is stopped with Ctrl+C; it prints what it saw and exits with code 130
 
 A video that ffprobe cannot read still counts in the total, but it goes to the review list and is never part of the copy. ffprobe reads only the details of a video, so a damaged file can still look readable here.
 
-Two names for the same data (hard links) count once.
+Hard links count once toward size. If a clip in the proposed copy has another hard link, replacement savings stay unknown because deleting one name may free nothing.
 
 If you set FFmpeg's own `FFREPORT` variable, ffprobe writes the log file you asked for.
 

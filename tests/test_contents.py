@@ -441,6 +441,13 @@ def test_link_added_during_the_scan_blocks_the_saving(project, tmp_path, monkeyp
     assert "share data" in replacement["unavailable_because"]
 
 
+def test_replacement_includes_exactly_ten_percent_but_not_one_byte_less(wedding):
+    at_limit = preview_contents(wedding.root, copy_gb=450)["storage"]["replacement"]
+    assert at_limit["potential_savings_bytes"] == 50 * GB
+    below = preview_contents(wedding.root, copy_gb=450 + 1 / GB)["storage"]["replacement"]
+    assert below["potential_savings_bytes"] is None
+
+
 @pytest.mark.parametrize("size", [451, 500, 600])
 def test_copy_that_saves_too_little_is_no_replacement(wedding, size):
     report = preview_contents(wedding.root, copy_gb=size, destination=wedding.root)

@@ -5,7 +5,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from .archive import EXTENSIONS, retained_audio
+from .archive import EXTENSIONS, MINIMUM_SAVING, meets_minimum_saving, retained_audio
 from .estimates import duration_label
 from .formats import retention
 from .mux import camera_data
@@ -69,8 +69,8 @@ def file_estimates(info: dict, settings: dict, evidence: dict, size: int) -> dic
     if "video_bytes" in result and not unknown:
         output = round(result["video_bytes"]) + known
         result["output_bytes"] = output
-        result["likely_small_saving"] = output > size * (
-            1 - float(settings.get("minimum_saving", 0.1))
+        result["likely_small_saving"] = not meets_minimum_saving(
+            size, output, settings.get("minimum_saving", MINIMUM_SAVING)
         )
     return result
 

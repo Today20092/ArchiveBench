@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .archive import EXTENSIONS, MINIMUM_SAVING, safe
+from .archive import EXTENSIONS, MINIMUM_SAVING, meets_minimum_saving, safe
 from .core import primary, probe
 
 GROUPS = {
@@ -330,7 +330,7 @@ def _storage(
         blocked = "Some originals share data with another file name; deleting one may free nothing"
     elif output is None:
         blocked = "The size of the smaller copy is unknown; pass --copy-gb"
-    elif 1 - output / source < MINIMUM_SAVING:
+    elif not meets_minimum_saving(source, output):
         blocked = (
             f"The copy saves less than {MINIMUM_SAVING:.0%} of the originals, so the archive "
             "runner would keep them"
