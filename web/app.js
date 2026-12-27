@@ -528,8 +528,7 @@ function renderScenes() {
   const first = state.scenes[0];
   const gaps = [['untested_groups', 'group'], ['untested_sources', 'source']]
     .filter(([key]) => Number.isInteger(first?.[key])).map(([key, noun]) => plural(first[key], noun));
-  const unmet = Object.entries(first?.hard_sections || {}).filter(([, found]) => !found.scene)
-    .map(([name, found]) => `${name[0].toUpperCase()}${name.slice(1)} section: ${found.reason}`);
+  const unmet = first?.darkest && !first.darkest.scene ? [`Darkest section: ${first.darkest.reason}`] : [];
   $('scene-coverage').hidden = !gaps.length && !unmet.length;
   $('scene-coverage').textContent = [...(gaps.length ? ['Outside these suggestions', ...gaps] : []), ...unmet].join(' · ');
   grid.innerHTML = state.scenes

@@ -32,7 +32,7 @@ For each format in `variants`, compare `exploration` with `validated`. Report `c
 
 ## One goal
 
-Inspect `archivebench --json scenes SOURCE --count 3 --thumbnails`. Report omitted groups and sources. From `--count 2` up, the darkest and flattest sections can add up to two scenes (six in all). Report any `hard_sections` entry whose `scene` is null, with its `reason`. Review motion, detail and shadows. Packet volume and even spacing are fallback suggestions. Reserve distinct fresh intervals.
+Inspect `archivebench --json scenes SOURCE --count 3 --thumbnails`. Report omitted groups and sources. From `--count 2` up, the darkest section can add one scene (six in all). If `darkest.scene` is null, report its `reason`. Most weak sections are still missed, so review the footage too. Review motion, detail and shadows. Packet volume and even spacing are fallback suggestions. Reserve distinct fresh intervals.
 
 ```powershell
 archivebench --json bench SOURCE --output CHECK --preset PRESET.json --floor 93 --budget 45

@@ -614,9 +614,9 @@ def suggest_scenes(
 ) -> list[dict[str, Any]]:
     """Cover different recording modes first, then additional sources and intervals.
 
-    From two scenes up, the darkest and flattest observed windows join the `count` picks.
+    From two scenes up, the darkest observed window joins the `count` picks.
     """
-    from .sampling import MAX_SCENES, add_hard_sections, observe, rank_windows, source_groups
+    from .sampling import MAX_SCENES, add_darkest, observe, rank_windows, source_groups
 
     sources = _expand_sources(paths)
     count = max(1, min(MAX_SCENES, int(count)))
@@ -660,7 +660,7 @@ def suggest_scenes(
         choices.append([{**clip, "seconds": seconds, **pick} for pick in ranked])
 
     picks = [ranked[i] for i in range(count) for ranked in choices if i < len(ranked)][:count]
-    hard_sections = add_hard_sections(picks, [w for ranked in choices for w in ranked], count)
+    darkest = add_darkest(picks, [w for ranked in choices for w in ranked], count)
     return [
         {
             **scene,
@@ -668,7 +668,7 @@ def suggest_scenes(
             "label": f"{Path(scene['path']).name} ({scene['role']})",
             "untested_sources": len(sources) - len(selected),
             "untested_groups": max(0, len(groups) - len(selected)),
-            "hard_sections": hard_sections,
+            "darkest": darkest,
             "thumbnail": _thumbnail_data_url(ffmpeg, Path(scene["path"]), scene["start"]),
         }
         for number, scene in enumerate(picks, 1)

@@ -111,7 +111,7 @@ Testing every setting would take hours. ArchiveBench starts small and adds tests
 | **Standard** | about 20 min | Faster and more compact encoder modes, on up to three scenes. |
 | **Thorough** | about 45 min | Full scoring, plus a check on footage the earlier tests did not use. |
 
-Upgrade in the same folder to reuse finished encodes. These times are default allowances per run. The CLI starts with one scene for a pack. Use `--scenes 3` to request more; the darkest and flattest sections can add up to two.
+Upgrade in the same folder to reuse finished encodes. These times are default allowances per run. The CLI starts with one scene for a pack. Use `--scenes 3` to request more; the darkest section can add one.
 
 For a single size or speed goal, [Bayesian search](docs/optimization.md#choose-the-next-test) can estimate which setting is worth testing next. It can take more tests. Compare [measured wait times](docs/roadmap.md#time-to-a-saved-preset-on-windows) and [simulated search accuracy](docs/roadmap.md#compare-search-accuracy) before setting an early stop. After a Fastest run, check [how much footage would repay the extra testing](docs/optimization.md#did-the-extra-testing-pay-off).
 

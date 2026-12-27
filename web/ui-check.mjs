@@ -127,7 +127,7 @@ try {
     const response = await route.fetch();
     const data = await response.json();
     Object.assign(data.scenes[0], {reason:'Fast <movement>', untested_sources:2, untested_groups:1,
-      hard_sections:{darkest:{scene:null, reason:'Not measured: no usable images'}, flattest:{scene:'scene-1', reason:'x'}}});
+      darkest:{scene:null, reason:'Not measured: no usable images'}});
     await route.fulfill({json:data});
   });
   await page.fill('#bench-path-input', clipPath);

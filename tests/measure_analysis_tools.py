@@ -3,7 +3,7 @@
 Generates every clip in a temporary folder, about 1 GB. Nothing here is camera footage.
 Results: docs/research/2026-12-26-analysis-tool-reuse.md. Needs a full FFmpeg build
 (libx264, libx265, libvidstab, libvmaf). Modes: accuracy, pairs (added loss), timing,
-scans (which sections to tune on) and picks (do the darkest and flattest sections help).
+scans (which sections to tune on) and picks (does the darkest section help).
 Run timing and scans alone. scans tunes with the ffmpeg on PATH. The thresholds were chosen on these clips, so real footage will do worse.
 """
 
@@ -648,34 +648,8 @@ def scans(binary: str, root: Path) -> None:
         print(json.dumps(row), flush=True)
 
 
-def replace_redundant(scenes: list[dict], count: int) -> list[dict]:
-    """Drop the current picks that look most like another section until `count` remain."""
-    kept = list(scenes)
-    keys = scenes[0]["observations"]
-    span = {
-        k: max(s["observations"][k] for s in scenes) - min(s["observations"][k] for s in scenes)
-        for k in keys
-    }
-
-    def nearest(scene: dict) -> float:
-        return min(
-            sum(
-                abs(scene["observations"][k] - other["observations"][k]) / (span[k] or 1)
-                for k in keys
-            )
-            for other in kept
-            if other is not scene
-        )
-
-    while len(kept) > count:
-        current = [s for s in kept if s["role"] not in ("darkest", "flattest")]
-        # Two similar picks always tie: drop the typical one, then the later one.
-        kept.remove(min(reversed(current), key=lambda s: (nearest(s), s["role"] == "demanding")))
-    return kept
-
-
 def picks(binary: str, root: Path, reels: int) -> None:
-    """Weak sections with the current, added and replaced picks, over shuffled reels.
+    """Weak sections with and without the darkest pick, over shuffled reels.
 
     Every clip is scored once per quality, so a reel's preset is the smallest one at which
     all its chosen sections reach VMAF 93. Nothing is tuned, validated or timed here.
@@ -739,21 +713,15 @@ def picks(binary: str, root: Path, reels: int) -> None:
         reel.unlink()
         chosen = {
             "current": scenes[:3],
-            "added": scenes,
-            "replaced": replace_redundant(scenes, 3),
+            "with_darkest": scenes,
         }
         base = set(weak([s["start"] for s in chosen["current"]])[1])
         rows = {}
         for variant, sections in chosen.items():
             starts = [s["start"] for s in sections]
             quality, missed = weak(starts)
-            hard = [s for s in sections if s["role"] in ("darkest", "flattest")]
-            # A false pick is a hard section whose removal leaves the preset as it is.
-            false = [
-                s["role"]
-                for s in hard
-                if weak([t for t in starts if t != s["start"]])[0] == quality
-            ]
+            # A false pick leaves the preset as it was without it.
+            false = [s["start"] for s in sections[3:] if weak(starts[:3])[0] == quality]
             rows[variant] = dict(
                 sections={
                     s["start"]: f"{s['role']}: {order[int(s['start'] // (seconds * plays))]}"
