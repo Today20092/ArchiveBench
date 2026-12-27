@@ -762,6 +762,163 @@ def test_mismatched_fresh_reference_blocks_reuse_until_rechecked(cached_run, tmp
     assert not rechecked["skipped"]
 
 
+@pytest.fixture
+def ranked_run(cached_run, synthetic_thorough, monkeypatch):
+    """A better x265 must not prevent a requested x264 from finishing its tests."""
+    run, inputs = cached_run
+    original = progressive._measure_trial
+    synthetic_thorough["predict_targets"] = [93]
+    monkeypatch.setattr(progressive, "predict_quality", lambda *a, **kw: 26)
+    scheduled = []
+
+    def ranked(**args):
+        trial = original(**args)
+        scheduled.append((trial["encoder"], trial["quality"], trial["sample"]))
+        q = trial["quality"]
+        better = trial["encoder"] == "libx265"
+        trial.update(
+            encode_seconds=1 if better else 2,
+            bytes={20: 200, 26: 100, 30: 75}[q] * (1 if better else 10),
+            vmaf={20: 97, 26: 94, 30: 80}[q] + int(better),
+        )
+        return trial
+
+    monkeypatch.setattr(progressive, "_measure_trial", ranked)
+    return run, inputs, scheduled
+
+
+@pytest.mark.parametrize("depth", ["standard", "thorough"])
+def test_resume_with_fewer_encoders_finishes_selected_scenes(
+    ranked_run, synthetic_thorough, depth
+):
+    run, _, scheduled = ranked_run
+    samples = synthetic_thorough["samples"]
+    samples.append({**samples[0], "start": 10})
+    stopped = False
+
+    def observe(event):
+        nonlocal stopped
+        if event.get("stage") == "multi_scene":
+            stopped = True
+
+    first = run(depth, both=True, on_event=observe, stop_requested=lambda: stopped)
+    assert first["status"] == "interrupted"
+    scheduled.clear()
+    resumed = run(depth)
+    assert {e for e, _, _ in scheduled} == {"libx264"}
+    assert ("libx264", 26, "sample-2") in scheduled
+    assert all(slot["coverage"] == 2 for slot in resumed["preset_pack"]["slots"])
+    assert any(t["encoder"] == "libx265" for t in resumed["trials"])
+
+
+@pytest.mark.parametrize("depth", ["standard", "thorough"])
+def test_upgrade_with_fewer_encoders_rescores_active_finalist(ranked_run, monkeypatch, depth):
+    run, _, scheduled = ranked_run
+    run("quick", both=True)
+    scheduled.clear()
+    monkeypatch.setattr(progressive, "predict_quality", lambda *a, **kw: None)
+    result = run(depth)
+    assert {e for e, _, _ in scheduled} == {"libx264"}
+    assert ("libx264", 26, "sample-1") in scheduled
+    balanced = result["preset_pack"]["slots"][1]
+    assert (balanced["encoder"], balanced["quality"]) == ("libx264", 26)
+    if depth == "thorough":
+        assert balanced["evidence_status"] == "validated"
+
+
+@pytest.mark.parametrize("restart", ["scout", "quick", "standard", "budget"])
+def test_partial_upgrade_retains_matched_scores_at_any_depth(ranked_run, monkeypatch, restart):
+    from types import SimpleNamespace
+
+    run, inputs, _ = ranked_run
+    run("quick")
+    inputs["anchors"] = [30, 20]
+    elapsed = 0
+    monkeypatch.setattr(progressive, "time", SimpleNamespace(monotonic=lambda: elapsed))
+
+    def observe(event):
+        nonlocal elapsed
+        if event["type"] == "trial":
+            # Past the tuning allowance but still inside the fresh-check reserve.
+            elapsed = 2000
+
+    partial = run("thorough", on_event=observe, stop_requested=lambda: restart != "budget" and elapsed > 0)
+    if restart == "budget":
+        assert partial["status"] == "budget_exhausted"
+        assert not partial["validation_shortlist"]
+    else:
+        assert partial["status"] == "interrupted"
+        partial = run(restart, stop_requested=lambda: True)
+    assert not partial["config"].get("validation_samples")
+    assert "Upgrade incomplete" in partial["pareto_analysis"]["summary"]
+    balanced = partial["preset_pack"]["slots"][1]
+    assert balanced["quality"] == 26 and not balanced["met_tier"]
+
+
+@pytest.mark.parametrize("source", ["cpu cache", "cuda fallback"])
+def test_auto_uses_one_scorer_across_encoders(cached_run, synthetic_thorough, monkeypatch, source):
+    run, inputs = cached_run
+    monkeypatch.setattr(
+        progressive,
+        "detect_scoring_backends",
+        lambda ffmpeg: {"libvmaf_cuda": True, "cuda_hwaccel": True},
+    )
+    score = progressive.core.score
+
+    def simulate(*args, **kwargs):
+        result = score(*args, **kwargs)
+        if kwargs["scoring_backend"] == "auto" and (
+            source == "cpu cache" or len(inputs["scores"]) == 1
+        ):
+            result["scoring_backend"] = "libvmaf_cuda"
+        return result
+
+    monkeypatch.setattr(progressive.core, "score", simulate)
+    if source == "cpu cache":
+        synthetic_thorough["scoring"] = "vmaf"
+        run("quick")
+        synthetic_through["scoring"] = "auto"
+    mixed = run("quick", folder="b", both=True)
+    assert len(mixed["trials"]) == 4
+    assert len(inputs["encodes"]) == 4
+    assert len({t["scoring_backend"] for t in mixed["trials"]}) == 1
+    assert "Excluded" not in mixed["pareto_analysis"]["summary"]
+
+
+def test_incomplete_cached_score_can_be_rebuilt(cached_run, tmp_path):
+    run, _ = cached_run
+    run("quick")
+    for path in (tmp_path / "cache").glob("*/*.json"):
+        item = json.loads(path.read_text())
+        del item["vmaf"]
+        path.write_text(json.dumps(item))
+    result = run("quick", folder="b")
+    assert sorted(t["vmaf"] for t in result["trials"]) == [70, 97]
+
+
+@pytest.mark.parametrize("changed", ["source", "tools", "machine"])
+def test_refinement_checks_run_identity_before_adding_trials(
+    cached_run, synthetic_thorough, monkeypatch, tmp_path, changed
+):
+    run, inputs = cached_run
+    run("quick")
+    folder = tmp_path / "a"
+    snapshot = (folder / "results.json").read_bytes()
+    monkeypatch.setattr(progressive.core, "reference_sha", lambda _: "sample-1")
+    if changed == "source":
+        Path(synthetic_thorough["samples"][0]["path"]).write_bytes(b"changed")
+    else:
+        method = "toolchain" if changed == "tools" else "machine"
+        monkeypatch.setattr(progressive.core, method, lambda *a: "changed")
+    inputs["encodes"].clear()
+    with pytest.raises(ValueError, match="new output folder"):
+        refine_progressive(
+            folder, variant_id="legacy", encoder="libx264", quality=24, cache_dir=tmp_path / "cache"
+        )
+    assert not inputs["encodes"]
+    assert (folder / "results.json").read_bytes() == snapshot
+
+
 @pytest.mark.parametrize(
     "error", [KeyboardInterrupt, RuntimeError, KeyError, TypeError, ZeroDivisionError]
 )
