@@ -383,9 +383,10 @@ def failure(error: BaseException, argv: list[str]) -> dict[str, Any]:
     if reason == "folder_locked":
         hint = (
             "Another ArchiveBench run holds this folder; wait for it to exit, then retry. "
-            "A run that crashed on this computer is cleared automatically. When `running` is null, "
-            "an older version or another computer wrote the lock: delete it only after checking "
-            "that no run uses this folder."
+            "A run that crashed on this computer is cleared automatically. When the lock stays (`running` is null), "
+            "an older version, another computer or another container may have written the lock, or "
+            "the drive cannot support automatic recovery: delete it only after checking that no "
+            "run uses this folder."
         )
         next_steps = ["archivebench " + shlex.join(retry)]
     elif command == "contents" and reason == "interrupted":
@@ -2108,7 +2109,12 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             print(json.dumps(failure(error, sys.argv[1:])), file=sys.stderr)
             raise SystemExit(1) from error
         print(f"ArchiveBench: {error}", file=sys.stderr)
-        if args.command == "benchmark":
+        if (
+            sys.platform == "linux"
+            and (report := failure(error, sys.argv[1:]))["reason"] == "folder_locked"
+        ):
+            print(report["hint"], file=sys.stderr)
+        elif args.command == "benchmark":
             print(
                 "Correct the reported problem, then rerun with the same configuration and output folder "
                 "to reuse checked measurements. If source identities or encoding settings changed, "
