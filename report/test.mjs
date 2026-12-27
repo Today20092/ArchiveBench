@@ -59,6 +59,15 @@ test('Fastest search compares tuning settings and recovers the extra test time o
   assert.match(unchanged.html,/The first setting won.*No break-even point/);
   assert.match(unchanged.html,/including pack assembly/);
   assert.equal(unchanged.output.textContent,'0 min saved on encoding · 5 min lost overall');
+  const change = {summary:'Faster in 2 of 3 sections. <uncertain>',gib_change_per_hour:1.25};
+  const larger = render({...payback,change});
+  assert.match(larger.html,/Faster in 2 of 3 sections. &lt;uncertain&gt;/);
+  assert.match(larger.output.textContent,/25 min saved overall · 5 GiB more video/);
+  larger.input.value = '0.5';
+  larger.input.oninput();
+  assert.match(larger.output.textContent,/1.25 min lost overall · 0.625 GiB more video/);
+  const smaller = render({...payback,change:{gib_change_per_hour:-1.5}});
+  assert.match(smaller.output.textContent,/6 GiB less video/);
 });
 
 test('fixed comparison exports starting presets without invented validation',()=>{

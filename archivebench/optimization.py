@@ -574,6 +574,46 @@ def _domains(rows: list[Row], preferences: Row, reason: str) -> Row:
     }
 
 
+def _payback_change(first: Row, winner: Row) -> Row | None:
+    """How consistent was the observed speed gain, and what did it cost in video bytes?"""
+    if _key(first) == _key(winner):
+        return None
+    baseline = {t["sample"]: t["encode_seconds"] for t in first["trials"]}
+    faster = sum(t["encode_seconds"] < baseline[t["sample"]] for t in winner["trials"])
+    size_pct = 100 * (winner["bytes"] - first["bytes"]) / first["bytes"]
+    summary = (
+        f"The winner was faster in {faster} of {len(baseline)} tuning sections. "
+        f"Video size changed by {_number(size_pct, signed=True)}%. "
+    )
+    # Savings are baseline minus winner. Give each independent source equal weight
+    # here, separately from the duration-weighted project estimate.
+    paired = _paired(winner, first)
+    sources = paired["sources"]
+    saving = paired.get("hours_per_source_hour")
+    if saving:
+        low, high = saving["ci95"]
+        summary += (
+            f"Median saving across {sources} sources was {_number(saving['median'] * 60)} "
+            f"min per source hour (95% interval {_number(low * 60)} to {_number(high * 60)} min)."
+        )
+        if saving["inconclusive"]:
+            summary += " The interval includes zero, so the speed difference is inconclusive."
+    else:
+        if sources:
+            count = "one source" if sources == 1 else f"{sources} sources"
+            summary += f"These sections cover {count}. "
+        summary += paired["reason"]
+    return {
+        "faster_sections": faster,
+        "sections": len(baseline),
+        "size_change_pct": size_pct,
+        "gib_change_per_hour": winner["gib_per_source_hour"] - first["gib_per_source_hour"],
+        "sources": sources,
+        "hours_saved_per_source_hour": saving,
+        "summary": summary,
+    }
+
+
 def _search_payback(result: Row, candidates: list[Row], selected: Row | None) -> Row | None:
     """Compare a fresh-checked Fastest choice with the first complete tuning pass."""
     decision = result.get("discovery", {})
@@ -635,6 +675,7 @@ def _search_payback(result: Row, candidates: list[Row], selected: Row | None) ->
         "includes_pack": includes_pack,
         "seconds_saved_per_hour": 3600 * margin,
         "break_even_source_seconds": break_even,
+        "change": _payback_change(first, final),
     }
 
 
@@ -704,7 +745,7 @@ def analyze(
                 and variant == winner.get("variant", variant)
                 and all(r[k] == winner.get(k) for k in ("encoder", "effort", "quality"))
             ]
-        for row in eligible:
+        for row in candidates:
             row["_sources"] = _source_rates(row, samples, aliases)
             row["timing_noise"] = _timing_noise(row)
             row["hours_per_source_hour"] = row["encode_seconds_per_second"]
@@ -772,6 +813,8 @@ def describe(analysis: Row) -> str:
                 f"min per source hour. Break-even at {_minutes(payoff['break_even_source_seconds'])} "
                 "min of footage. The baseline is tuning only. One timing can be noisy."
             )
+        if change := payoff.get("change"):
+            lines.append(change["summary"])
     for variant, domains in analysis["variants"].items():
         if note := analysis.get("scoring_notes", {}).get(variant):
             lines.append(f"{variant} · {note}")

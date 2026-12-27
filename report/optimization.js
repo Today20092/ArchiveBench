@@ -135,6 +135,7 @@ function paybackView(payback) {
       <p>Extra testing took ${minutes(cost)} after the first complete tuning pass${includes_pack ? ', including pack assembly' : ''}. This excludes the fresh check.</p>
       <p>Tuning baseline · ${setting(first)} · ${num(first.vmaf)} VMAF<br>
         Winner · ${setting(winner)} · ${num(winner.vmaf)} VMAF</p>
+      ${payback.change?.summary ? `<p>${esc(payback.change.summary)}</p>` : ''}
       <p>Only the winner passed fresh validation. Both scores are from tuning. With one timing per setting, small differences may be noise.</p>
     </div></div>`;
 }
@@ -144,7 +145,10 @@ function paybackResult(payback, hours) {
   const net = saved - payback.extra_search_seconds;
   if (!(hours > 0) || !Number.isFinite(net)) return 'Enter a positive project length in hours.';
   const encoding = saved < 0 ? `${minutes(-saved)} more encoding` : `${minutes(saved)} saved on encoding`;
-  return `${encoding} · ${net === 0 ? 'Break-even' : minutes(Math.abs(net)) + (net > 0 ? ' saved overall' : ' lost overall')}`;
+  const gib = payback.change?.gib_change_per_hour * hours;
+  const size = Number.isFinite(gib) && gib !== 0
+    ? ` · ${num(Math.abs(gib))} GiB ${gib > 0 ? 'more' : 'less'} video` : '';
+  return `${encoding} · ${net === 0 ? 'Break-even' : minutes(Math.abs(net)) + (net > 0 ? ' saved overall' : ' lost overall')}${size}`;
 }
 
 export function renderOptimization(root, analysis, config, action, choose) {

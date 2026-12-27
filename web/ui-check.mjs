@@ -781,16 +781,18 @@ try {
   await page.route('**/api/bench/optimize', route => route.fulfill({json:{analysis:{
     quality_floor:93,frozen:true,preferences:{priority:'time',tolerance:0},uncertainty:{},
     variants:{source:{exploration:domain,validated:domain}},
-    search_payback:{first,winner,extra_search_seconds:300,seconds_saved_per_hour:450,break_even_source_seconds:2400,includes_pack:false},
+    search_payback:{first,winner,extra_search_seconds:300,seconds_saved_per_hour:450,break_even_source_seconds:2400,includes_pack:false,
+      change:{gib_change_per_hour:1.25,summary:'The winner was faster in 2 of 3 tuning sections.'}},
   }}}));
   await page.reload();
   const hours = page.getByRole('spinbutton',{name:/Project length in hours/});
   const estimate = page.locator('#optimization output');
   assert.equal(await hours.inputValue(),'4');
   assert.match(await page.innerText('#optimization'),/Break-even at 40 min[\s\S]*<compact>/);
-  assert.match(await estimate.innerText(),/30 min saved on encoding.*25 min saved overall/);
+  assert.match(await page.innerText('#optimization'),/faster in 2 of 3 tuning sections/);
+  assert.match(await estimate.innerText(),/30 min saved on encoding.*25 min saved overall.*5 GiB more video/);
   await hours.fill('0.5');
-  assert.match(await estimate.innerText(),/1.25 min lost overall/);
+  assert.match(await estimate.innerText(),/1.25 min lost overall.*0.625 GiB more video/);
   await hours.fill('8');
   assert.match(await estimate.innerText(),/55 min saved overall/);
   assert.equal(await floor.inputValue(),'93');

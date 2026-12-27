@@ -628,6 +628,12 @@ def test_extra_search_time_and_break_even_do_not_promote_the_baseline():
     assert payback["extra_search_seconds"] == 300
     assert payback["seconds_saved_per_hour"] == 450
     assert payback["break_even_source_seconds"] == 2400
+    change = payback["change"]
+    assert change["faster_sections"] == change["sections"] == change["sources"] == 1
+    assert change["size_change_pct"] == 100
+    assert change["gib_change_per_hour"] == 120
+    assert change["hours_saved_per_source_hour"] is None
+    assert "one source" in describe(analysis)
     assert not payback["includes_pack"]
     assert [r["quality"] for r in explore(result)["options"]] == [31]
     assert "40 min" in describe(analysis)
@@ -638,6 +644,34 @@ def test_extra_search_time_and_break_even_do_not_promote_the_baseline():
     del result["session_timing"]["search_finished_seconds"]
     legacy = analyze(result)["search_payback"]
     assert legacy["includes_pack"] and legacy["extra_search_seconds"] == 302
+
+
+def test_payback_separates_project_total_from_paired_source_savings():
+    result = fastest_run()
+    attempts = result["discovery"]["attempts"]
+    for i in range(2, 7):
+        sid = f"sample-{i}"
+        result["samples"].append({"id": sid, "seconds": 15, "source_id": f"source-{i}"})
+        result["config"]["samples"].append({})
+        for j, seconds in enumerate((30, 32 if i == 6 else 27)):
+            t = {**result["trials"][j], "sample": sid, "encode_seconds": seconds}
+            result["trials"].append(t)
+            attempts[j]["scores"][sid] = t["vmaf"]
+            attempts[j]["encode_seconds"] += seconds
+            attempts[j]["bytes"] += t["bytes"]
+    result["session_timing"]["trial_counts"] = {"miss": len(result["trials"])}
+    result["trials"].reverse()
+    payback = analyze(result)["search_payback"]
+    assert payback["seconds_saved_per_hour"] == pytest.approx(13.75 * 3600 / 105)
+    change = payback["change"]
+    assert change["faster_sections"] == 5 and change["sections"] == 6
+    interval = change["hours_saved_per_source_hour"]
+    assert interval["median"] == pytest.approx(0.2)
+    assert interval["ci95"] == pytest.approx([-2 / 15, 0.2])
+    assert interval["inconclusive"] and "inconclusive" in change["summary"]
+    result["samples"][-1]["source_id"] = "source-1"
+    repeated = analyze(result)["search_payback"]["change"]
+    assert repeated["sources"] == 5 and repeated["hours_saved_per_source_hour"] is None
 
 
 def test_payback_uses_readable_minutes_even_for_long_searches():
@@ -717,6 +751,7 @@ def test_extra_testing_without_a_faster_setting_has_no_break_even_point():
     payback = analyze(result)["search_payback"]
     assert payback["seconds_saved_per_hour"] == 0
     assert payback["break_even_source_seconds"] is None
+    assert payback["change"] is None
     assert "no measured" in describe(analyze(result)).lower()
 
 

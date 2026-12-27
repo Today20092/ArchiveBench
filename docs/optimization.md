@@ -115,6 +115,10 @@ Suppose a 30-second sample took 52.5 seconds to encode at the first passing sett
 
 Extra testing counts elapsed time from the first complete tuning pass to the end of the search. It excludes initial preparation and the separate fresh check. For older results that record only time through pack assembly, the estimate includes that overhead (`includes_pack`).
 
+When the setting changes, the calculator also shows how often the winner was faster and how much more or less video it would store. For example, an extra 1.25 GiB per source hour means 5 GiB more for four hours. This excludes audio and container overhead. In JSON, `search_payback.change` gives section counts, size change, `gib_change_per_hour` and the paired timing comparison. It is null when the first setting wins.
+
+The project estimate weights longer sections more. The separate median saving gives each matched source equal weight. Its [95% interval](#how-much-variation-is-there) needs at least six independent sources and describes the paired tuning comparison. It does not account for selecting the fastest of several settings or predict a project completion time. If it includes zero, treat the speed advantage as uncertain.
+
 The estimate needs a completed run with all trials newly measured, consistent timings, matching full-frame measurements and a validated frozen choice. It can appear even if the search left some settings untested. A cache hit, resumed trial or stricter floor that rules out either setting can hide it. If both settings took the same time, the report shows no gain and `break_even_source_seconds` is null.
 
 Use the projection for similar footage on the same computer. It assumes other costs stay equal and scales short sample timings, including encoder startup. A single timing can be noisy. The 5% and 9% stops do not predict your project's net saving.
