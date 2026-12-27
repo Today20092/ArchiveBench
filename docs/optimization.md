@@ -90,3 +90,22 @@ archivebench bench "D:\Next\Originals" --output runs/speed --goal fastest --floo
 **What to check.** Read **Predictions and measurements**, the stop reasons and the untested count. A predicted spread of one standard deviation differs from the paired source intervals above. Finding the quality boundary can leave faster settings unexplored. Searching for them can take more time even when the final encode is faster. For example, 10 extra minutes of search pay back after two input hours if you save 5 minutes of encoding per hour.
 
 See [prior runs and cache reuse](benchmark.md#reuse-a-starting-setting), [option limits](configuration.md#search-and-analysis-options) and the [synthetic comparison](roadmap.md#compare-search-accuracy). No model guarantees the best setting or visual fidelity.
+
+## Did the extra testing pay off?
+
+For a completed **Fastest** search, compare the first setting that passed every tuning section with the final choice that passed fresh checks. The app and offline report let you vary project length. `archivebench optimize RUN` prints the projected saving per hour and the break-even footage length. This estimate looks back at measured results. Changing the length leaves the search, the stopping rule and the selected setting unchanged.
+
+Suppose a 30-second sample took 52.5 seconds to encode at the first passing setting and 48.75 seconds at the final setting. Both met the tuning floor. The first setting is a baseline only. The picture, file size and fresh checks can differ.
+
+| Calculation | Result |
+| --- | ---: |
+| Time saved per 30 seconds of footage | 3.75 s |
+| Projected saving per source hour | 7.5 min |
+| Extra testing after the first pass | 5 min |
+| Break-even footage length, 5 ÷ 7.5 hours | 40 min |
+| Net saving on a 20-minute clip | −2.5 min |
+| Net saving on four hours, 4 × 7.5 − 5 | 25 min |
+
+Extra testing counts elapsed time from the first complete tuning pass to the end of the search. It excludes initial preparation and the separate fresh check. For older results that record only time through pack assembly, the estimate includes that overhead and says so. A replay, stale measurements or an unconfirmed choice cannot establish this comparison. If the first choice stays fastest, the extra tests bought no measured encoding time.
+
+Use the projection for similar footage on the same computer. It assumes other costs stay equal and scales short sample timings, including encoder startup. A single timing can be noisy. The 5% and 9% stops do not predict your project's net saving.

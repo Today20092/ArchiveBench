@@ -61,6 +61,8 @@ Open **Project storage** after preflight for [project totals and unknown costs](
 
 The search freezes one choice before fresh checks. You can tighten the limits to check that choice. To try another, start a new search. Depth upgrades, the pack floor slider and point refinement belong to the four-goal path.
 
+After a completed Fastest search with new measurements, look for the [break-even estimate](optimization.md#did-the-extra-testing-pay-off) under **Find your balance**. Change the example project length to see whether the projected encoding time saved covers the extra testing. The first passing setting is a tuning baseline. Only the final choice has passed the fresh check.
+
 ## Find your balance
 
 1. In Step 4, open **Find your balance → Priorities and limits**. Choose **Time** to ask “How fast can I encode within half a point of the best score?” Choose **Storage** to ask the same question about file size. Adjust the [limits and tolerance](optimization.md#set-your-limits). The app recalculates without encoding. Moving the separate pack floor slider also previews that floor here.
