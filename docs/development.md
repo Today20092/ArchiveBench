@@ -15,8 +15,9 @@ uv run ruff format --check .
 uv run ruff check .
 uv run ty check
 pnpm install --frozen-lockfile
+pnpm run typecheck
 pnpm run build
-git diff --exit-code -- archivebench/assets/report.js archivebench/assets/app.js
+git diff --exit-code -- archivebench/assets/report.js archivebench/assets/app.js archivebench/assets/app.css
 pnpm test
 node --test report/playback.test.mjs
 node web/ui-check.mjs
@@ -30,6 +31,8 @@ The bundle diff check matches CI: a changed bundle must be included with its sou
 The `linux-install` CI job runs [tests/linux_install_check.sh](../tests/linux_install_check.sh) in clean containers. It installs into the home folder, so do not run it on your own machine. The FFmpeg pin and hashes in `scripts/install.sh` follow the same expiry as the Linux pin in the setup action.
 
 [`tests/moved_archives/`](../tests/moved_archives) holds one small generated archive made on Windows and one made on Linux. Each system's tests check both. To replace one, run `uv run tests/create_moved_archive.py NEW_FOLDER ARCHIVE.zip` on a GitHub runner, not on your own computer: an archive manifest records its hardware and folders.
+
+`node web/ui-check.mjs` checks the whole Web UI in a browser with generated footage. It also runs `web/project-check.mjs` (the Choose step) and `web/steps-check.mjs` (worst moments, health, problems and the project list); do not run those two alone.
 
 During iteration, run a focused test file, for example:
 
@@ -59,6 +62,21 @@ node report/browser-check.mjs runs/demo/benchmark-new/report.html
 The browser checks use Playwright's bundled Chromium; install it once with `pnpm exec playwright install chromium-headless-shell`. On Linux, add `--with-deps` to install the system packages it needs; this uses `sudo`. Set `ARCHIVEBENCH_BROWSER` to another Chromium executable when needed. `browser-check.mjs` checks chart rendering, duration/target controls, export, the image divider, responsive layout and zero network requests.
 
 Synthetic examples contain no personal footage. Do not present their performance figures as real camera results. Keep generated media, local configs, logs and private paths out of Git.
+
+## Web UI source
+
+`pnpm run build` writes `report.js`, `app.js` and `app.css` in `archivebench/assets/`. Users need no Node, and the page makes no external request, so everything it uses must be in these files.
+
+| Part | Source | Built with |
+| --- | --- | --- |
+| Project list, Look, worst moments, health, problems | `web/projects/`, `web/components/ui/` | React 19, shadcn/ui on UI SDK, Tailwind 4, TanStack Query, Router and Table |
+| Find Presets, Preset Library, Choose, Archive, acceptance, deletion | `web/app.js`, `web/project.js`, `archivebench/assets/app.html` | Plain JavaScript and the styles in `app.html` |
+
+- `web/projects/main.tsx` owns the address (after `#`) and decides which screen shows. `web/app.js` shows the matching archive screen below it.
+- `[data-app]` in `app.html` holds the React pages. The older rules in `app.html` stop there with `@scope`. `web/app.css` styles the inside and takes its colours from the tokens in `app.html`, so change a colour there.
+- `components.json` sets up the shadcn command line. The components use `@ui-sdk/react`. Read its guides in `node_modules/@ui-sdk/react/docs/` (start with `llms.txt`) instead of guessing from another library.
+- `pnpm run typecheck` checks the `.ts` and `.tsx` files under `web/` with `tsrs`.
+- The page needs a browser with `@scope` and `Promise.withResolvers`.
 
 ## Remeasure optimization
 
@@ -91,7 +109,7 @@ Before creating or merging a PR:
 
 ## Dependencies and licensing
 
-GitHub CI runs these checks on Windows and Linux (`ubuntu-latest`) with Python 3.15 and a checksum-verified full FFmpeg 8.1.2 build. Formatting, lint, types and the bundle diff run on Windows only: one system is enough, and there `ty` also reads the Windows-only code. The report, Web UI and wheel checks run in the `source` jobs on both systems: `report` creates a fresh synthetic benchmark and checks the offline report, and `app` checks the Web UI and installs the built wheel in isolation. The Python tests run side by side in each `tests` job, with the files shared between three jobs on Windows, which starts processes slowly, and one on Linux. Local hardware results still need their own probes; CI does not certify a GPU, a Linux desktop, real footage or an editor workflow.
+GitHub CI runs these checks on Windows and Linux (`ubuntu-latest`) with Python 3.15 and a checksum-verified full FFmpeg 8.1.2 build. Formatting, lint, types (Python and TypeScript) and the bundle diff run on Windows only: one system is enough, and there `ty` also reads the Windows-only code. The report, Web UI and wheel checks run in the `source` jobs on both systems: `report` creates a fresh synthetic benchmark and checks the offline report, and `app` checks the Web UI and installs the built wheel in isolation. The Python tests run side by side in each `tests` job, with the files shared between three jobs on Windows, which starts processes slowly, and one on Linux. Local hardware results still need their own probes; CI does not certify a GPU, a Linux desktop, real footage or an editor workflow.
 
 The [setup action](../.github/actions/setup/action.yml) pins both FFmpeg builds. Linux uses a GPL 8.1.2 build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), which deletes daily builds after 14 days but keeps the last build of each month for two years. Pin only a month-end build, take its hash from that release's `checksums.sha256`, and replace the current pin (`autobuild-2026-08-31-13-27`) before August 2028.
 

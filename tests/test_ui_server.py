@@ -1309,4 +1309,6 @@ def test_missing_exception_is_named_in_the_page_words(live_server):
         body=_project_body(tmp_path, tmp_path / "project", files={"gone.mkv": "keep"}),
         token=state.csrf_token,
     )
-    assert status == 400 and "step 3" in error["error"] and "gone.mkv" in error["error"]
+    assert (
+        status == 400 and "Remove its exception" in error["error"] and "gone.mkv" in error["error"]
+    )

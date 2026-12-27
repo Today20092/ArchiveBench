@@ -4,6 +4,8 @@
 
 Use this after an archive is made, when a copy looks or plays wrong, or when you want to note that it is good. A report is your observation. It changes no score, quality floor, acceptance, approval or cleanup, so a problem report does not block deletion: record a `reject` with `archivebench acceptance` for that.
 
+In the Web UI, open the project and select [**Problems**](web-ui.md#problems), or **Report a problem here** beside a picture in the Check step. From the command line:
+
 ```powershell
 archivebench problem add --output ARCHIVE --clip shoot/a.mov.archive.mkv --time 12.5 --reason banding
 archivebench problem list --output ARCHIVE
@@ -40,4 +42,4 @@ Import the archive folder into a client's [evidence index](evidence-index.md). [
 
 - No earlier test is scheduled for a reported setting; the only effect is the warning in `suggest`.
 - ArchiveBench does not keep a private reference section of the footage.
-- The Web UI has no report action.
+- The Web UI can add a `problem` or `positive` report and withdraw one. Use the command line for `tie`, `false-technical-flag`, `correct`, and the purpose, display, player and look.

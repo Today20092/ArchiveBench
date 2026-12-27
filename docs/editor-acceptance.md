@@ -1,5 +1,7 @@
 # Accept archive replacements and optionally review them
 
+[Back to the README](../README.md) · [Web UI](web-ui.md#check-the-copies) · [Archive jobs](archiving.md)
+
 Archive verification checks hashes, video properties, frame count, boundaries, retained streams and copied payloads. A successful encode does not establish visual acceptance or editor compatibility. New folder jobs require an explicit decision tied to the current job mapping, settings and exact verified source/output hashes. Choose either actual visual and editor attestations or quality-tradeoff acceptance without inspection. Visual spot-checking, grading and editor reopening are optional. Benchmark review and preset evidence cannot supply job consent.
 
 ## Relink a project copy
@@ -17,7 +19,7 @@ Actual native UI observation displayed the beginning and a moving frame at 00:00
 
 ## Accept without inspection
 
-After processing ends, open the Web UI's **Review originals for deletion** panel (`archivebench ui --view cleanup DESTINATION`): enter your name and decision note, record acceptance (`visual`, `editor`, or `quality-tradeoff`), then separately preview deletion. The preview lists exact eligible original paths (nothing pre-selected). Permanent deletion requires a separate confirmation dialog with **Cancel** focused by default and typing `DELETE ORIGINALS`.
+After processing ends, open the project's **Check** step in the Web UI (`archivebench ui --view cleanup DESTINATION`) and [record your decision](web-ui.md#check-the-copies). Choose **I accept the quality without looking** for `quality-tradeoff`, **I looked at the copies** for `visual`, or **I tested them in my editor** for `editor`. Deletion is a separate step, [Free up space](web-ui.md#free-up-space), with its own exact preview and typed confirmation.
 
 The same explicit decision is available from the CLI:
 

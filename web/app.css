@@ -1,0 +1,67 @@
+/* Styles for the React pages (inside [data-app]). The other screens keep the inline styles of
+   app.html, which stop at [data-app]. Colours come from the tokens in app.html, so both share
+   one light and one dark theme. Preflight stays out: it would restyle the other screens. */
+@layer ui-sdk, theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@source "./projects";
+@source "./components";
+
+@custom-variant dark (&:is(html:not(.light) *));
+
+@theme inline {
+  --font-sans: inherit;
+  --font-heading: inherit;
+  --color-background: var(--bg);
+  --color-foreground: var(--fg);
+  --color-card: var(--surface);
+  --color-card-foreground: var(--fg);
+  --color-popover: var(--surface);
+  --color-popover-foreground: var(--fg);
+  --color-primary: var(--accent);
+  --color-primary-foreground: var(--accent-ink);
+  --color-secondary: var(--surface-2);
+  --color-secondary-foreground: var(--fg);
+  --color-muted: var(--surface-2);
+  --color-muted-foreground: var(--muted);
+  --color-accent: var(--surface-2);
+  --color-accent-foreground: var(--fg);
+  --color-destructive: var(--danger);
+  --color-warning: var(--warn);
+  --color-border: var(--line);
+  --color-input: var(--line-strong);
+  --color-ring: var(--focus);
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: var(--radius);
+  --radius-xl: 12px;
+}
+
+@layer base {
+  [data-app] {
+    /* Raw names that the button mixes its hover colour from. */
+    --secondary: var(--surface-2);
+    --foreground: var(--fg);
+  }
+  [data-app] :where(*, ::before, ::after) {
+    margin: 0;
+    padding: 0;
+    border: 0 solid var(--line);
+    box-sizing: border-box;
+  }
+  [data-app] :where(h2, h3, h4, small) { font: inherit; }
+  [data-app] :where(button, input, select, textarea) {
+    font: inherit;
+    color: inherit;
+    letter-spacing: inherit;
+    background: transparent;
+    border-radius: 0;
+  }
+  [data-app] :where(ol, ul) { list-style: none; }
+  [data-app] :where(a) { color: inherit; text-decoration: inherit; }
+  [data-app] :where(img, svg) { display: block; vertical-align: middle; max-width: 100%; }
+  [data-app] :where(table) { border-collapse: collapse; }
+  [data-app] :where(button:not(:disabled), [role="button"], select, label:has(input)) { cursor: pointer; }
+}

@@ -4,6 +4,8 @@
 
 These two commands work from a [recovery folder](recovery-inventory.md) and the archived files. They need no originals, no evidence database and not the computer that made the archive.
 
+The Web UI has both under [**Archive health**](web-ui.md#archive-health) on a project page. It always records the check. It has no copy names, companion files or status words from the tables below; use the commands for those.
+
 ## Check what is known
 
 ```powershell
@@ -18,7 +20,7 @@ To keep the result, add `--record`. It adds a dated entry to `checks.json` in th
 archivebench recovery health "E:\Recovery\Shoot-A" "E:\Archived\Shoot-A" --record --next-review 2028-01-15
 ```
 
-`--next-review` is your own choice of date, kept with the record. The result shows `review_due` from that day. Nothing runs or reminds you by itself.
+`--next-review` is your own choice of date, kept with the record. The result shows `review_due` from that day. Nothing runs by itself. The Web UI's project list shows when a check is due, for a recovery folder that was made there.
 
 ### Decode the files
 

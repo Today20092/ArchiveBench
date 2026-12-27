@@ -5,6 +5,7 @@ Advisory and read-only: nothing here scores, approves or cleans up. Values, not 
 import html
 import json
 import math
+import os
 import re
 import shutil
 import tempfile
@@ -132,7 +133,7 @@ def mismatch(source: list[dict[str, float]], encoded: list[dict[str, float]]) ->
     return None
 
 
-def _branches(side: str, stream: str, pix_fmt: str, filters: set[str]) -> str:
+def _branches(side: str, stream: str, pix_fmt: str, filters: set[str], detail_step: int) -> str:
     stats = f"[{stream}]format={pix_fmt},signalstats,metadata=print:file={side}.txt"
     branches = []
     luma = "extractplanes=y,format=gray"
@@ -144,7 +145,8 @@ def _branches(side: str, stream: str, pix_fmt: str, filters: set[str]) -> str:
             f"metadata=print:file={side}_blur.txt,nullsink"
         )
     if "siti" in filters:
-        branches.append(f"{luma},siti,metadata=print:file={side}_detail.txt,nullsink")
+        every = f"select='not(mod(n\\,{detail_step}))'," if detail_step > 1 else ""
+        branches.append(f"{every}{luma},siti,metadata=print:file={side}_detail.txt,nullsink")
     labels = "".join(f"[{side}{i}]" for i in range(len(branches)))
     # Pair frames by number for CAMBI; their timestamps are checked after the run.
     graph = f"{stats},split={len(branches) + 1}{labels}[{side}n];[{side}n]settb=1,setpts=N[{side}]"
@@ -277,11 +279,12 @@ def write_views(
     views: dict[str, tuple[str, bool]],
     notes: list[str],
     ffmpeg: str,
+    same_cut: bool = False,
 ) -> dict[str, Any]:
     """Write one offline page of source and encode at native size into the new `folder`.
 
     `inputs` is (file, `_stream` facts) for source and encode, `cut` selects the source
-    section. A row has `frame`, `title` and `chain`, the filters both sides go through first.
+    section, and with `same_cut` the encode's too. A row has `frame`, `title` and `chain`, the filters both sides go through first.
     A view is label: (filters, whether it takes the whole frame instead of the crop).
     Everything is rendered in `work` first, so a failure leaves no folder behind.
     """
@@ -304,7 +307,8 @@ def write_views(
         # One decode of the section; every row then reads these lossless frames.
         wanted = "+".join(f"eq(n\\,{frame})" for frame in frames)
         command = [*cut, "-noautorotate", "-i", str(inputs[0][0])]
-        command += ["-noautorotate", "-i", str(inputs[1][0]), "-filter_complex"]
+        command += [*(cut if same_cut else []), "-noautorotate", "-i", str(inputs[1][0])]
+        command.append("-filter_complex")
         command.append(
             ";".join(
                 f"[{number}:{stream['index']}]select='{wanted}'[{side}]"
@@ -420,9 +424,13 @@ def compare(
     ffprobe: str = "ffprobe",
     views: Path | None = None,
     save: Path | None = None,
+    same_cut: bool = False,
+    detail_step: int = 1,
 ) -> dict[str, Any]:
     """Compare the source section [start, start + seconds) with its encode.
 
+    The encode is that section alone, or with `same_cut` the whole clip, cut at the same time.
+    `detail_step` measures detail on every n-th frame only; it is the slowest signal.
     Writes nothing unless asked: `views` is a new folder for the pictures of the worst
     moments, `save` a new file for the values."""
     if start < 0 or (seconds is not None and seconds <= 0):
@@ -482,14 +490,14 @@ def compare(
     pix_fmt = streams[0]["pix_fmt"]
     inputs = [f"0:{streams[0]['index']}", f"1:{streams[1]['index']}"]
     graph = ";".join(
-        _branches(side, stream, pix_fmt, available)
+        _branches(side, stream, pix_fmt, available, detail_step)
         for side, stream in zip("se", inputs, strict=True)
     )
     if "banding" in unsupported:
         maps = ["-map", "[s]", "-map", "[e]"]
     else:
         graph += (
-            ";[e][s]libvmaf=feature=name=cambi\\\\:full_ref=true\\\\:max_log_contrast=5"
+            f";[e][s]libvmaf=n_threads={min(8, os.cpu_count() or 1)}:feature=name=cambi\\\\:full_ref=true\\\\:max_log_contrast=5"
             ":log_fmt=json:log_path=vmaf.json[v]"
         )
         maps = ["-map", "[v]"]
@@ -499,7 +507,7 @@ def compare(
         work = Path(temporary)
         command = [ffmpeg, "-v", "error", "-xerror", "-nostdin"]
         command += [*cut, "-noautorotate", "-i", str(source)]
-        command += ["-noautorotate", "-i", str(encoded)]
+        command += [*(cut if same_cut else []), "-noautorotate", "-i", str(encoded)]
         command += ["-filter_complex", graph, *maps, "-fps_mode", "passthrough"]
         command += ["-f", "null", "-"]
         process = capture(command, 6 * 3600, cwd=work)
@@ -517,7 +525,7 @@ def compare(
         for name, (key, reads, harm) in SIGNALS.items():
             if name in unsupported:
                 continue
-            step = BLUR_STEP if name == "blur" else 1
+            step = {"blur": BLUR_STEP, "detail": detail_step}.get(name, 1)
             file = f"_{name}" if name in ("blocking", "blur", "detail") else ""
             values = [_frames(work / f"{side}{file}.txt") for side in "se"]
             pairs = []
@@ -563,8 +571,11 @@ def compare(
                     "frame": item["frame"],
                     "chain": "format=rgb24",
                     "title": f"Frame {item['frame']}, source {item['source_seconds']} s:",
+                    "seconds": item["source_seconds"],
+                    "signals": [],
                 },
             )
+            row["signals"].append(name)
             row["title"] += (
                 f" {name} added {item['added']} (source {item['source']}, encode {item['encode']});"
             )
@@ -583,5 +594,10 @@ def compare(
                     "in the frame or in colour alone can be outside it.",
                 ],
                 ffmpeg,
+                same_cut,
             )
+        result["views"]["moments"] = [
+            {key: row[key] for key in ("frame", "seconds", "signals")}
+            for row in list(rows.values())[:SHOWN]
+        ]
     return done()

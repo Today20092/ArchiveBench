@@ -19,6 +19,7 @@ const GROUPS = {
   luts: 'LUTs',
 };
 const PROJECT_GROUPS = ['camera_clips', 'finished_exports'];
+const UNCLEAR = 'unknown';
 const FACTS = {
   audio: 'Audio',
   captions: 'Captions inside the video',
@@ -29,7 +30,7 @@ const FACTS = {
   camera_data: 'Camera data',
   metadata: 'Camera name and file details',
 };
-// The preview names command line flags; on this page the same fix is a field in step 2.
+// The preview names command line flags; on this page the same fix is a field.
 const FIXES = {
   camera_data_policy: 'Set Camera data to Preserve (in MOV) or Drop.',
   cover_art: 'Set Camera data to Drop.',
@@ -54,6 +55,10 @@ const sum = (values) => values.reduce((total, value) => (total === null || value
 export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPreflight, clearPreflight, policies, presets }) {
   const flow = { source: null, report: null, ticket: 0, checks: {}, evidence: '' };
   let choices = { project: 'keep', groups: {}, files: {} };
+  // Unclear videos: null until answered, true when they follow the choice for the project.
+  let include = null;
+  let unsaved = false;
+  const covered = () => (include ? [...PROJECT_GROUPS, UNCLEAR] : PROJECT_GROUPS);
   const size = (bytes) => (bytes === null || bytes === undefined ? 'Unknown' : fmtBytes(bytes));
   const files = (n) => plural(n, 'file');
   const device = () => ($('proj-device-known').checked ? $('proj-device-name').value.trim() : '');
@@ -133,7 +138,7 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
 
   function playbackChip(items) {
     const name = device();
-    if (!name) return '<span class="chip">? Playback not checked</span><span class="note">Name a device in step 1 to check it.</span>';
+    if (!name) return '<span class="chip">? Playback not checked</span><span class="note">Name a device above to check it.</span>';
     if (!items.length) return '';
     const results = new Set(items.map((item) => item.result));
     const [cls, text] = results.has('fails')
@@ -146,8 +151,8 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
 
   function renderCard(option) {
     const { report } = flow;
-    const total = sum(PROJECT_GROUPS.map((group) => report.groups[group].bytes));
-    const count = sum(PROJECT_GROUPS.map((group) => report.groups[group].files));
+    const total = sum(covered().map((group) => report.groups[group].bytes));
+    const count = sum(covered().map((group) => report.groups[group].files));
     const facts = report.options[option];
     const list = (title, items, cls, glyph) =>
       items.length
@@ -159,7 +164,7 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
     let keep = ['Everything stays the same'];
     let foot = '';
     if (facts) {
-      const groups = PROJECT_GROUPS.map((group) => facts.groups[group]);
+      const groups = covered().map((group) => facts.groups[group]);
       const changed = sum(groups.map((group) => group.source_bytes));
       const output = sum(groups.map((group) => group.output_bytes));
       const reduced = sum(groups.map((group) => group.fewer_pixels_files));
@@ -223,7 +228,7 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
     swap(
       'proj-exceptions',
       [
-        ...Object.entries(choices.groups).map(([group, option]) =>
+        ...Object.entries(choices.groups).filter(([group]) => !(include && group === UNCLEAR)).map(([group, option]) =>
           line('groups', group, GROUPS[group], report ? `Group · ${files(report.groups[group].files)} · ${fmtBytes(report.groups[group].bytes)}` : 'Group', option, report ? groupOutcome(group, option) : ''),
         ),
         ...Object.entries(choices.files).map(([name, option]) =>
@@ -240,9 +245,9 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
       rows.length
         ? [`<div><strong>${title}</strong><span class="tabular">${fmtBytes(sum(rows.filter((row) => !row.same_data_as).map((row) => row.bytes)))}</span><span>${why}</span>${button}</div>`]
         : [];
-    const video = kept.filter((row) => PROJECT_GROUPS.includes(row.group));
-    const unknown = kept.filter((row) => row.group === 'unknown');
-    const other = kept.filter((row) => !PROJECT_GROUPS.includes(row.group) && row.group !== 'unknown');
+    const video = kept.filter((row) => covered().includes(row.group));
+    const unknown = kept.filter((row) => row.group === UNCLEAR && !include);
+    const other = kept.filter((row) => !covered().includes(row.group) && row.group !== UNCLEAR);
     const names = [...new Set(other.map((row) => GROUPS[row.group]))].join(', ');
     $('proj-unchanged-count').textContent = `${files(report.storage.untouched_files)} stay unchanged. See why`;
     $('proj-unchanged-list').innerHTML = [
@@ -292,20 +297,30 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
         ${copies.map((part) => `<span><i class="${part.output === null ? 'unmeasured' : 'new'}"></i>${files(part.count)}, ${part.option === 'smaller' ? 'same size in pixels' : 'fewer pixels'}: ${fmtBytes(part.source)} → ${part.output === null ? 'size unknown' : `about ${fmtBytes(part.output)}`}</span>`).join('')}
         <span><i class="same"></i>${files(storage.untouched_files)} unchanged: ${fmtBytes(storage.untouched_bytes)}</span>
       </div>
-      ${copies.length ? '' : '<p><strong>Nothing becomes smaller yet.</strong> Choose an option in step 2 or add an exception in step 3.</p>'}
+      ${copies.length ? '' : '<p><strong>Nothing becomes smaller yet.</strong> Choose an option or add an exception above.</p>'}
       ${why ? `<p>${esc(why)}</p>` : ''}
       ${after < 0 ? `<p class="danger-text"><strong>The copies do not fit.</strong> The drive has ${fmtBytes(drive.available_bytes)} free and the copies need about ${fmtBytes(storage.output_bytes)}.</p>` : ''}
       <p class="note">“Later” is after you approve deleting the originals. Until then the project and the copies together use ${storage.extra_copy.peak_bytes === null ? 'an unknown amount' : fmtBytes(storage.extra_copy.peak_bytes)}. Free on the drive for the copies: ${drive?.available_bytes === null || !drive ? 'unknown' : fmtBytes(drive.available_bytes)}.</p>`;
   }
 
+  // Names and details of some videos disagree. Only the owner knows whether the choice covers them.
+  function renderUnclear() {
+    const videos = flow.report.files.filter((row) => row.group === UNCLEAR && row.format && !row.same_data_as);
+    $('proj-unclear').hidden = !videos.length;
+    if (!videos.length) return;
+    $('proj-unclear-text').innerHTML = `<strong>${plural(videos.length, 'video')} (${fmtBytes(sum(videos.map((row) => row.bytes)))}) could be camera clips or exports.</strong> What should happen to ${videos.length === 1 ? 'it' : 'them'}? For example ${esc(videos[0].path)}.`;
+    for (const input of $('proj-unclear').querySelectorAll('input')) input.checked = include !== null && (input.value === 'include') === include;
+  }
+
   function render() {
     const { report } = flow;
+    renderUnclear();
     $('proj-steps').hidden = false;
     $('proj-steps').classList.remove('failed');
     $('proj-total').textContent = `${files(report.files_seen)} · ${fmtBytes(report.known_bytes)}`;
     swap('proj-cards', Object.keys(OPTIONS).map(renderCard).join(''));
     const unmeasured = Math.max(
-      ...Object.values(report.options).map((option) => sum(PROJECT_GROUPS.map((group) => (option.groups[group].output_bytes === null ? 0 : option.groups[group].unmeasured_footage_files)))),
+      ...Object.values(report.options).map((option) => sum(covered().map((group) => (option.groups[group].output_bytes === null ? 0 : option.groups[group].unmeasured_footage_files)))),
     );
     $('proj-basis').textContent = `Sizes are estimates from the preset’s own measurements. Unknown means that nobody measured it.${unmeasured > 0 ? ` ${files(unmeasured)} differ from the footage that the preset was measured on.` : ''}`;
     const notes = new Map(Object.values(report.options).flatMap((option) => option.editor_notes).map((note) => [note.title, note]));
@@ -344,6 +359,8 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
     const { exc, name } = select.dataset;
     if (select.value) choices[exc][name] = select.value;
     else delete choices[exc][name];
+    // Unclear files with their own choice no longer follow the project.
+    if (exc === 'groups' && name === UNCLEAR) include = false;
   }
 
   function openPlayback(option) {
@@ -407,11 +424,14 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
   }
 
   // True when `source` is a folder that this flow now shows; false sends the caller to the clip list.
-  async function open(source) {
+  // `output` is the folder an earlier job used; without it the server suggests one.
+  async function open(source, output = '') {
     if (source !== flow.last) {
       choices = { project: 'keep', groups: {}, files: {} };
+      include = null;
+      unsaved = false;
       flow.checks = {};
-      $('archive-output-input').value = '';
+      $('archive-output-input').value = output;
     }
     flow.source = flow.last = source;
     flow.report = null;
@@ -438,9 +458,8 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
       const plan = await apiPost('/api/archive/contents-job', { ...body(), preview_id: flow.report.selection_id });
       if (ticket !== flow.ticket) return;
       setBusy('');
+      unsaved = false;
       showPreflight(plan);
-      $('archive-preflight-card').scrollIntoView({ block: 'start' });
-      $('arch-h-run').focus({ preventScroll: true });
     } catch (err) {
       if (ticket !== flow.ticket) return;
       setBusy('');
@@ -451,6 +470,8 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
 
   $('project-flow').addEventListener('change', (event) => {
     const { target } = event;
+    unsaved = true;
+    if (target.name === 'proj-unclear') include = target.value === 'include';
     if (target.name === 'proj-project') choices.project = target.value;
     else if (target.dataset.exc) setException(target);
     else if (target.name === 'proj-device' || target.id === 'proj-device-name') {
@@ -462,6 +483,10 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
         return;
       }
     }
+    if (['proj-unclear', 'proj-project'].includes(target.name)) {
+      if (include) choices.groups[UNCLEAR] = choices.project;
+      else if (target.name === 'proj-unclear') delete choices.groups[UNCLEAR];
+    }
     refresh();
   });
   $('project-flow').addEventListener('click', (event) => {
@@ -470,6 +495,8 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
     const { remove, name, check, facts } = button.dataset;
     if (remove) {
       delete choices[remove][name];
+      unsaved = true;
+      if (remove === 'groups' && name === UNCLEAR) include = null;
       $('proj-add-btn').focus();
       refresh();
     } else if (!flow.report && (check || facts || button.id === 'proj-add-btn' || 'review' in button.dataset)) showToast('Fix the problem above first.');
@@ -485,7 +512,10 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
     flow.dirty = true;
   });
   $('proj-pick-dialog').addEventListener('close', () => {
-    if (flow.dirty) refresh();
+    if (flow.dirty) {
+      unsaved = true;
+      refresh();
+    }
     flow.dirty = false;
   });
   $('proj-play-dialog').addEventListener('close', () => {
@@ -504,17 +534,14 @@ export function createProjectFlow({ apiPost, fmtBytes, plural, showToast, showPr
   });
   $('proj-create-btn').addEventListener('click', create);
   $('proj-retry-btn').addEventListener('click', refresh);
-  $('proj-change-btn').addEventListener('click', () => {
-    clearPreflight();
-    close();
-    $('archive-source-input').focus();
-  });
 
   return {
     open,
     close,
     syncPresets,
     active: () => Boolean(flow.source),
+    source: () => flow.source,
+    unsaved: () => unsaved,
     // "Use for Archive" can change the preset while a project is open.
     presetsChanged() {
       syncPresets();
