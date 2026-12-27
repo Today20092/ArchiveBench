@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import unicodedata
+from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path, PurePath
 from typing import Any
@@ -480,6 +481,34 @@ def verify_archive(
     )
 
 
+def source_facts(info: dict[str, Any]) -> dict[str, str | None]:
+    """The camera that a file's own metadata states, and its format as short text, from a probe.
+
+    Archive records keep these to describe a file. Nothing may decide by them.
+    """
+    video = primary(info)
+    tags = {
+        str(key).lower(): str(value).strip()
+        for part in (info["format"], video)
+        for key, value in part.get("tags", {}).items()
+    }
+    make, model = (
+        next((tags[key] for key in keys if tags.get(key)), "")
+        for keys in (
+            ("com.apple.quicktime.make", "make", "com.android.manufacturer"),
+            ("com.apple.quicktime.model", "model", "com.android.model"),
+        )
+    )
+    if model.casefold().startswith(make.casefold()):
+        make = ""
+    rate = round(float(Fraction(video["avg_frame_rate"])), 3)
+    size = f"{video['width']}x{video['height']}"
+    return {
+        "camera": f"{make} {model}".strip() or None,
+        "footage_format": f"{video['codec_name']} {size} {rate:g} fps {video['pix_fmt']}",
+    }
+
+
 def check_unfinished(output: Path, recorded: str) -> None:
     """Refuse an unfinished file's existing output unless it is the one that was verified."""
     if recorded and matches(output, recorded):
@@ -546,8 +575,12 @@ def archive(
     plan: dict[str, Any] | None = None,
     stop_requested: Callable[[], bool] | None = None,
     log: Callable[..., None] = print,
+    size_limit: int | None = None,
 ) -> list[Path]:
-    """Encode a batch, or only list it without `execute`; returns the selected files."""
+    """Encode a batch, or only list it without `execute`; returns the selected files.
+
+    A job with a `size_limit` stops before the first file with which it is forecast to pass it.
+    """
     source_root, output_root = safe(source_root), safe(output_root)
     if (
         not source_root.is_dir()
@@ -652,6 +685,11 @@ def archive(
             for file_number, path in enumerate(files, 1):
                 if stop_requested and stop_requested():
                     raise KeyboardInterrupt
+                if size_limit is not None:
+                    from .jobs import stop_over_limit
+
+                    rest = [planned[str(later)] for later in files[file_number - 1 :]]
+                    stop_over_limit(size_limit, rest, manifest["records"])
                 log(f"File {file_number}/{len(files)}: {path.name}", flush=True)
                 settings = (
                     planned[str(path)]["settings"] if job is not None else manifest["settings"]
@@ -828,6 +866,7 @@ def archive(
                 record["saving"] = (source_bytes - output_bytes) / source_bytes
                 record["source_bytes"] = source_bytes
                 record["output_bytes"] = output_bytes
+                record.update(source_facts(info))
                 if meets_minimum_saving(
                     source_bytes, output_bytes, settings.get("minimum_saving", MINIMUM_SAVING)
                 ):
@@ -837,6 +876,7 @@ def archive(
                         save(manifest_path, manifest)
                         publish(temporary, output)
                     record["status"] = "verified"
+                    record["archived_at"] = datetime.now(UTC).isoformat()
                 else:
                     if not encode:
                         check_unfinished(output, finished)  # Verifying took a while.

@@ -15,6 +15,7 @@ from .advisories import _advisory, clip_summary, collect_advisories
 from .archive import (
     CROP_LOST,
     MINIMUM_SAVING,
+    DetailedError,
     archive,
     candidates,
     clash_warning,
@@ -550,6 +551,84 @@ def summarize(plan: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
+def size_forecast(limit: int, rows: list[dict], records: list[dict]) -> dict[str, Any]:
+    """Finished archive files plus an estimate for `rows` still to encode, against a size limit.
+
+    The estimate is the preset's measurement for that file, else the share that this job's
+    finished files reached. A file without either counts as zero and is counted separately.
+    """
+    archived = [
+        (
+            record.get("source_bytes") or 0,
+            # Records from before output sizes were saved.
+            record["output_bytes"]
+            if "output_bytes" in record
+            else Path(record["output"]).stat().st_size,
+        )
+        for record in records
+        if record["status"] in ("verified", "original_deleted")
+    ]
+    finished = sum(size for _, size in archived)
+    originals = sum(source for source, size in archived if source)
+    share = sum(size for source, size in archived if source) / originals if originals else None
+    ended = {
+        record["source"]
+        for record in records
+        if record["status"] in ("verified", "original_deleted", "not_worth_encoding")
+    }
+    left = [row for row in rows if row["action"] == "encode" and row["source"] not in ended]
+    measured = [row["estimates"].get("output_bytes") for row in left]
+    unknown = [
+        row["source_bytes"] for row, size in zip(left, measured, strict=True) if size is None
+    ]
+    estimated = sum(size for size in measured if size is not None)
+    if share is not None:
+        estimated += round(sum(unknown) * share)
+    total = finished + estimated
+    return {
+        "limit_bytes": limit,
+        "finished_bytes": finished,
+        "estimated_bytes": estimated,
+        "total_bytes": total,
+        "over_bytes": max(0, total - limit),
+        "files_left": len(left),
+        "files_from_finished_share": 0 if share is None else len(unknown),
+        "files_without_estimate": len(unknown) if share is None else 0,
+        "basis": "Archive files in the destination only. Estimates come from the preset's "
+        "measurements, else from the share this job's finished files reached.",
+    }
+
+
+def size_text(forecast: dict[str, Any]) -> str:
+    from .contents import _size
+
+    over = forecast["over_bytes"]
+    text = (
+        f"Size limit {_size(forecast['limit_bytes'])}: finished files "
+        f"{_size(forecast['finished_bytes'])} + estimate {_size(forecast['estimated_bytes'])} for "
+        f"{forecast['files_left']} files left = {_size(forecast['total_bytes'])}, "
+        + (f"{_size(over)} over the limit." if over else "within the limit.")
+    )
+    if count := forecast["files_from_finished_share"]:
+        text += f" {count} files are estimated from this job's finished files."
+    if count := forecast["files_without_estimate"]:
+        text += f" {count} files have no estimate and count as zero."
+    return text
+
+
+def stop_over_limit(limit: int, rows: list[dict], records: list[dict]) -> None:
+    """Refuse the next file when the job is forecast to pass its size limit."""
+    forecast = size_forecast(limit, rows, records)
+    if forecast["files_left"] and forecast["over_bytes"]:
+        raise DetailedError(
+            f"{size_text(forecast)} Stopped before the next file. Finished files and all originals "
+            "were kept, and no setting was changed. Choose a larger limit or none and run the same "
+            "job again, or create another job with other settings or fewer files.",
+            cause="size_limit",
+            **forecast,
+        )
+
+
 def _chroma(pixel_format: str) -> int:
     return 444 if "444" in pixel_format else 422 if "422" in pixel_format else 420
 
@@ -571,6 +650,12 @@ def summary_text(summary: dict[str, Any]) -> str:
             )
     if "name_clashes" in summary:
         lines.append(f"Warning: {clash_warning(summary['name_clashes'])}")
+    if "copies" in summary:
+        from .copies import job_copies_lines
+
+        lines += job_copies_lines(summary["copies"])
+    if "size_limit" in summary:
+        lines.append(size_text(summary["size_limit"]))
     if "estimates" in summary:
         e = summary["estimates"]
         lines.append(
@@ -623,6 +708,18 @@ def plan_report(job: dict[str, Any], plan: dict[str, Any], files: bool = False) 
                 "Rename one of the originals first if the archive must work on such a disk.",
             )
         )
+    for item in summary.get("copies", {}).get("warnings", []):
+        again = item["kind"] == "compressed_copy"
+        advisories.append(
+            _advisory(
+                "already-compressed-copy" if again else "identical-files-selected",
+                "warning",
+                "quality" if again else "storage",
+                "Already a compressed copy" if again else "Identical files selected",
+                item["message"],
+                "Check it, then keep this job or create one from the original or without the file.",
+            )
+        )
     report: dict[str, Any] = {
         "summary": summary,
         "settings": settings,
@@ -632,6 +729,9 @@ def plan_report(job: dict[str, Any], plan: dict[str, Any], files: bool = False) 
             k: v for k, v in plan.items() if k not in ("files", "summary", "alternatives", "timing")
         },
     }
+    if "copies" in summary:
+        # File names and folders in records, which anyone could have written.
+        report["untrusted_fields"] = ["summary.copies", "advisories[].message"]
     if "alternatives" in plan:
         report["alternatives"] = [
             {
@@ -962,7 +1062,16 @@ def run_job(
     stop_requested: Callable[[], bool] | None = None,
     accept_uncertain_suitability: bool = False,
     log: Callable[..., None] = print,
+    size_limit: int | None = None,
+    records: list[Path] | None = None,
 ) -> dict[str, Any]:
+    """Preflight a saved job and, with `execute`, encode it.
+
+    `size_limit` belongs to this run and not to the job, so another one can be chosen later.
+    `records` are archives elsewhere that may know a selected file as their compressed copy.
+    """
+    if size_limit is not None and size_limit <= 0:
+        raise ValueError("The size limit must be a positive number of bytes")
     job = json.loads(job_path.read_text(encoding="utf-8"))
     log(
         "Job preflight performs up to one frame per eligible file in temporary scratch (30-second limit per probe). "
@@ -978,6 +1087,16 @@ def run_job(
         raise KeyboardInterrupt
     plan["suitability"] = suitability_decision(job, plan, accept_uncertain_suitability)
     plan["summary"]["acceptance_required"] = plan["suitability"]["status"] == "acceptance-required"
+    if not execute:
+        from .copies import job_copies
+
+        if found := job_copies(job, records):
+            plan["summary"]["copies"] = found
+    if size_limit is not None:
+        manifest = read_manifest(safe(Path(job["output_root"]))) or {}
+        plan["summary"]["size_limit"] = size_forecast(
+            size_limit, plan["files"], manifest.get("records", [])
+        )
     encodes = plan["summary"]["encode"]["files"]
     log(
         summary_text(plan["summary"]) + "\n"
@@ -1007,5 +1126,6 @@ def run_job(
             plan=plan,
             stop_requested=stop_requested,
             log=log,
+            size_limit=size_limit,
         )
     return plan
