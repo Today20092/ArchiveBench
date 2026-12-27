@@ -166,7 +166,7 @@ These commands only read your files. They change nothing.
 | Is my archive still intact? | [`archivebench recovery health`](docs/archive-health.md) |
 | Can I really restore from it? | [`archivebench recovery rehearse`](docs/archive-health.md#rehearse-a-restore) |
 | How much space did I gain, and what needs attention? | [`archivebench overview`](docs/overview.md) |
-| Does this plan fit my client's rules? | [`archivebench client check`](docs/client-rules.md) |
+| Does this plan fit my client's rules? | [`archivebench client check`](docs/client-rules.md), or make them binding with `job create --client-rules` |
 | Which setting should I test first for this client? | [`archivebench suggest`](docs/suggestions.md) |
 | Would that order have worked on my earlier projects? | [`archivebench replay`](docs/replay.md) |
 | Would another computer finish sooner? | [`archivebench offload`](docs/offload.md) |

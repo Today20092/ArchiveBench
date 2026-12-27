@@ -28,10 +28,12 @@ Run only the ones that answer the user's question. Add `--json`. None of them ch
 
 For finished archives and client work:
 
+- `job run --size-limit-bytes BYTES`: stops before the next file when the archive is forecast to pass the limit. On `cause: size_limit`, ask the user for a larger limit, none, or a new job. Never lower a setting to fit.
+- `job create` and `job inspect` warn when a selected file is already a compressed copy or is selected twice. Show the warning; add `--records FOLDER` for archives kept elsewhere.
 - `recovery health BUNDLE ARCHIVE`: what is verified now and earlier. Add `--record` only when the user wants the check kept, `--decode` to play every file through FFmpeg (slow), and `--copy NAME` for the user's own name of that copy.
 - `recovery rehearse BUNDLE ARCHIVE NEW_FOLDER --file NAME`: a restore test into a new folder.
 - `overview FOLDER...`: totals across archives. For a client, use `--clients FILE --client NAME --redact`, which reads only that client's folders.
-- `client check PLAN --rules FILE`: run it before proposing a job or cleanup for a client with a rules file; only `fits` passes. Never run `client share --execute` without the user's approval of that exact preview.
+- `client check PLAN --rules FILE`: run it before proposing a job or cleanup for a client with a rules file; only `fits` passes. Create that client's jobs with `job create --client-rules FILE`: the run and cleanup then refuse what the rules forbid, and nothing overrides them. Never run `client share --execute` without the user's approval of that exact preview.
 - `suggest CLIP --scope CLIENT --goal smallest`: test order from that client's history. It qualifies nothing; run its `first_test`. Show its `problem_reports` to the user; filter with `--10-bit`, `--this-computer` or `--purpose`.
 - `replay --scope CLIENT --goal smallest`: whether that order would have worked on saved projects. Report `cannot decide` as it is and claim no speed-up.
 - `offload FILE.json`: local against another computer, from the user's numbers. It sends nothing and permits no transfer.

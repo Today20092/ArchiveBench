@@ -30,7 +30,7 @@ from .jobs import create_job, discover_job, plan_report, resume_destination, run
 from .selection import chosen_job, selected_job
 from .choices import OPTIONS, USES, option_presets
 from .contents import contents_text, preview_contents, shorten
-from .copies import copies_text, find_copies
+from .copies import copies_text, find_copies, job_copies, job_copies_lines
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
 from . import clients, health, problems
@@ -623,6 +623,11 @@ def failure(error: BaseException, argv: list[str]) -> dict[str, Any]:
             details = {"missing_tools": tools}
             hint = "Install FFmpeg (with libvmaf) and put it on PATH, then check with doctor."
             next_steps = ["archivebench doctor"]
+    elif details.get("cause") == "size_limit":
+        hint = (
+            "Ask the person to choose. The same command with a larger --size-limit-bytes, or "
+            "without it, continues; finished files are rechecked and reused."
+        )
     elif command == "cleanup" and "--output" in retry:
         hint = "Originals not listed in `deleted` are still there. Preview again before deleting."
         folder = retry[retry.index("--output") + 1 :][:1]
@@ -952,6 +957,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--accept-uncertain-suitability",
         action="store_true",
         help="Explicitly accept untested preset suitability for the preflighted job; no visual or deletion approval",
+    )
+    job.add_argument(
+        "--records",
+        type=Path,
+        action="append",
+        metavar="FOLDER",
+        help="create/inspect: archive elsewhere that may know a selected file as its compressed "
+        "copy, repeatable; only for a warning",
+    )
+    job.add_argument(
+        "--size-limit-bytes",
+        type=int,
+        metavar="BYTES",
+        help="run: stop before the next file when the finished archive files plus the estimate for "
+        "the rest pass this size. Run again with another limit, or none, to continue",
     )
     review = commands.add_parser(
         "review", help="Launch exact native comparison or save user visual decisions"
@@ -1761,9 +1781,11 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             choice_flags += ("preview_id",)
             create_flags += choice_flags
             unused = (
-                ("execute", "files", "accept_uncertain_suitability")
+                ("execute", "files", "accept_uncertain_suitability", "size_limit_bytes")
                 if args.operation == "create"
-                else create_flags + (("execute",) if args.operation == "inspect" else ())
+                else create_flags
+                + (("execute", "size_limit_bytes") if args.operation == "inspect" else ())
+                + (("records",) if args.operation == "run" and args.execute else ())
             )
             ignored = [
                 f"--{name.replace('_', '-')} has no effect on job {args.operation} and was ignored"
@@ -1777,6 +1799,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             ]
             for warning in ignored:
                 print(f"Warning: {warning}", file=sys.stderr)
+            require_sources(args.records or [])
             if args.operation == "create":
                 if args.config.exists():
                     raise FileExistsError(errno.EEXIST, "Job file exists", str(args.config))
@@ -1829,10 +1852,19 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     print(
                         "Resuming destination's saved job; immutable settings and selection retained"
                     )
+                known = job_copies_lines(job_copies(value, args.records))
                 save(args.config, value)
+                for line in known:
+                    print(line, file=sys.stderr)
                 if args.json:
                     inspect = ["archivebench", "--json", "job", "inspect", str(args.config)]
-                    created = {"job": str(args.config), "resumed": resumed, "warnings": ignored}
+                    inspect += [
+                        part for item in args.records or [] for part in ("--records", str(item))
+                    ]
+                    created = {"job": str(args.config), "resumed": resumed}
+                    created["warnings"] = ignored + known
+                    if known:
+                        created["untrusted_fields"] = ["warnings"]
                     emit({**created, "next": [shell_join(inspect)]})
                 else:
                     print(args.config)
@@ -1842,6 +1874,8 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     args.config,
                     execute,
                     accept_uncertain_suitability=args.accept_uncertain_suitability,
+                    size_limit=args.size_limit_bytes if args.operation == "run" else None,
+                    records=args.records,
                 )
                 job_value = json.loads(args.config.read_text(encoding="utf-8"))
                 report = plan_report(job_value, plan, args.files)

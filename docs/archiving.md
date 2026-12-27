@@ -114,6 +114,15 @@ Run `archivebench --json job inspect project-job.json --files`. Use `summary.pro
 - **During encoding.** Allow room for originals and outputs together. Compare scratch and available bytes. Scratch uses source sizes and can underestimate peak use. Historical video rates project video size and encode time. The plan adds retained audio, subtitles, attachments and camera data using available rates, AAC targets or attachment sizes. Container overhead is extra. Missing rates or verification timings mean unknown, never zero.
 - **After cleanup.** Potential savings assume outputs below the minimum saving will be discarded. Hard links can make savings uncertain. Only completed deletions contribute to `actual_reclaimed_bytes`. A smaller verified copy still takes extra space while you keep both files.
 
+### Stop at a size limit
+
+`archivebench job run project-job.json --execute --size-limit-bytes 200000000000` stops before the next file when the finished archive files plus the estimate for the rest pass 200 GB. Exactly 200 GB still fits. Everything finished stays, originals are not touched and no setting is lowered.
+
+- **What counts:** archive files in the destination. Originals, project assets and the unfinished file are not included, so leave a margin.
+- **The estimate:** the preset's measurement for each file. A file without one uses the share that this job's finished files reached. Before the first file is finished, it counts as zero and the text says so. The total can therefore pass the limit by the size of the last finished files.
+- **After a stop:** run the same job again with a larger limit, or without one. To use other settings or fewer files, create another job with another destination. The limit is not saved in the job, so give it on every run.
+- Without `--execute`, the same option only shows the forecast, in `summary.size_limit` with `--json`.
+
 ## After an interruption
 
 Run the same job or command again. Finished files are checked and skipped. The file that was being encoded starts again from the beginning, unless its encode was already verified:
@@ -123,6 +132,10 @@ Run the same job or command again. Finished files are checked and skipped. The f
 - **FFmpeg stops with ArchiveBench** on Windows and Linux, also when ArchiveBench is killed. A restart also deletes its own unfinished `.partial` file before it encodes. Windows refuses this while a program has the file open; the run then stops and says so.
 
 An FFmpeg can still run on after a kill in three cases: on macOS, when Windows refuses the job object that ties the two together, and on Linux when `ffmpeg` is a wrapper script that starts the real program without `exec`. The checks above still protect the archive. Short read-only FFmpeg queries are not tied to ArchiveBench; they write no file and have time limits of 5 to 30 seconds.
+
+## What a record says about a file
+
+Each newly finished file's record in `archive-manifest.json` also holds `camera` (make and model as the file's own metadata states them, else `null`) and `footage_format` (source codec, size, frame rate and pixel format). A verified file also has `archived_at` (UTC). They only describe the file: no check, approval or cleanup reads them. Older records do not have them and stay valid.
 
 ## How files are hashed
 
