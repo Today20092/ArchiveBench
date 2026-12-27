@@ -120,6 +120,9 @@ def inspect_acceptance(
             }
         )
     binding = fingerprint({"job": job, "mapping": mapping})
+    from .clients import deletion_refusal
+
+    refusal = deletion_refusal(root, manifest)
     decisions = manifest.get("replacement_acceptance", {})
 
     def current_acceptance(kind):
@@ -155,7 +158,8 @@ def inspect_acceptance(
         "mapping": mapping,
         "gaps": gaps,
         "attestations": decisions,
-        "eligible": mapping if accepted and not gaps else [],
+        "eligible": mapping if accepted and not gaps and not refusal else [],
+        **({"client_rule": refusal} if refusal else {}),
         "caveat": "Quality-tradeoff acceptance does not claim visual/editor inspection. "
         "Unknown proprietary metadata and sidecar requirements must be reported as unmet.",
     }

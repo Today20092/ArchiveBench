@@ -871,6 +871,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="create: JSON list of {path, action: keep-original|stronger-setting} file exceptions",
     )
+    job.add_argument(
+        "--client-rules",
+        type=Path,
+        metavar="RULES.json",
+        help="create: make one client's rules part of the job; nothing overrides them later",
+    )
     add_policy_arguments(job, "create: ")
     add_choice_arguments(job, "create: ")
     job.add_argument(
@@ -1546,7 +1552,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             emit(value)
         elif args.command == "job":
             create_flags = ("source", "output", "preset", "exceptions", "container")
-            create_flags += ("timecode", "data", "audio", "drop_audio_track")
+            create_flags += ("timecode", "data", "audio", "drop_audio_track", "client_rules")
             choice_flags = ("prefer", "group", "pick")
             choice_flags += ("fewer_pixels", "use", "device", "playback_check", "playback_evidence")
             choice_flags += ("preview_id",)
@@ -1584,6 +1590,9 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     else []
                 )
                 policies = job_policies(args)
+                rules = (
+                    clients.load_rules(args.client_rules)["rules"] if args.client_rules else None
+                )
                 if choosing:
                     # The preview decides, so the job holds exactly the files it showed.
                     inputs = choice_inputs(args)
@@ -1601,18 +1610,21 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                         *(args.source, args.output, main, files, {}, others),
                         choices=preview["choices"],
                         identities=seen,
+                        client_rules=rules,
                     )
                 elif policies:
                     # Same job the desktop app builds: every candidate file, the chosen policies.
                     root = args.source.resolve()
                     files = [p.relative_to(root).as_posix() for p in candidates(root)]
                     value = selected_job(
-                        args.source, args.output, args.preset, files, policies, exceptions
+                        *(args.source, args.output, args.preset, files, policies, exceptions),
+                        client_rules=rules,
                     )
                 else:
-                    value = resume_destination(
-                        create_job(args.source, args.output, args.preset, exceptions)
-                    )
+                    value = create_job(args.source, args.output, args.preset, exceptions)
+                    if rules is not None:
+                        clients.bind(value, rules)
+                    value = resume_destination(value)
                 resumed = discover_job(args.output) is not None
                 if resumed and not args.json:
                     print(

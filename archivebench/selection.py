@@ -60,6 +60,7 @@ def selected_job(
     exceptions: list[dict] | None = None,
     choices: dict[str, Any] | None = None,
     identities: dict[str, str] | None = None,
+    client_rules: dict[str, Any] | None = None,
 ) -> dict:
     """A job for exactly these files. `identities` are the ones a preview showed, if any."""
     from .progressive import fast_source_fingerprint
@@ -86,4 +87,8 @@ def selected_job(
             [n for n, seen in job["source_identities"].items() if identities.get(n) != seen],
             "the preview",
         )
+    if client_rules is not None:
+        from .clients import bind
+
+        bind(job, client_rules)
     return resume_destination(job)

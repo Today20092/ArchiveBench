@@ -844,6 +844,9 @@ def cleanup(
         manifest = read_manifest(output_root)
         if manifest is None:
             raise ValueError(f"No archive manifest in {output_root}")
+        from .clients import require_deletable
+
+        require_deletable(output_root, manifest)
         gaps: list[str] = []
         if "job" in manifest:
             from .acceptance import inspect_acceptance

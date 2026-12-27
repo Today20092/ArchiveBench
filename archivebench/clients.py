@@ -1,7 +1,8 @@
 """One client's own rules, and what may leave this computer about that client.
 
 A rule only makes a plan stricter. Nothing here runs, approves or deletes: `check` compares a saved
-plan with the rules, and `share` writes the exact preview a person approved. Evidence is read
+plan with the rules, `bind` makes them part of one job, `deletion_refusal` is why cleanup must stop,
+and `share` writes the exact preview a person approved. Evidence is read
 through `evidence.export` for one scope, so another client's rows are never loaded.
 """
 
@@ -15,6 +16,7 @@ from typing import Any
 
 from . import evidence
 from .archive import DetailedError
+from .core import fingerprint
 from .jobs import validate_job
 from .presets import resolve_settings
 
@@ -112,6 +114,66 @@ def load_rules(path: Path) -> Row:
     }
 
 
+# --- Rules that are part of one job.
+
+
+def _seal(job: Row, rules: Row) -> str:
+    return fingerprint([{k: v for k, v in job.items() if k != "client_rules"}, rules])
+
+
+def bind(job: Row, rules: Row) -> None:
+    """Make the rules part of a finished job snapshot; the client's name stays out."""
+    job["client_rules"] = {"rules": rules, "seal": _seal(job, rules)}
+
+
+def validate_bound(job: Row) -> None:
+    """Refuse a job whose rules, or anything else in it, changed after `bind`."""
+    bound = job["client_rules"]
+    if not isinstance(bound, dict) or set(bound) != {"rules", "seal"}:
+        raise ValueError("The client rules of this job are not readable; create a new job")
+    if not isinstance(bound["rules"], dict):
+        raise ValueError("The client rules of this job are not readable; create a new job")
+    for name, value in bound["rules"].items():
+        _rule({"rule": name, "value": value})
+    if bound["seal"] != _seal(job, bound["rules"]):
+        raise ValueError(
+            "This job was changed after its client rules were set. Restore it or create a new job"
+        )
+
+
+def deletion_refusal(root: Path, manifest: Row) -> str | None:
+    """Why this archive's originals must stay, or None when no client rule says so.
+
+    The run saves the job twice. Rules in either copy count, so losing one cannot lift them.
+    """
+    job = manifest.get("job")
+    try:
+        copy = json.loads((root / "archive-job.json").read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        copy = None
+    ruled = [item for item in (job, copy) if isinstance(item, dict) and "client_rules" in item]
+    if not ruled:
+        return None
+    if copy is not None and copy != job:
+        return (
+            "This archive's job has client rules, and its two saved copies differ. Restore "
+            "archive-manifest.json and archive-job.json. Nothing was deleted."
+        )
+    for item in ruled:
+        validate_bound(item)
+        if item["client_rules"]["rules"].get("keep_originals"):
+            return (
+                "The client rule keep_originals is part of this job. Originals stay, and no "
+                "acceptance or approval changes that. Nothing was deleted."
+            )
+    return None
+
+
+def require_deletable(root: Path, manifest: Row) -> None:
+    if refusal := deletion_refusal(root, manifest):
+        raise DetailedError(refusal, cause="client_rule")
+
+
 # --- Checking a plan.
 
 
@@ -149,7 +211,7 @@ def _check_job(plan: Row, rules: Row) -> list[tuple]:
         if "minimum_vmaf" in rules:
             findings.append(("minimum_vmaf", file, *_floor(settings, rules["minimum_vmaf"])))
     if rules.get("keep_originals"):
-        why = "A job deletes nothing. Check the cleanup preview too."
+        why = "A job deletes nothing. Cleanup is a separate step."
         findings.append(("keep_originals", None, "met", why))
     return findings
 
@@ -169,6 +231,35 @@ def _check_cleanup(plan: Row, rules: Row) -> list[tuple]:
     return findings
 
 
+def _result(kind: str, found: list[tuple]) -> Row:
+    columns = ("rule", "file", "status", "why")
+    findings = [dict(zip(columns, row, strict=True)) for row in found]
+    statuses = {row["status"] for row in findings}
+    verdict = "refused" if "broken" in statuses else "unknown" if "unknown" in statuses else "fits"
+    return {"plan": kind, "verdict": verdict, "ok": verdict == "fits", "findings": findings}
+
+
+def check_bound(job: Row) -> Row:
+    """The result for the rules that are part of this job."""
+    validate_bound(job)
+    rules = job["client_rules"]["rules"]
+    return {"rules": rules, **_result("archive-job", _check_job(job, rules))}
+
+
+def require_fit(result: Row) -> None:
+    """Stop unless every rule is met; an unknown one is not a yes."""
+    failed = [row for row in result["findings"] if row["status"] != "met"]
+    if failed:
+        reasons = [f"{row['rule']} ({row['file'] or 'job preset'}): {row['why']}" for row in failed]
+        raise DetailedError(
+            "Nothing was encoded, because this job does not prove its client rules. "
+            + " ".join(reasons)
+            + " Create a new job that fits.",
+            cause="client_rule",
+            findings=failed,
+        )
+
+
 def check(rules_path: Path, plan_path: Path) -> Row:
     """Compare a saved job or cleanup preview with the client's rules; unknown never passes."""
     rules = load_rules(rules_path)
@@ -186,18 +277,11 @@ def check(rules_path: Path, plan_path: Path) -> Row:
         kind, findings = "cleanup", _check_cleanup(plan, rules["rules"])
     else:
         raise ValueError("Choose a saved job, or the saved output of `archivebench --json cleanup`")
-    columns = ("rule", "file", "status", "why")
-    findings = [dict(zip(columns, row, strict=True)) for row in findings]
-    statuses = {row["status"] for row in findings}
-    verdict = "refused" if "broken" in statuses else "unknown" if "unknown" in statuses else "fits"
     return {
         **rules,
-        "plan": kind,
-        "verdict": verdict,
-        "ok": verdict == "fits",
-        "findings": findings,
-        "note": "This only checks. It approves nothing, and `job run` and `cleanup` do not read "
-        "the rules themselves.",
+        **_result(kind, findings),
+        "note": "This only checks, and approves nothing. Only a job created with --client-rules "
+        "is held to its rules by `job run` and `cleanup`.",
     }
 
 
