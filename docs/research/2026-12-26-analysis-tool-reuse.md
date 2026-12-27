@@ -168,7 +168,7 @@ Follow-up for #74, run 2026-12-27. The 14 clips above plus five generated ones (
 
 | Added signal | 5 s: sections added, weak ones lifted | 10 s: added, lifted |
 | --- | ---: | ---: |
-| **Median-filter residual, one frame (shipped)** | 7, 7 of 71 | 10, 10 of 67 |
+| **Median-filter residual, one frame (chosen; shipped rule below)** | 7, 7 of 71 | 10, 10 of 67 |
 | Median-filter residual, 25 frames | 8, 7 | 10, 10 |
 | Temporal denoise residual (`hqdn3d`), 25 frames | 8, 4 | 6, 3 |
 | Flicker (`signalstats` brightness second difference) | 10, 4 | 9, 7 |
