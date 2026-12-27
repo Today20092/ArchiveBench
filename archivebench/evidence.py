@@ -253,7 +253,17 @@ def _tools(tools: Row) -> tuple[Row, str | None]:
         # The rest of the version text names the packager and lists build paths.
         version = re.match(r"\w+ version n?(\d+(?:\.\d+)+)", str(tool.get("version")), re.ASCII)
         known[name] = {"version": version and version[1], "sha256": _sha(tool.get("sha256"))}
-    return known, _combined(*(tool["sha256"] for tool in known.values()))
+        note = tool.get("identity_of")
+        # Exact, because `_word` drops what follows punctuation, such as "program (unverified)".
+        known[name]["identity_of"] = note if note in ("program", "launcher") else None
+    return known, _build(known)
+
+
+def _build(known: Row) -> str | None:
+    """None unless the hashes are proven to be of the programs: a launcher outlives upgrades."""
+    tools = [_dict(known.get(name)) for name in ("ffmpeg", "ffprobe")]
+    proven = all(tool.get("identity_of") == "program" for tool in tools)
+    return _combined(*(tool.get("sha256") for tool in tools)) if proven else None
 
 
 def _stage(row: Row, sample: Any) -> str | None:
@@ -444,6 +454,7 @@ def _benchmark(folder: Path) -> Row:
             "sections": sections,
             "unknown": [
                 *([] if purpose else ["purpose"]),
+                *([] if build else ["tool build"]),
                 *([] if any(s["source"] for s in sections.values()) else ["source identity"]),
                 "whether another source file is an independent shoot",
                 "ArchiveBench version",
@@ -887,6 +898,9 @@ def _with_observations(db: sqlite3.Connection, document: Row) -> Row:
         (document.pop("id"),),
     )
     observations = [{**dict(row), "facts": json.loads(row["facts"])} for row in rows]
+    # Older versions of the index stored a build for hashes that may be of a launcher.
+    if _build(_dict(document["facts"].get("tools"))) is None:
+        observations = [{**row, "build": None} for row in observations]
     return {**document, "observations": observations}
 
 

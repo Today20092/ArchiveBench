@@ -19,7 +19,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from . import core
+from . import core, programs
 from .advisories import clip_summary, collect_advisories
 from .archive import candidates, safe
 from .budget import deadline
@@ -1404,7 +1404,7 @@ def _measure_trial(
         encoder=encoder,
         effort=effort,
         quality=quality,
-        tools=result["tools"],
+        tools=programs.cache_identity(result["tools"], output),
         environment=result["environment"],
     )
 
@@ -1671,7 +1671,8 @@ def _prior_scope(result: dict[str, Any]) -> str:
     scope = preference_scope(result, purpose or "keep", variant["id"])
     if not scope or not result.get("tools") or not result.get("environment"):
         raise ValueError("Prior guidance needs camera mode, toolchain and hardware details")
-    return core.fingerprint([purpose, scope, result["tools"], result["environment"]])
+    tools = programs.comparable(result["tools"])
+    return core.fingerprint([purpose, scope, tools, result["environment"]])
 
 
 def prior_suggestion(path: Path, config: dict[str, Any]) -> dict[str, Any]:
@@ -1728,7 +1729,7 @@ def _checked_inputs(
     config = result["config"]
     ffmpeg = config.get("ffmpeg", "ffmpeg")
     ffprobe = config.get("ffprobe", "ffprobe")
-    versions = core.toolchain(ffmpeg, ffprobe)
+    versions = programs.toolchain(ffmpeg, ffprobe, result.get("tools"))
     if result.get("tools") and result["tools"] != versions:
         raise ValueError("Toolchain changed since prior run. Choose a new output folder.")
     prior_sources = result.get("source_fingerprints", {})

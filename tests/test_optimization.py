@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from archivebench import core, fixed, hardware, progressive
+from archivebench import core, fixed, hardware, programs, progressive
 from archivebench.cli import main
 from archivebench.optimization import analyze, describe, load_preferences
 from archivebench.progressive import build_preset_pack
@@ -293,6 +293,7 @@ def test_source_copies_share_one_statistical_unit(tmp_path, monkeypatch, strateg
         monkeypatch.setattr(module, "availability", lambda *a, **kw: {"checks": []})
     monkeypatch.setattr(progressive, "detect_scoring_backends", lambda *a: {})
     monkeypatch.setattr(core, "toolchain", lambda *a: {})
+    monkeypatch.setattr(programs, "toolchain", lambda *a: {})
     monkeypatch.setattr(core, "machine", lambda *a: {})
     monkeypatch.setattr(core, "run", lambda *a: "")
 
