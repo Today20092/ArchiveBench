@@ -413,6 +413,67 @@ progress { width: 100%; height: 8px; accent-color: var(--accent); }
 .accept-tile dd { font-weight: 600; }
 .accept-tile.count dd { font-size: 28px; line-height: 32px; font-variant-numeric: tabular-nums; }
 
+/* Choose what becomes smaller in a finished project */
+.proj-line, .proj-busy { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; padding-top: 24px; }
+.proj-line strong { font-size: 16px; overflow-wrap: anywhere; }
+.proj-busy { position: sticky; top: 64px; z-index: 5; margin-top: 16px; padding: 8px 16px; border-radius: var(--radius); background: var(--surface-2); }
+#proj-error { margin-top: 24px; }
+/* An old result must not look like the answer to a request that failed. */
+#proj-steps.failed .proj-answer { display: none; }
+#proj-steps > .step { padding-block: 32px; }
+#arch-h-run:focus { outline: none; }
+.proj-num { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--surface-2); font-weight: 650; }
+.proj-set { border: 0; margin: 0; padding: 0; min-width: 0; }
+.proj-set legend { padding: 0; margin-bottom: 8px; font-weight: 600; }
+.proj-set p { margin-bottom: 8px; }
+.proj-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+.proj-pill { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 7px 16px 7px 12px; border: 1px solid var(--line-strong); border-radius: var(--radius); cursor: pointer; }
+.proj-pill:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.proj-pill:has(input:focus-visible), .proj-card:has(.proj-pick input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+#project-flow input[type="radio"], #proj-play-dialog input[type="radio"] { width: 18px; height: 18px; min-height: 0; padding: 0; margin: 0; flex: none; accent-color: var(--accent); }
+.proj-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(232px, 1fr)); gap: 16px; }
+.proj-card { position: relative; display: flex; flex-direction: column; gap: 16px; padding: 24px; border-radius: var(--radius); outline: 1px solid var(--line); outline-offset: -1px; }
+.proj-card:has(.proj-pick input:checked) { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--surface); }
+.proj-pick { display: flex; gap: 12px; min-height: 48px; font-size: 16px; cursor: pointer; }
+.proj-pick input { margin-top: 3px !important; }
+/* The whole card picks the option; its buttons stay above that layer. */
+.proj-pick::after { content: ""; position: absolute; inset: 0; }
+.proj-card button { position: relative; z-index: 1; }
+.frame { position: relative; display: block; width: 100%; max-width: 208px; aspect-ratio: 16 / 9; border-radius: 4px; outline: 1px dashed var(--muted); outline-offset: -1px; overflow: hidden; }
+.frame svg { position: absolute; left: 0; bottom: 0; display: block; border-radius: 3px; }
+.proj-card .pack-big { display: block; font-weight: 650; }
+.proj-card ul { list-style: none; margin: 0; padding: 16px 0 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 20px; color: var(--muted); }
+.proj-card li { display: flex; gap: 8px; }
+.proj-card li b { flex: none; width: 12px; }
+.proj-card .proj-lh { font-size: 12px; line-height: 16px; font-weight: 600; color: var(--fg); }
+.proj-lose + .proj-lh { margin-top: 8px; }
+.proj-card .proj-lose { color: var(--warn); }
+.proj-keep b { color: var(--accent); }
+.proj-foot { margin-top: auto; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.proj-foot button { margin-left: -8px; }
+.proj-inset { padding-top: 16px; }
+.proj-exc { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 296px) auto; gap: 8px 16px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.proj-exc strong { overflow-wrap: anywhere; }
+.proj-exc select { width: 100%; }
+.proj-exc .note { display: block; margin-top: 4px; }
+.proj-summary { cursor: pointer; font-weight: 600; padding-block: 8px; }
+.proj-why > div { display: grid; grid-template-columns: minmax(0, 176px) 88px minmax(0, 1fr) auto; gap: 4px 16px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.proj-why > div > span { color: var(--muted); }
+.proj-why b { color: var(--fg); font-weight: 600; }
+.proj-bars { display: grid; grid-template-columns: 48px minmax(0, 1fr) minmax(88px, auto); gap: 8px 16px; align-items: center; color: var(--muted); }
+.proj-bars strong { color: var(--fg); }
+.proj-bar { display: flex; gap: 2px; height: 24px; border-radius: 4px; overflow: hidden; }
+.proj-bar i, .proj-key i { flex: none; background: var(--line-strong); }
+.proj-bar .old { background: var(--muted); }
+.proj-bar .new, .proj-key .new { background: var(--accent); }
+.proj-bar .unmeasured { width: 24px; }
+.proj-bar .unmeasured, .proj-key .unmeasured { background: repeating-linear-gradient(135deg, var(--warn) 0 4px, var(--warn-soft) 4px 8px); }
+.proj-key { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 12px; line-height: 16px; color: var(--muted); }
+.proj-key span { display: inline-flex; align-items: center; gap: 8px; }
+.proj-key i { width: 12px; height: 12px; border-radius: 2px; }
+.proj-final { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px 32px; align-items: center; padding: 24px; border-radius: var(--radius); background: var(--surface); outline: 1px solid var(--line-strong); outline-offset: -1px; }
+.proj-final p { color: var(--fg); }
+
 /* Dialogs and toast */
 dialog {
   background: var(--surface); color: var(--fg); border: 0;
@@ -510,6 +571,10 @@ dialog::backdrop { background: var(--scrim); }
   .plots-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 640px) {
+  .proj-final, .proj-exc { grid-template-columns: minmax(0, 1fr); }
+  .proj-exc > button { justify-self: start; }
+  .proj-why > div { grid-template-columns: minmax(0, 1fr) auto; }
+  .proj-why > div > :nth-child(3) { grid-column: 1 / -1; }
   :root { --gutter: 16px; --lane-w: 168px; scroll-padding-top: 120px; }
   .shell { padding-bottom: 64px; }
   .step { padding: 32px 0; }
@@ -918,11 +983,11 @@ __OPTIMIZATION_CSS__
       </div>
 
       <div id="archive-subpanel" class="workspace">
-        <section class="step" aria-labelledby="arch-h-scan">
+        <section id="archive-scan-step" class="step" aria-labelledby="arch-h-scan">
           <div class="rail">
             <span class="step-num">Step 1 of 3</span>
             <h2 id="arch-h-scan">Scan</h2>
-            <p>Choose the folder or clip to archive. Originals stay untouched; deleting them is a separate, later decision.</p>
+            <p>Choose the project folder or a clip. Originals stay untouched; deleting them is a separate, later decision.</p>
             <span id="archive-state-scan" class="step-state" hidden></span>
           </div>
           <div class="stack">
@@ -941,17 +1006,124 @@ __OPTIMIZATION_CSS__
           </div>
         </section>
 
-        <section class="step" aria-labelledby="arch-h-policy">
+        <div id="project-flow" class="workspace" hidden>
+          <div class="proj-line">
+            <strong id="proj-name"></strong>
+            <span id="proj-total" class="note tabular"></span>
+            <button id="proj-change-btn" type="button" class="quiet small">Change folder…</button>
+            <button id="proj-list-btn" type="button" class="quiet small">Pick clips from a list instead</button>
+          </div>
+          <div id="proj-busy" class="proj-busy" hidden>
+            <strong id="proj-busy-stage" role="status"></strong>
+            <span id="proj-busy-count" class="note tabular"></span>
+          </div>
+          <div id="proj-error" class="callout error" role="alert" hidden>
+            <strong>This did not work</strong>
+            <p id="proj-error-text"></p>
+            <div><button id="proj-retry-btn" type="button">Try again</button></div>
+          </div>
+          <div id="proj-steps" class="workspace" hidden>
+            <section class="step" aria-labelledby="proj-h-use">
+              <div class="rail">
+                <span class="proj-num" aria-hidden="true">1</span>
+                <h2 id="proj-h-use">Where will you use the copies?</h2>
+                <p>This decides which warnings you see. “I don’t know yet” is fine.</p>
+              </div>
+              <div class="stack">
+                <fieldset class="proj-set">
+                  <legend>What are they for?</legend>
+                  <div class="proj-pills">
+                    <label class="proj-pill"><input type="radio" name="proj-use" value="watch">Watch</label>
+                    <label class="proj-pill"><input type="radio" name="proj-use" value="edit">Edit again</label>
+                    <label class="proj-pill"><input type="radio" name="proj-use" value="store">Only store</label>
+                    <label class="proj-pill"><input type="radio" name="proj-use" value="unknown" checked>I don’t know yet</label>
+                  </div>
+                </fieldset>
+                <fieldset class="proj-set">
+                  <legend>Where must they play?</legend>
+                  <div class="proj-pills">
+                    <label class="proj-pill"><input type="radio" id="proj-device-known" name="proj-device" value="known">On this device</label>
+                    <input id="proj-device-name" type="text" aria-label="Playback device" placeholder="Living-room TV">
+                    <label class="proj-pill"><input type="radio" name="proj-device" value="unknown" checked>I don’t know yet</label>
+                  </div>
+                </fieldset>
+              </div>
+            </section>
+            <section class="step" aria-labelledby="proj-h-choose">
+              <div class="rail">
+                <span class="proj-num" aria-hidden="true">2</span>
+                <h2 id="proj-h-choose">Choose for the whole project</h2>
+                <p>This covers camera clips and finished exports.</p>
+              </div>
+              <div class="stack">
+                <div class="policy-grid">
+                  <div id="proj-preset-slot"></div>
+                  <label class="field">Fewer pixels means
+                    <select id="proj-fewer-select"></select>
+                  </label>
+                </div>
+                <div id="proj-cards" class="proj-cards proj-answer" role="radiogroup" aria-labelledby="proj-h-choose"></div>
+                <p id="proj-basis" class="note proj-answer"></p>
+                <details id="proj-policy" class="advisory-panel">
+                  <summary>Container, timecode, camera data and audio</summary>
+                  <div id="proj-policy-slot" class="proj-inset"></div>
+                </details>
+                <details id="proj-notes" class="advisory-panel" hidden>
+                  <summary>Things to know if you edit the copies</summary>
+                  <div id="proj-notes-list" class="advisory-list"></div>
+                </details>
+              </div>
+            </section>
+            <section class="step" aria-labelledby="proj-h-except">
+              <div class="rail">
+                <span class="proj-num" aria-hidden="true">3</span>
+                <h2 id="proj-h-except">Make exceptions</h2>
+                <p>Everything follows step 2, except what you list here.</p>
+              </div>
+              <div class="stack">
+                <div id="proj-exceptions"></div>
+                <div class="row"><button id="proj-add-btn" type="button">Add a group or a file…</button></div>
+                <details class="proj-answer">
+                  <summary id="proj-unchanged-count" class="proj-summary"></summary>
+                  <div id="proj-unchanged-list" class="proj-why"></div>
+                </details>
+              </div>
+            </section>
+            <section class="step proj-answer" aria-labelledby="proj-h-create">
+              <div class="rail">
+                <span class="proj-num" aria-hidden="true">4</span>
+                <h2 id="proj-h-create">Create the job</h2>
+                <p>Check the result. You can still change everything above.</p>
+              </div>
+              <div class="stack">
+                <div id="proj-problems" class="callout" hidden></div>
+                <div id="proj-result" class="stack"></div>
+                <div id="proj-output-slot"></div>
+                <div class="proj-final">
+                  <p><strong>No originals are deleted.</strong> The job makes copies in the output folder. Deleting is a separate step that you approve later.</p>
+                  <div class="stack-tight">
+                    <button id="proj-create-btn" type="button" class="primary">Create archive job</button>
+                    <span class="note">Encoding starts only when you run it.</span>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <section id="archive-policy-step" class="step" aria-labelledby="arch-h-policy">
           <div class="rail">
             <span class="step-num">Step 2 of 3</span>
             <h2 id="arch-h-policy">Policy &amp; preset</h2>
             <p>Pick the recipe and decide what happens to timecode, camera data and audio. Preflight checks every clip without encoding.</p>
           </div>
           <div class="stack">
-            <div class="policy-grid">
-              <label class="field" style="grid-column: 1 / -1">Preset
+            <div id="archive-preset-slot">
+              <label id="archive-preset-field" class="field">Preset
                 <select id="archive-preset-select"></select>
               </label>
+            </div>
+            <div id="archive-policy-slot"><div id="archive-policy-fields" class="policy-grid">
               <label class="field">Container
                 <select id="archive-container">
                   <option value="mov">MOV</option>
@@ -980,9 +1152,9 @@ __OPTIMIZATION_CSS__
                   <option value="none">Drop audio</option>
                 </select>
               </label>
-            </div>
-            <div class="row-end">
-              <label class="field grow">Archive output folder
+            </div></div>
+            <div id="archive-output-slot" class="row-end">
+              <label id="archive-output-field" class="field grow">Archive output folder
                 <input id="archive-output-input" type="text" placeholder="Destination folder, separate from the source">
               </label>
               <button id="archive-preflight-btn" type="button">Preflight job</button>
@@ -992,8 +1164,8 @@ __OPTIMIZATION_CSS__
 
         <section id="archive-preflight-card" class="step" aria-labelledby="arch-h-run" hidden>
           <div class="rail">
-            <span class="step-num">Step 3 of 3</span>
-            <h2 id="arch-h-run">Preflight &amp; run</h2>
+            <span id="archive-run-step-num" class="step-num">Step 3 of 3</span>
+            <h2 id="arch-h-run" tabindex="-1">Preflight &amp; run</h2>
             <p id="archive-preflight-summary"></p>
             <p id="archive-preflight-job" class="note" style="overflow-wrap:anywhere"></p>
           </div>
@@ -1145,6 +1317,53 @@ __OPTIMIZATION_CSS__
       <button id="fs-select-current-btn" type="button" class="primary">Use this folder</button>
     </div>
     <div id="fs-list" class="fs-list" aria-label="Folder contents"></div>
+  </div>
+</dialog>
+
+<!-- Exceptions, playback check and option details for a finished project -->
+<dialog id="proj-pick-dialog" aria-labelledby="proj-pick-title">
+  <div class="dialog-body">
+    <div class="subhead">
+      <h2 id="proj-pick-title">Choose for a group or a file</h2>
+      <form method="dialog"><button class="primary">Done</button></form>
+    </div>
+    <div class="row-end">
+      <label class="field grow">Find by name
+        <input id="proj-pick-filter" type="search" placeholder="C0027">
+      </label>
+      <label class="field">Show
+        <select id="proj-pick-group">
+          <option value="">All videos</option>
+          <option value="camera_clips">Camera clips</option>
+          <option value="finished_exports">Finished exports</option>
+          <option value="unknown">Unknown files</option>
+        </select>
+      </label>
+    </div>
+    <p class="note">A file’s own choice wins over its group. ArchiveBench suggested the groups; check them.</p>
+    <div id="proj-pick-list"></div>
+  </div>
+</dialog>
+<dialog id="proj-play-dialog" aria-labelledby="proj-play-title">
+  <div class="dialog-body">
+    <div class="subhead">
+      <h2 id="proj-play-title"></h2>
+      <form method="dialog"><button class="primary">Done</button></form>
+    </div>
+    <p>Play a file yourself, then record what you saw. The result covers only this device, format and picture size.</p>
+    <div id="proj-play-list" class="stack"></div>
+    <label class="field">What you saw (saved with the job)
+      <input id="proj-play-note" type="text" placeholder="Played 30 seconds of C0001.MP4 with sound">
+    </label>
+  </div>
+</dialog>
+<dialog id="proj-facts-dialog" aria-labelledby="proj-facts-title">
+  <div class="dialog-body">
+    <div class="subhead">
+      <h2 id="proj-facts-title"></h2>
+      <form method="dialog"><button>Close</button></form>
+    </div>
+    <div id="proj-facts-list" class="stack"></div>
   </div>
 </dialog>
 

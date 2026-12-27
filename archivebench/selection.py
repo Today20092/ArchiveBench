@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from .archive import candidates, safe
+from .choices import job_parts
 from .jobs import create_job, refuse_changed, resume_destination, validate_job
 from .presets import with_policies
 
@@ -49,6 +50,18 @@ def project_defaults(root: Path) -> tuple[Path, list[tuple[Path, bool]]]:
         else root
     )
     return base / "Archived Footage", [(p, not original or p in original) for p in files]
+
+
+def chosen_job(
+    source: Path, output: Path, preview: dict[str, Any], presets: dict[str, dict[str, Any]]
+) -> dict:
+    """A job for exactly the files and choices that a contents preview showed."""
+    main, files, others = job_parts(preview, presets)
+    return selected_job(
+        *(source, output, main, files, {}, others),
+        choices=preview["choices"],
+        identities={row["path"]: row.get("identity") for row in preview["files"]},
+    )
 
 
 def selected_job(

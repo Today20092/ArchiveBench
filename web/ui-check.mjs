@@ -4,6 +4,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { checkProject } from './project-check.mjs';
 
 const scratch = mkdtempSync(join(tmpdir(), 'archivebench-ui-check-'));
 const srcDir = join(scratch, 'footage');
@@ -65,8 +66,10 @@ try {
   const pageErrors = [];
   const externalRequests = [];
   let staleResume = false;
+  let refusedUrl = '';
   page.on('console', (msg) => {
     if (staleResume && msg.location().url.endsWith('/api/bench/resume') && /\b400\b/.test(msg.text())) return;
+    if (refusedUrl && msg.location().url.endsWith(refusedUrl) && /\b400\b/.test(msg.text())) return;
     if (msg.type() === 'error') consoleErrors.push(msg.text());
   });
   page.on('pageerror', (err) => pageErrors.push(err.stack || err.message));
@@ -509,6 +512,8 @@ try {
   // Workspace 3: Scan -> Preflight -> Run Archive -> Cleanup preview dialog.
   await page.fill('#archive-source-input', srcDir);
   await page.click('#archive-scan-btn');
+  await page.waitForSelector('#proj-list-btn');
+  await page.click('#proj-list-btn');
   await page.waitForSelector('#archive-files-wrap table');
   const outDir = join(scratch, 'archived');
   await page.fill('#archive-output-input', outDir);
@@ -566,6 +571,18 @@ try {
   assert.equal(await page.locator('#confirm-delete-execute').isDisabled(), true);
   await shot('desktop-dark-delete-dialog.png');
   await page.click('#confirm-delete-cancel');
+
+  await checkProject(page, {
+    scratch,
+    presetPath: await page.locator('#archive-preset-select optgroup[label^="Your"] option').first().getAttribute('value'),
+    cli: (args) => execFileSync('uv', ['run', 'archivebench', ...args]).toString(),
+    shot: (name) => shot(`desktop-dark-${name}`),
+    expectRefusal: async (path, action) => {
+      refusedUrl = path;
+      await action();
+      refusedUrl = '';
+    },
+  });
 
   // Responsive check: desktop (1440px), mobile (390px), and 200% zoom simulation (720px effective width).
   await page.click('#tab-bench');

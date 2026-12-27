@@ -38,7 +38,10 @@ from .calibration import (
     prepare_eye_calibration,
     submit_eye_calibration,
 )
+from .choices import option_presets
+from .contents import preview_contents
 from .estimates import clip_duration_sync, duration_label, measured_rate
+from .formats import RESOLUTIONS
 from .hardware import inventory
 from .jobs import plan_report, run_job
 from .locks import benchmark_blocker
@@ -60,7 +63,7 @@ from .progressive import (
 from .report import write_report
 from .review import prepare_review, record_review
 from .scoring import detect_scoring_backends
-from .selection import selection_defaults, selected_job
+from .selection import chosen_job, project_defaults, selection_defaults, selected_job
 from .telemetry import snapshot_sensors
 
 ASSETS_DIR = Path(__file__).with_name("assets")
@@ -136,6 +139,11 @@ class SessionState:
         self.last_job_path: Path | None = None
         self.last_archive_status: dict[str, Any] | None = None
         self.hardware_cache: dict[str, Any] | None = None
+        # One project preview at a time; a newer request stops an older one.
+        self.contents_lock = threading.Lock()
+        self.contents_ticket = 0
+        self.contents_source: Path | None = None
+        self.contents_cache: dict[tuple, Any] = {}
 
     def subscribe(self) -> queue.Queue[dict[str, Any] | None]:
         sub: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=256)
@@ -372,6 +380,66 @@ def _sanitize_result_for_ui(
     if root and not busy and result.get("status") == "running":
         cleaned["bench_notice"] = benchmark_blocker(root, "running")
     return cleaned
+
+
+def _job_policies(body: dict[str, Any]) -> dict[str, Any]:
+    policies = body.get("policies") or {}
+    names = ("container", "timecode_mode", "data_mode", "audio_mode", "drop_audio_tracks")
+    return {name: policies[name] for name in names if policies.get(name) is not None}
+
+
+def _preview_project(
+    state: SessionState, body: dict[str, Any], *, recheck: bool = False
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """The `archivebench contents` report for the page's choices, and the presets behind it.
+
+    `recheck` reads the chosen files' identities again instead of trusting size and time.
+    """
+    source = safe(Path(body["source"]))
+    smaller = json.loads(Path(body["preset_path"]).read_text(encoding="utf-8"))
+    fewer = body["fewer_pixels"]
+    if fewer not in RESOLUTIONS:
+        fewer = json.loads(Path(fewer).read_text(encoding="utf-8"))
+    presets = option_presets(smaller, fewer, _job_policies(body))
+    # A job makes its own output folder, so its parent already shows the right drive.
+    output = safe(Path(body["output_root"])) if body.get("output_root") else None
+    destination = output.parent if output and not output.exists() else output
+    with state.lock:
+        state.contents_ticket += 1
+        ticket = state.contents_ticket
+    sent = 0.0
+
+    def progress(stage: str, done: int, total: int) -> None:
+        nonlocal sent
+        if ticket != state.contents_ticket:
+            raise ValueError("A newer request replaced this one")
+        if time.monotonic() - sent > 0.25:
+            sent = time.monotonic()
+            state.broadcast(
+                {"type": "contents_progress", "stage": stage, "done": done, "total": total}
+            )
+
+    with state.contents_lock:
+        if state.contents_source != source:
+            state.contents_source, state.contents_cache = source, {}
+        if recheck:
+            for key in [key for key in state.contents_cache if key[0] == "identity"]:
+                del state.contents_cache[key]
+        report = preview_contents(
+            source,
+            destination=destination,
+            use=body.get("use"),
+            device=body.get("device") or None,
+            playback_checks=body.get("playback_checks"),
+            playback_evidence=body.get("playback_evidence"),
+            prefer=body.get("project") or "keep",
+            group_choices=[f"{name}={value}" for name, value in body.get("groups", {}).items()],
+            file_choices=[f"{name}={value}" for name, value in body.get("files", {}).items()],
+            presets=presets,
+            cache=state.contents_cache,
+            progress=progress,
+        )
+    return report, presets
 
 
 def _slug_filename(name: str) -> str:
@@ -1065,30 +1133,51 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 selected = list(body.get("selected_files", []))
                 if not selected:
                     raise ValueError("Select at least one clip to archive")
-                policies = body.get("policies") or {}
-                clean_policies = {
-                    k: policies[k]
-                    for k in (
-                        "container",
-                        "timecode_mode",
-                        "data_mode",
-                        "audio_mode",
-                        "drop_audio_tracks",
-                    )
-                    if k in policies and policies[k] is not None
-                }
-                job = selected_job(source_root, output_root, preset_path, selected, clean_policies)
-                job_path = Path(str(output_root) + ".job.json")
-                if not job_path.parent.exists():
-                    job_path.parent.mkdir(parents=True, exist_ok=True)
-                core.save(job_path, job)
-                with state.lock:
-                    state.last_job_path = job_path
-                plan = run_job(job_path, execute=False, log=lambda *_args, **_options: None)
-                report = plan_report(job, plan, files=True)
-                report["suitability"] = plan["suitability"]
-                report["job_path"] = str(job_path)
+                job = selected_job(
+                    source_root, output_root, preset_path, selected, _job_policies(body)
+                )
+                self._save_and_preflight(job, output_root)
+                return
+
+            if path == "/api/archive/contents":
+                source = safe(Path(body["source"]))
+                if source.is_file():
+                    self._send_json(HTTPStatus.OK, {"individual_clips": True})
+                    return
+                report, _ = _preview_project(state, body)
+                report["default_output_root"] = str(project_defaults(source)[0])
                 self._send_json(HTTPStatus.OK, report)
+                return
+
+            if path == "/api/archive/contents-job":
+                output_root = safe(Path(body["output_root"]))
+                with state.lock:
+                    if state.archive_running:
+                        raise ValueError("Wait for the running archive job to finish")
+                report, presets = _preview_project(state, body, recheck=True)
+                if body["preview_id"] != report["selection_id"]:
+                    raise ValueError(
+                        "The chosen files or their settings changed since you looked. "
+                        "Check the new result, then create the job again."
+                    )
+                job_path = Path(str(output_root) + ".job.json")
+                # Choices stay open until a job runs, so this page may replace its own unused job.
+                unused = None
+                if (
+                    job_path == state.last_job_path
+                    and job_path.is_file()
+                    and not (output_root / "archive-job.json").exists()
+                    and read_manifest(output_root) is None
+                ):
+                    unused = job_path.read_bytes()
+                    job_path.unlink()
+                try:
+                    job = chosen_job(safe(Path(body["source"])), output_root, report, presets)
+                except BaseException:
+                    if unused is not None:
+                        job_path.write_bytes(unused)
+                    raise
+                self._save_and_preflight(job, output_root)
                 return
 
             if path == "/api/archive/run":
@@ -1258,6 +1347,18 @@ def _make_handler(state: SessionState, server_ref: dict[str, ThreadingHTTPServer
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+        def _save_and_preflight(self, job: dict[str, Any], output_root: Path) -> None:
+            job_path = Path(str(output_root) + ".job.json")
+            job_path.parent.mkdir(parents=True, exist_ok=True)
+            core.save(job_path, job)
+            with state.lock:
+                state.last_job_path = job_path
+            plan = run_job(job_path, execute=False, log=lambda *_args, **_options: None)
+            report = plan_report(job, plan, files=True)
+            report["suitability"] = plan["suitability"]
+            report["job_path"] = str(job_path)
+            self._send_json(HTTPStatus.OK, report)
 
         def _start_bench(self, body: dict[str, Any], *, upgrade: bool) -> None:
             with state.lock:

@@ -2,7 +2,9 @@
 
 [Back to the README](../README.md) · [Terminal workflow](terminal-workflow.md) · [Archive guide](archiving.md)
 
-`archivebench contents` looks through a finished project folder. It shows what is there and what a smaller copy would really free. It writes nothing to the folder, saves no choice, starts no job and approves no deletion. The Web UI does not have this preview yet.
+`archivebench contents` looks through a finished project folder. It shows what is there and what a smaller copy would really free. It writes nothing to the folder, saves no choice, starts no job and approves no deletion.
+
+The [Web UI](web-ui.md#choose-what-becomes-smaller) shows the same preview: open **Archive & Cleanup** and scan a project folder. This page describes the command and the rules behind both.
 
 ```powershell
 archivebench contents PROJECT

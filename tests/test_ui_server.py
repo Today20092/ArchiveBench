@@ -995,3 +995,142 @@ def test_closing_waits_for_the_running_job(monkeypatch, tmp_path):
     threading.Timer(0.2, server.shutdown).start()
     serve_ui(open_browser=False)
     assert finished == [True]
+
+
+def _project_body(tmp_path, source, **changed):
+    from test_choices import preset
+
+    saved = tmp_path / "preset.json"
+    saved.write_text(json.dumps(preset(measured=False, encoder="libx264", quality=30)))
+    return {
+        "source": str(source),
+        "output_root": str(tmp_path / "out"),
+        "preset_path": str(saved),
+        "fewer_pixels": "720p",
+        "policies": {"container": "mkv"},
+        **changed,
+    }
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_project_choices_probe_once_and_create_the_job_that_was_shown(live_server, monkeypatch):
+    from archivebench import choices, contents
+    from test_choice_jobs import clip
+
+    base, state, tmp_path = live_server
+    source = tmp_path / "project"
+    for name in ("a.mkv", "b.mkv", "c.mkv"):
+        clip(source / name)
+
+    def post(path, body):
+        return _req(f"{base}/api/archive/{path}", method="POST", body=body, token=state.csrf_token)
+
+    probes = []
+    for module, name in ((contents, "probe"), (choices, "inspect_source")):
+        real = getattr(module, name)
+        monkeypatch.setattr(
+            module, name, lambda path, *rest, _real=real: probes.append(path) or _real(path, *rest)
+        )
+    status, first = post("contents", _project_body(tmp_path, source))
+    assert status == 200, first
+    assert first["default_output_root"] == str(source / "Archived Footage")
+    assert first["storage"]["copied_files"] == 0 and len(probes) == 6
+    # An output folder that does not exist yet still shows the free space of its drive.
+    assert first["storage"]["drives"][0]["available_bytes"]
+
+    chosen = _project_body(
+        tmp_path, source, files={"a.mkv": "smaller", "b.mkv": "fewer-pixels"}, use="watch"
+    )
+    status, report = post("contents", chosen)
+    assert len(probes) == 6, "a new choice must not read the videos again"
+    # The page and the command line show the same account of the same choices.
+    presets = choices.option_presets(
+        json.loads(Path(chosen["preset_path"]).read_text()), "720p", {"container": "mkv"}
+    )
+    same = contents.preview_contents(
+        source,
+        destination=tmp_path,
+        use="watch",
+        prefer="keep",
+        file_choices=["a.mkv=smaller", "b.mkv=fewer-pixels"],
+        presets=presets,
+    )
+    del report["default_output_root"]
+    for value in (report, same):
+        for drive in value["storage"]["drives"]:
+            for key in [key for key in drive if key.endswith("_bytes")]:
+                del drive[key]  # Free space moves while the test runs.
+    assert report == json.loads(json.dumps(same))
+
+    create = {**chosen, "preview_id": report["selection_id"]}
+    status, plan = post("contents-job", create)
+    assert status == 200, plan
+    job = json.loads(Path(plan["job_path"]).read_text(encoding="utf-8"))
+    assert job["selected_files"] == ["a.mkv", "b.mkv"]
+    assert job["choices"]["files"] == chosen["files"]
+    assert {row["relative"]: row["exception"] for row in plan["files"]} == {
+        "a.mkv": None,
+        "b.mkv": "other-resolution",
+    }
+    assert sorted(path.name for path in source.iterdir()) == ["a.mkv", "b.mkv", "c.mkv"]
+
+    # Until the job runs, another choice replaces it.
+    other = _project_body(tmp_path, source, files={"c.mkv": "smaller"})
+    _, report = post("contents", other)
+    status, plan = post("contents-job", {**other, "preview_id": report["selection_id"]})
+    assert status == 200, plan
+    saved = Path(plan["job_path"])
+    assert json.loads(saved.read_text(encoding="utf-8"))["selected_files"] == ["c.mkv"]
+
+    # Once it has started, it does not.
+    before = saved.read_bytes()
+    (tmp_path / "out").mkdir(exist_ok=True)
+    (tmp_path / "out" / "archive-job.json").write_bytes(before)
+    _, report = post("contents", chosen)
+    status, error = post("contents-job", {**chosen, "preview_id": report["selection_id"]})
+    assert status == 400 and "another destination" in error["error"]
+    assert saved.read_bytes() == before
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg required")
+def test_project_job_refuses_a_file_replaced_behind_the_preview(live_server):
+    import os
+
+    from test_choice_jobs import clip
+
+    base, state, tmp_path = live_server
+    source = tmp_path / "project"
+    clip(source / "a.mkv")
+    body = _project_body(tmp_path, source, files={"a.mkv": "smaller"})
+
+    def post(path, body):
+        return _req(f"{base}/api/archive/{path}", method="POST", body=body, token=state.csrf_token)
+
+    _, seen = post("contents", body)
+    # Same size and time, other data: only the fresh identity can tell.
+    path, entry = source / "a.mkv", (source / "a.mkv").stat()
+    data = bytearray(path.read_bytes())
+    data[-1] ^= 1
+    path.write_bytes(data)
+    os.utime(path, ns=(entry.st_atime_ns, entry.st_mtime_ns))
+    status, error = post("contents-job", {**body, "preview_id": seen["selection_id"]})
+    assert status == 400 and "changed since you looked" in error["error"]
+    assert not Path(f"{body['output_root']}.job.json").exists()
+    # The next preview shows the new file, so the user is not stuck.
+    _, again = post("contents", body)
+    assert again["selection_id"] != seen["selection_id"]
+    status, _ = post("contents-job", {**body, "preview_id": again["selection_id"]})
+    assert status == 200
+
+
+def test_single_clip_is_not_a_project(live_server):
+    base, state, tmp_path = live_server
+    clip = tmp_path / "a.mkv"
+    clip.write_bytes(b"x")
+    status, answer = _req(
+        f"{base}/api/archive/contents",
+        method="POST",
+        body={"source": str(clip)},
+        token=state.csrf_token,
+    )
+    assert (status, answer) == (200, {"individual_clips": True})

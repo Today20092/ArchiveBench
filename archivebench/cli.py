@@ -27,8 +27,8 @@ from .presets import inspect_preset, make_preset, resolve_settings, starter_path
 from .programs import identified
 from .experiments import experiment_plan
 from .jobs import create_job, discover_job, plan_report, resume_destination, run_job
-from .selection import selected_job
-from .choices import OPTIONS, USES, job_parts, option_presets
+from .selection import chosen_job, selected_job
+from .choices import OPTIONS, USES, option_presets
 from .contents import contents_text, preview_contents, shorten
 from .review import inspect_review, launch_review, prepare_review, record_review, saved_reviews
 from .acceptance import inspect_acceptance, record_acceptance
@@ -1412,13 +1412,7 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                             "The chosen files or their settings changed since the preview; run "
                             "archivebench contents again, check it and use its new command"
                         )
-                    main, files, others = job_parts(preview, inputs["presets"])
-                    seen = {row["path"]: row.get("identity") for row in preview["files"]}
-                    value = selected_job(
-                        *(args.source, args.output, main, files, {}, others),
-                        choices=preview["choices"],
-                        identities=seen,
-                    )
+                    value = chosen_job(args.source, args.output, preview, inputs["presets"])
                 elif policies:
                     # Same job the desktop app builds: every candidate file, the chosen policies.
                     root = args.source.resolve()
