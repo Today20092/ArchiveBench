@@ -476,9 +476,11 @@ def test_archive_retention_and_cleanup_checks(media_source, tmp_path, mode):
 
 def test_preflight_probe_runs_the_archive_command_cut_short():
     from archivebench.archive import encode_command
+    from archivebench.core import encode_args
 
     video: dict[str, Any] = {"index": 0, "codec_type": "video", "width": 320, "height": 180}
     video |= {"pix_fmt": "yuv420p", "fps": "30/1", "disposition": {"default": 1}}
+    video.update(color_primaries="bt709", color_transfer="bt709", color_space="bt709")
     audio = {"index": 1, "codec_type": "audio", "channels": 2, "disposition": {}}
     info = {"streams": [video, audio], "format": {"tags": {}}}
     settings = {"version": 2, "encoder": "libx265", "quality": 24, "container": "mov"}
@@ -489,6 +491,26 @@ def test_preflight_probe_runs_the_archive_command_cut_short():
     at = short.index("-frames:v")
     assert short[:at] == full[:at] and short[at + 2 : -1] == full[at:-1]
     assert full[-1] == "out.mov" and "+use_metadata_tags" in full
+    sample = encode_args(
+        "ffmpeg", Path("in.mov"), 0, 1, Path("test.mkv"), "hevc_nvenc", 31, "yuv420p10le", video
+    )
+    for command in (sample, short, full):
+        assert command[command.index("-bsf:v:0") + 1] == (
+            "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"
+        )
+
+
+def test_no_invented_color_tags():
+    from archivebench.core import color_args
+
+    video = dict(
+        color_range="pc", color_transfer="bt709", color_primaries="bt709", color_space="bt709"
+    )
+    assert "-bsf:v:0" not in color_args(video, "av1")
+    assert "-bsf:v:0" not in color_args(video)
+    for field in ("color_transfer", "color_primaries", "color_space"):
+        for value in (None, "unknown", "unspecified", "bt470bg"):
+            assert "-bsf:v:0" not in color_args({**video, field: value}, "hevc")
 
 
 def test_odd_sizes_and_nvenc_limits_give_actionable_reasons():

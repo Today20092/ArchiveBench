@@ -206,7 +206,7 @@ def encode_command(
         ),
         "-g",
         str(round(float(Fraction(video["fps"])) * 8)),
-        *color_args(video),
+        *color_args(video, SPECS[settings["encoder"]][0]),
         "-c:a",
         "aac" if policy["audio_mode"] == "aac" else "copy",
     ]

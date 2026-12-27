@@ -2,6 +2,8 @@
 
 ArchiveBench separates an encoder included in FFmpeg from an encoder that works on your computer with the requested settings. Hardware discovery helps choose a comparison; it does not choose picture quality from a GPU model name.
 
+The short compatibility probe cannot certify a camera file's color information. When the source explicitly declares Rec.709 primaries, transfer and matrix, ArchiveBench also writes those fields into AVC and HEVC headers using FFmpeg's [metadata bitstream filters](https://ffmpeg.org/ffmpeg-bitstream-filters.html). This covers files where only the container carries the declaration. Output checks still reject mismatches. Camera log profiles can be identified separately in manufacturer metadata even when the standard tags say Rec.709. Check that the editor interprets the profile and range correctly before grading. A sample encode or a high VMAF score cannot verify that workflow.
+
 ```powershell
 archivebench doctor
 archivebench doctor --config local-config.json

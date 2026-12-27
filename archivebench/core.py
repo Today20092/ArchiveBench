@@ -146,10 +146,14 @@ def inspect_source(path: Path, start: float, seconds: float, ffprobe: str) -> di
         )
     if video.get("field_order", "unknown") not in ("progressive", "unknown"):
         raise ValueError("Interlaced footage is unsupported")
-    fps = Fraction(video["avg_frame_rate"])
-    if fps <= 0 or fps != Fraction(video.get("r_frame_rate", "0/1")):
+    try:
+        fps = Fraction(video.get("avg_frame_rate", "0/1"))
+        nominal = Fraction(video.get("r_frame_rate", "0/1"))
+    except ValueError, ZeroDivisionError, TypeError:
+        raise ValueError("Variable/unknown frame rate is unsupported; keep the original") from None
+    if fps <= 0 or fps != nominal:
         raise ValueError(
-            f"Variable/unknown frame rate (average {video['avg_frame_rate']}, nominal "
+            f"Variable/unknown frame rate (average {video.get('avg_frame_rate')}, nominal "
             f"{video.get('r_frame_rate')}; typical of phone and screen recordings) is "
             "unsupported; keep the original, or conform it to a constant rate first"
         )
@@ -195,7 +199,7 @@ def inspect_source(path: Path, start: float, seconds: float, ffprobe: str) -> di
     return video
 
 
-def color_args(video: dict[str, Any]) -> list[str]:
+def color_args(video: dict[str, Any], codec: str | None = None) -> list[str]:
     args: list[str] = []
     for key, flag in [
         ("color_range", "-color_range"),
@@ -205,6 +209,17 @@ def color_args(video: dict[str, Any]) -> list[str]:
     ]:
         if video.get(key) not in (None, "unknown", "unspecified"):
             args.extend([flag, video[key]])
+    # If only the container signals Rec.709, decoded frames can lack primaries
+    # and transfer. Carry the explicit declaration into the coded video too.
+    if codec in ("h264", "hevc") and all(
+        video.get(key) == "bt709" for key in ("color_primaries", "color_transfer", "color_space")
+    ):
+        args.extend(
+            [
+                "-bsf:v:0",
+                f"{codec}_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
+            ]
+        )
     return args
 
 
@@ -289,7 +304,7 @@ def sample_reference(
                     "0",
                     "-pix_fmt",
                     pix_fmt,
-                    *color_args(video),
+                    *color_args(video, "h264"),
                     str(temporary),
                 ],
                 timeout,
@@ -354,7 +369,7 @@ def encode_args(
         ),
         "-g",
         str(max(1, round(float(Fraction(video["fps"])) * 8))),
-        *color_args(video),
+        *color_args(video, SPECS[encoder][0]),
         "-f",
         "matroska",
         str(output),
