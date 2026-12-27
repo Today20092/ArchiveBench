@@ -25,6 +25,7 @@ from .archive import (
     restore_boxes,
     safe,
 )
+from . import timing
 from .camera_boxes import describe as camera_boxes
 from .core import (
     crop,
@@ -542,6 +543,8 @@ def summarize(plan: dict[str, Any]) -> dict[str, Any]:
             "basis": "historical preset measurements; excludes retained streams, verification "
             "and untested footage",
         }
+    if "timing" in plan:
+        summary["timing"] = plan["timing"]
     if "suitability" in plan:
         summary["acceptance_required"] = plan["suitability"]["status"] == "acceptance-required"
     return summary
@@ -574,6 +577,8 @@ def summary_text(summary: dict[str, Any]) -> str:
             f"Estimate ({e['files']} files): about {e['video_gb']} GB video, "
             f"{e['encode_hours']} h encoding; {e['basis']}"
         )
+    if "timing" in summary:
+        lines.append(timing.project_text(summary["timing"]))
     if "project" in summary:
         lines.append(project_text(summary["project"]))
     if summary.get("acceptance_required"):
@@ -623,7 +628,9 @@ def plan_report(job: dict[str, Any], plan: dict[str, Any], files: bool = False) 
         "settings": settings,
         **({"choices": job["choices"]} if "choices" in job else {}),
         "advisories": advisories,
-        **{k: v for k, v in plan.items() if k not in ("files", "summary", "alternatives")},
+        **{
+            k: v for k, v in plan.items() if k not in ("files", "summary", "alternatives", "timing")
+        },
     }
     if "alternatives" in plan:
         report["alternatives"] = [
@@ -695,6 +702,7 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
     if not source.is_dir() or source == output or source.is_relative_to(output):
         raise ValueError("Invalid job roots")
     rows = []
+    observed = timing.history()
     deleted = completed_deletions(job)
     used = set(deleted)
     everything = candidates(source)
@@ -789,6 +797,8 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
                     item.get("preset", job["preset"]).get("evidence", {}).get("estimates", {})
                 )
                 row["estimates"] = file_estimates(info, settings, evidence, row["source_bytes"])
+                facts = timing.context(video, settings, hardware, path, output)
+                row["timing"] = timing.predict(observed, facts, timing.clip_seconds(info))
             except (ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
                 row.update(
                     action="keep-original",
@@ -818,6 +828,7 @@ def _inspect_job(job, ffprobe, ffmpeg, alternatives, hardware) -> dict[str, Any]
         "files": rows,
         "hardware": hardware,
         "completed_deletions": list(deleted.values()),
+        "timing": timing.project(rows, output),
         **({"name_clashes": clashes} if clashes else {}),
         "preflight": {
             "maximum_frames_per_file": 1,

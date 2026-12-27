@@ -10,6 +10,7 @@ from pathlib import Path, PurePath
 from typing import Any
 from collections.abc import Callable
 
+from . import timing
 from .core import (
     crop,
     color_args,
@@ -592,6 +593,7 @@ def archive(
             manifest["last_run"] = "running"
             manifest["hardware"] = hardware
             save(manifest_path, manifest)
+            observed = timing.history()
             for file_number, path in enumerate(files, 1):
                 if stop_requested and stop_requested():
                     raise KeyboardInterrupt
@@ -680,6 +682,8 @@ def archive(
                 gaps = stream_gaps(info, settings)
                 if gaps:
                     raise ValueError("; ".join(gaps))
+                length = timing.clip_seconds(info)
+                facts = timing.context(video, settings, hardware, path, output_root)
                 output.parent.mkdir(parents=True, exist_ok=True)
 
                 def check_storage() -> None:
@@ -697,21 +701,24 @@ def archive(
                         output_root,
                     )
                     args = encode_command(ffmpeg, path, info, video, settings, temporary)
+                    log(timing.prediction_text(timing.predict(observed, facts, length)), flush=True)
                     log(f"Encoding: {path.name}", flush=True)
                     try:
                         from .progress import encode_progress
 
-                        encode_progress(
-                            args,
-                            float(info["format"]["duration"]),
-                            stop_requested,
-                            check_storage=check_storage,
-                            visible=bool(job and job.get("progress")),
-                            log=log,
-                        )
+                        with timing.measured("encode", facts, length, log, observed):
+                            encode_progress(
+                                args,
+                                float(info["format"]["duration"]),
+                                stop_requested,
+                                check_storage=check_storage,
+                                visible=bool(job and job.get("progress")),
+                                log=log,
+                            )
                         restore_boxes(path, temporary, settings)
                         log("Verifying complete output...", flush=True)
-                        verify_archive(temporary, path, settings, ffmpeg, ffprobe)
+                        with timing.measured("verification", facts, length, log, observed):
+                            verify_archive(temporary, path, settings, ffmpeg, ffprobe)
                     except (RuntimeError, ValueError) as error:
                         record.update(status="failed", error=str(error))
                         save(manifest_path, manifest)

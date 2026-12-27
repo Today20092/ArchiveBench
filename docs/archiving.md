@@ -106,6 +106,8 @@ Most Linux disks keep `Clip.mov` and `clip.mov` as two files. Each can be chosen
 
 ## Plan project space
 
+Archive jobs also [learn how long each step takes](timing.md) on your own computer.
+
 Run `archivebench --json job inspect project-job.json --files`. Use `summary.project` for the project and the per-file estimates to find gaps.
 
 - **Today.** The scan counts selected originals (including those to keep), unselected video and recognized assets under the source root. Examples include project files, audio, LUTs and sidecars. It skips proxies, archive folders and hidden items. It does not find every dependency or copy these files. Check scan errors and external assets separately.
@@ -119,7 +121,7 @@ Run `archivebench --json job inspect project-job.json --files`. Use `summary.pro
 - **Existing archives** keep their SHA-256 hashes. Resume, acceptance, cleanup and recovery check each file with the algorithm that its record names, and never change a recorded hash. Approvals and cleanup previews stay valid. One manifest can hold both.
 - **An unknown algorithm, or a missing or damaged hash,** stops the command before it changes a file. For an unknown algorithm, use the ArchiveBench version that made the archive, or a newer one.
 - **An older ArchiveBench** cannot check a BLAKE3 archive. It reports the files as changed, or the recovery inventory as unsupported, and deletes nothing. Your files are not damaged; update ArchiveBench. Do not import such an archive into the evidence index with the older version, because it cannot remember those hashes when you forget the client.
-- To check a file without ArchiveBench, run the `b3sum` tool from the [BLAKE3 project](https://github.com/BLAKE3-team/BLAKE3). Windows, macOS and Linux have no built-in BLAKE3 command.
+- To check a file without ArchiveBench, run the `b3sum` tool from the [BLAKE3 project](https://github.com/BLAKE3-team/BLAKE3). Windows, macOS and Linux have no built-in BLAKE3 command. For a handoff, `recovery export --sha256-list` also writes [SHA-256 lists](recovery-inventory.md#sha-256-lists) that built-in tools can check.
 
 ## Check a moved archive
 

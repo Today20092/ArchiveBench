@@ -10,6 +10,7 @@ import pytest
 
 from archivebench.archive import cleanup
 from archivebench.jobs import discover_job, run_job
+from archivebench.problems import add_report
 from archivebench.recovery import export_inventory, recheck
 
 KEPT, PAIR = "Day 1/Kept.mkv", ["Clip.mkv", "clip.mkv"]
@@ -101,3 +102,11 @@ def test_job_commands_refuse_a_moved_archive_and_change_nothing(moved, monkeypat
         run_job(archive / "archive-job.json", True, accept_uncertain_suitability=True)
     assert before == {name: (archive / name).read_bytes() for name in names(archive)}
     assert sorted(os.listdir(tmp_path)) == ["Archived", "Bundle"]
+
+
+def test_a_problem_can_be_reported_in_an_archive_from_another_system(moved):
+    _, archive, _ = moved
+    clip = PAIR[0] + ".archive.mkv"
+    report = add_report(archive, clip, time=0, reason="banding")
+    # A disk that ignores letter case holds only one file of the pair.
+    assert report["clip"] == clip and report["copy_at_report"] != "missing"

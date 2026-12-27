@@ -205,6 +205,20 @@ def run_a(tmp_path):
     return folder
 
 
+def in_index_forget_list():
+    """Turn a current index into a version 4 one, which held the forget list itself."""
+    listed = evidence.forgotten_path()
+    salts = json.loads(listed.read_text(encoding="utf-8"))["salts"]
+    with closing(sqlite3.connect(evidence.index_path())) as db, db:
+        db.execute("CREATE TABLE forgotten (digest TEXT PRIMARY KEY, what TEXT) WITHOUT ROWID")
+        [salt] = db.execute("SELECT salt FROM secret").fetchone()
+        db.executemany("INSERT INTO forgotten VALUES (?, ?)", salts[salt.hex()].items())
+        db.execute("DROP TABLE correction")
+        db.execute("ALTER TABLE secret DROP COLUMN listed")
+        db.execute("PRAGMA user_version = 4")
+    listed.unlink()
+
+
 def forget(scope):
     return evidence.forget(scope, evidence.forget(scope)["preview_id"])
 
@@ -307,7 +321,14 @@ def test_import_is_idempotent_for_duplicates_moves_and_upgrades(tmp_path, run_a)
     assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["unchanged"]
     listed = evidence.list_documents(CLIENT_A)["documents"]
     assert [row["observations"] for row in listed] == [3, 4]
-    assert set(listed[0]) == {"document", "kind", "status", "imported_at", "observations"}
+    assert set(listed[0]) == {
+        "document",
+        "kind",
+        "status",
+        "imported_at",
+        "observations",
+        "corrections",
+    }
     [scope] = evidence.list_scopes()["scopes"]
     assert scope == {"scope": CLIENT_A, "benchmarks": 2, "archive_jobs": 0}
 
@@ -520,9 +541,9 @@ def test_reset_returns_the_same_facts(run_a):
 def test_another_schema_version_is_reported_and_rebuilt(run_a, version, state):
     evidence.import_evidence(CLIENT_A, [run_a])
     forget(CLIENT_A)
-    with sqlite3.connect(evidence.index_path()) as db:
+    in_index_forget_list()
+    with closing(sqlite3.connect(evidence.index_path())) as db, db:
         db.execute(f"PRAGMA user_version = {version}")
-    db.close()
     before = evidence.index_path().read_bytes()
     with pytest.raises(evidence.DetailedError) as error:
         evidence.import_evidence(CLIENT_B, [run_a])
@@ -545,7 +566,7 @@ def test_a_damaged_index_is_reported_and_rebuilt(run_a):
             command()
         assert error.value.details["cause"] == "index_damaged"
     plan = evidence.rebuild()
-    assert (plan["state"], plan["forget_list"]) == ("damaged", "unreadable")
+    assert (plan["state"], plan["forget_list"]) == ("damaged", "missing")
     assert path.read_bytes()[100:104] == b"\xff" * 4
     evidence.rebuild(plan["preview_id"])
     assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["imported"]
@@ -972,9 +993,9 @@ def test_a_screen_has_an_identity_apart_from_full_trials(tmp_path):
 def test_another_fingerprint_version_never_passes_as_a_kept_forget_list(tmp_path, run_a):
     evidence.import_evidence(CLIENT_A, [run_a])
     forget(CLIENT_A)
-    with sqlite3.connect(evidence.index_path()) as db:
-        db.execute(f"PRAGMA user_version = {evidence.SCHEMA_VERSION - 1}")
-    db.close()
+    in_index_forget_list()
+    with closing(sqlite3.connect(evidence.index_path())) as db, db:
+        db.execute("PRAGMA user_version = 3")
     with pytest.raises(evidence.DetailedError) as error:
         evidence.import_evidence(CLIENT_B, [run_a])
     assert error.value.details["cause"] == "index_older"
@@ -1284,3 +1305,395 @@ def test_a_forgotten_archived_file_stays_forgotten_with_any_algorithm(tmp_path, 
     assert blocked(tmp_path / "later", {"x": value})
     assert blocked(tmp_path / "later", {"x": sha("footage")})
     assert not blocked(tmp_path / "later", {"x": name + sha("other footage")})
+
+
+# --- The Rec.709 policy, the forget list in its own file, and corrections (issue #70).
+
+
+@pytest.mark.parametrize(
+    "recorded, stored",
+    [("native-samples-v3", "native-samples-v3"), (None, None), (PRIVATE, "other")],
+)
+def test_each_run_keeps_its_rec709_policy_or_says_unknown(tmp_path, recorded, stored):
+    record = run_record([trial("a", 1.5)])
+    if recorded:
+        record["rec709_policy"] = recorded
+    evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "run", record)])
+    facts = only_document(CLIENT_A)["facts"]
+    assert facts["rec709_policy"] == stored
+    assert ("rec709 policy" in facts["unknown"]) == (stored is None)
+    # A document that an older version imported has no such fact.
+    with closing(sqlite3.connect(evidence.index_path())) as db, db:
+        db.execute("UPDATE document SET facts = '{}'")
+    assert only_document(CLIENT_A)["facts"]["rec709_policy"] is None
+
+
+@pytest.mark.parametrize("lose", ["delete", "rebuild"])
+def test_the_forget_list_outlives_the_index(run_a, lose):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    forget(CLIENT_A)
+    if lose == "delete":
+        evidence.index_path().unlink()
+    else:
+        evidence.rebuild(evidence.rebuild()["preview_id"])
+    with pytest.raises(ValueError, match="asked ArchiveBench to forget"):
+        evidence.import_evidence(CLIENT_A, [run_a])
+    with pytest.raises(ValueError, match="forgotten with another scope"):
+        evidence.import_evidence(CLIENT_B, [run_a])
+    assert results(evidence.import_evidence(CLIENT_A, [run_a], readd=True)) == ["imported"]
+    evidence.index_path().unlink()
+    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["imported"]
+
+
+def test_an_existing_index_moves_its_forget_list_without_losing_it(tmp_path, run_a):
+    other = write_run(tmp_path / "other", run_record([trial("o", 6.5)], footage="card two"))
+    evidence.import_evidence(CLIENT_A, [run_a])
+    evidence.import_evidence(CLIENT_B, [other])
+    forget(CLIENT_A)
+    kept = exported(CLIENT_B)
+    in_index_forget_list()
+    assert exported(CLIENT_B) == kept
+    with closing(sqlite3.connect(evidence.index_path())) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (evidence.SCHEMA_VERSION,)
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'forgotten'").fetchone()
+    evidence.index_path().unlink()
+    with pytest.raises(ValueError, match="asked ArchiveBench to forget"):
+        evidence.import_evidence(CLIENT_A, [run_a])
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_a_rebuild_of_an_older_layout_moves_or_reports_the_forget_list(run_a, damaged):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    forget(CLIENT_A)
+    in_index_forget_list()
+    path = evidence.index_path()
+    if damaged:
+        content = path.read_bytes()
+        path.write_bytes(content[:100] + b"\xff" * (len(content) - 100))
+    plan = evidence.rebuild()
+    assert plan["forget_list"] == ("unreadable" if damaged else "kept")
+    evidence.rebuild(plan["preview_id"])
+    path.unlink()
+    if damaged:
+        assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["imported"]
+    else:
+        with pytest.raises(ValueError, match="asked ArchiveBench to forget"):
+            evidence.import_evidence(CLIENT_A, [run_a])
+
+
+@pytest.mark.parametrize("step", ["fsync", "replace"])
+@pytest.mark.parametrize("command", ["forget", "migrate"])
+def test_an_interrupted_write_of_the_forget_list_loses_nothing(
+    tmp_path, private_folder, run_a, monkeypatch, step, command
+):
+    other = write_run(tmp_path / "other", run_record([trial("o", 6.5)], footage="card two"))
+    evidence.import_evidence(CLIENT_A, [run_a])
+    evidence.import_evidence(CLIENT_B, [other])
+    forget(CLIENT_A)
+    if command == "migrate":
+        in_index_forget_list()
+        interrupted = evidence.list_scopes
+    else:
+        preview = evidence.forget(CLIENT_B)["preview_id"]
+        interrupted = partial(evidence.forget, CLIENT_B, preview)
+
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(evidence.os, step, stop)
+    with pytest.raises(KeyboardInterrupt):
+        interrupted()
+    monkeypatch.undo()
+    monkeypatch.setenv("ARCHIVEBENCH_PROFILE_PATH", str(private_folder / "eye-profile.json"))
+    assert not list(private_folder.glob("*.new"))
+    # Nothing was removed, and the next command completes.
+    assert [row["scope"] for row in evidence.list_scopes()["scopes"]] == [CLIENT_B]
+    with pytest.raises(ValueError, match="asked ArchiveBench to forget"):
+        evidence.import_evidence(CLIENT_A, [run_a])
+
+
+def test_a_forget_that_stops_before_the_index_changes_refuses_too_much(run_a, monkeypatch):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    preview = evidence.forget(CLIENT_A)["preview_id"]
+    write = evidence._write_forgotten
+
+    def stop_after(salts):
+        write(salts)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(evidence, "_write_forgotten", stop_after)
+    with pytest.raises(KeyboardInterrupt):
+        evidence.forget(CLIENT_A, preview)
+    monkeypatch.setattr(evidence, "_write_forgotten", write)
+    with pytest.raises(ValueError, match="asked ArchiveBench to forget"):
+        evidence.import_evidence(CLIENT_A, [run_a])
+    assert forget(CLIENT_A)["executed"]
+    assert evidence.list_scopes()["scopes"] == []
+
+
+@pytest.mark.parametrize("content", ["someone's notes", '{"type": "other"}', ""])
+def test_an_unreadable_forget_list_stops_every_import_and_stays(run_a, content):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    listed = evidence.forgotten_path()
+    listed.write_text(content, encoding="utf-8")
+    preview = evidence.forget(CLIENT_A)["preview_id"]
+    for command in (
+        lambda: evidence.import_evidence(CLIENT_A, [run_a]),
+        lambda: evidence.forget(CLIENT_A, preview),
+    ):
+        with pytest.raises(evidence.DetailedError) as error:
+            command()
+        assert error.value.details["cause"] == "forget_list_unreadable"
+    assert listed.read_text(encoding="utf-8") == content
+    assert exported(CLIENT_A)
+
+
+def test_a_correction_points_at_the_original_and_can_be_retracted(run_a):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    before = only_document(CLIENT_A)
+    key = before["document"]
+    sources = {p: p.read_bytes() for p in run_a.iterdir()}
+    field, reference = "facts.settings.quality", "trials/1"
+    first = evidence.correct(CLIENT_A, key, field, 22, reference)
+    assert first["result"] == "corrected"
+    assert evidence.correct(CLIENT_A, key, field, 22, reference)["result"] == "unchanged"
+    second = evidence.correct(CLIENT_A, key, field, None, reference)
+    evidence.correct(CLIENT_A, key, "facts.values.vmaf", 90, reference)
+    evidence.correct(CLIENT_A, key, "status", "failed", reference)
+    evidence.correct(CLIENT_A, key, "facts.purpose", "client")
+    after = only_document(CLIENT_A)
+    corrections = after.pop("corrections")
+    before.pop("corrections")
+    # The recorded facts and the source files are as they were.
+    assert after == before and {p: p.read_bytes() for p in run_a.iterdir()} == sources
+    assert [(row["reference"], row["field"], row["value"]) for row in corrections] == [
+        (reference, field, 22),
+        (reference, field, None),
+        (reference, "facts.values.vmaf", 90),
+        (reference, "status", "failed"),
+        (None, "facts.purpose", "client"),
+    ]
+    # A later value replaces the earlier one, which stays on record.
+    assert [bool(row["retracted_at"]) for row in corrections] == [True, False, False, False, False]
+    assert evidence.retract(CLIENT_A, key, second["id"])["result"] == "retracted"
+    assert evidence.retract(CLIENT_A, key, second["id"])["result"] == "unchanged"
+    assert only_document(CLIENT_A)["corrections"][1]["retracted_at"]
+    assert exported(CLIENT_A)[0]["corrections"] == only_document(CLIENT_A)["corrections"]
+
+
+@pytest.mark.parametrize(
+    "field, value, reference",
+    [
+        ("facts.settings.quality", PRIVATE, "trials/1"),
+        ("facts.settings.quality", "other", "trials/1"),
+        ("facts.settings.quality", float("nan"), "trials/1"),
+        ("facts.settings.quality", "libx265", "trials/1"),
+        ("facts.settings.encoder", 3, "trials/1"),
+        ("facts.encoded_sha256", "libx265", "trials/1"),
+        ("facts.settings", 1, "trials/1"),
+        ("facts.values.ssim", 1, "trials/1"),
+        ("facts.nothing", 1, "trials/1"),
+        ("source", "libx265", "trials/1"),
+        ("facts.purpose", "client", "trials/9"),
+    ],
+)
+def test_a_correction_stores_only_numbers_and_known_words(run_a, field, value, reference):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    key = only_document(CLIENT_A)["document"]
+    with pytest.raises(ValueError):
+        evidence.correct(CLIENT_A, key, field, value, reference)
+    assert only_document(CLIENT_A)["corrections"] == []
+
+
+def test_corrections_stay_with_their_scope_and_document(tmp_path, run_a):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    evidence.import_evidence(CLIENT_B, [run_a])
+    a, b = only_document(CLIENT_A)["document"], only_document(CLIENT_B)["document"]
+    made = evidence.correct(CLIENT_A, a, "facts.purpose", "client")
+    assert only_document(CLIENT_B)["corrections"] == []
+    with pytest.raises(ValueError, match="No correction"):
+        evidence.retract(CLIENT_B, b, made["id"])
+    # A rebuild keeps them, and they return with the import of their document.
+    plan = evidence.rebuild()
+    assert plan["corrections_kept"] == 1
+    evidence.rebuild(plan["preview_id"])
+    assert CLIENT_A.encode() not in evidence.index_path().read_bytes()
+    evidence.import_evidence(CLIENT_A, [run_a])
+    assert [row["value"] for row in only_document(CLIENT_A)["corrections"]] == ["client"]
+
+
+@pytest.mark.parametrize("rebuilt_first", [False, True])
+def test_forgetting_removes_corrections_and_readd_does_not_bring_them_back(run_a, rebuilt_first):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    key = only_document(CLIENT_A)["document"]
+    preview = evidence.forget(CLIENT_A)["preview_id"]
+    evidence.correct(CLIENT_A, key, "facts.purpose", "client")
+    with pytest.raises(ValueError, match="changed since"):
+        evidence.forget(CLIENT_A, preview)
+    if rebuilt_first:
+        evidence.rebuild(evidence.rebuild()["preview_id"])
+    assert forget(CLIENT_A)["corrections"] == 1
+    with closing(sqlite3.connect(evidence.index_path())) as db:
+        assert db.execute("SELECT COUNT(*) FROM correction").fetchone() == (0,)
+    with pytest.raises(ValueError, match="No document|Nothing is indexed"):
+        evidence.correct(CLIENT_A, key, "facts.purpose", "client")
+    with pytest.raises(ValueError, match="asked ArchiveBench to forget"):
+        evidence.import_evidence(CLIENT_A, [run_a])
+    evidence.import_evidence(CLIENT_A, [run_a], readd=True)
+    assert only_document(CLIENT_A)["corrections"] == []
+
+
+def test_correct_and_retract_commands(run_a, monkeypatch, capsys):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    key = only_document(CLIENT_A)["document"]
+    target = ("--scope", CLIENT_A, key)
+    change = ("facts.settings.quality", "22", "--reference", "trials/1")
+    made = cli_json(monkeypatch, capsys, "correct", *target, *change)
+    assert made["value"] == 22
+    unknown = cli_json(monkeypatch, capsys, "correct", *target, "facts.purpose", "unknown")
+    assert unknown["value"] is None
+    removed = cli_json(monkeypatch, capsys, "retract", *target, made["id"])
+    assert removed["result"] == "retracted"
+
+
+# --- Second review of PR #127.
+
+
+def test_a_readd_that_cannot_commit_keeps_the_client_forgotten(run_a, monkeypatch):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    forget(CLIENT_A)
+    listed = evidence.forgotten_path().read_bytes()
+    monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, timeout=0))
+    with closing(sqlite3.connect(evidence.index_path(), isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM scope").fetchall()
+        with pytest.raises(OSError):
+            evidence.import_evidence(CLIENT_A, [run_a], readd=True)
+    assert evidence.forgotten_path().read_bytes() == listed
+    with pytest.raises(ValueError, match="asked ArchiveBench to forget"):
+        evidence.import_evidence(CLIENT_A, [run_a])
+
+
+def test_a_readd_shortens_the_list_only_while_the_index_is_locked(run_a, monkeypatch):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    forget(CLIENT_A)
+    write, seen = evidence._write_forgotten, []
+
+    def while_writing(salts):
+        with closing(sqlite3.connect(evidence.index_path(), timeout=0)) as other:
+            # The import is committed, and no other process can forget until the list is written.
+            with pytest.raises(sqlite3.OperationalError):
+                other.execute("SELECT * FROM scope").fetchall()
+        seen.append(True)
+        write(salts)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(evidence, "_write_forgotten", while_writing)
+    with pytest.raises(KeyboardInterrupt):
+        evidence.import_evidence(CLIENT_A, [run_a], readd=True)
+    assert seen and exported(CLIENT_A)
+
+
+def test_an_index_rebuilt_by_an_older_version_is_upgraded(run_a):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    key = only_document(CLIENT_A)["document"]
+    evidence.correct(CLIENT_A, key, "facts.purpose", "client")
+    forget_me = write_run(run_a.parent / "gone", run_record([trial("g", 8.5)], footage="gone"))
+    evidence.import_evidence(CLIENT_B, [forget_me])
+    forget(CLIENT_B)
+    # An older rebuild leaves the table it does not know, under a new salt.
+    with closing(sqlite3.connect(evidence.index_path())) as db, db:
+        db.execute("CREATE TABLE forgotten (digest TEXT PRIMARY KEY, what TEXT) WITHOUT ROWID")
+        db.execute("ALTER TABLE secret DROP COLUMN listed")
+        db.execute("UPDATE secret SET salt = ?", (b"n" * 32,))
+        db.execute("PRAGMA user_version = 4")
+    assert forget(CLIENT_A)["corrections"] == 0
+    with closing(sqlite3.connect(evidence.index_path())) as db:
+        assert db.execute("SELECT COUNT(*) FROM correction").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("index", ["kept", "deleted then used", "upgraded"])
+def test_a_missing_forget_list_is_not_an_empty_one(run_a, index):
+    other = write_run(run_a.parent / "other", run_record([trial("o", 6.5)], footage="card two"))
+    evidence.import_evidence(CLIENT_A, [run_a])
+    evidence.import_evidence(CLIENT_B, [other])
+    forget(CLIENT_A)
+    if index == "upgraded":
+        in_index_forget_list()
+        evidence.list_scopes()
+    elif index == "deleted then used":
+        evidence.index_path().unlink()
+        evidence.import_evidence(CLIENT_B, [other])
+    evidence.forgotten_path().unlink()
+    preview = evidence.forget(CLIENT_B)["preview_id"]
+    for command in (
+        lambda: evidence.import_evidence(CLIENT_A, [run_a]),
+        lambda: evidence.forget(CLIENT_B, preview),
+    ):
+        with pytest.raises(evidence.DetailedError) as error:
+            command()
+        assert error.value.details["cause"] == "forget_list_missing"
+    plan = evidence.rebuild()
+    assert plan["forget_list"] == "missing"
+    # The approved rebuild is how to go on without it.
+    evidence.rebuild(plan["preview_id"])
+    assert results(evidence.import_evidence(CLIENT_A, [run_a])) == ["imported"]
+
+
+def test_list_counts_corrections_and_each_repeats_the_original(run_a):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    key = only_document(CLIENT_A)["document"]
+    made = evidence.correct(CLIENT_A, key, "facts.settings.quality", 22, "trials/1")
+    evidence.correct(CLIENT_A, key, "facts.purpose", "client")
+    [listed] = evidence.list_documents(CLIENT_A)["documents"]
+    assert listed["corrections"] == 2
+    evidence.retract(CLIENT_A, key, made["id"])
+    assert evidence.list_documents(CLIENT_A)["documents"][0]["corrections"] == 1
+    assert [row["original"] for row in exported(CLIENT_A)[0]["corrections"]] == [24, None]
+    assert made["original"] == 24
+
+
+@pytest.mark.parametrize(
+    "field, wrong, right, reference",
+    [
+        ("facts.rec709_policy", "libx265", "native-samples-v3", None),
+        ("facts.rec709_policy", 13055551234, None, None),
+        ("facts.purpose", "libx265", "client", None),
+        ("facts.purpose", 3, "client", None),
+        ("facts.logical_cpus", "client", 8, None),
+        ("facts.settings.effort", "client", "balanced", "trials/1"),
+        ("facts.settings.quality", True, 22, "trials/1"),
+        ("facts.run_identity", 3, None, None),
+    ],
+)
+def test_an_unknown_fact_takes_only_its_own_kind(tmp_path, field, wrong, right, reference):
+    record = run_record([trial("a", 1.5)])
+    del record["environment"]["logical_cpus"], record["trials"][0]["effort"], record["identity"]
+    del record["trials"][0]["quality"]
+    record["config"]["efforts"] = ["fast", "quality"]
+    evidence.import_evidence(CLIENT_A, [write_run(tmp_path / "run", record)])
+    key = only_document(CLIENT_A)["document"]
+    with pytest.raises(ValueError):
+        evidence.correct(CLIENT_A, key, field, wrong, reference)
+    assert evidence.correct(CLIENT_A, key, field, right, reference)["original"] is None
+
+
+def test_a_number_too_large_to_hold_is_an_ordinary_error(run_a, monkeypatch, capsys):
+    evidence.import_evidence(CLIENT_A, [run_a])
+    key = only_document(CLIENT_A)["document"]
+    huge = "9" * 400
+    with pytest.raises(SystemExit):
+        cli_json(
+            monkeypatch,
+            capsys,
+            "correct",
+            "--scope",
+            CLIENT_A,
+            key,
+            "facts.values.vmaf",
+            huge,
+            "--reference",
+            "trials/1",
+        )
+    error = json.loads(capsys.readouterr().err.splitlines()[-1])
+    assert error["reason"] == "invalid_input"

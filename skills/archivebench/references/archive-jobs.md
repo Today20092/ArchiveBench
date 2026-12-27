@@ -14,6 +14,20 @@ archivebench recovery history BUNDLE_PARENT --search Shoot
 
 History shows export snapshots. Read check results even on exit 1. Check `complete` and `originals_needed`. Report missing, changed, duplicate and unarchived items and unknown selection. `found_as` names a matching file whose letter case or accents changed in the copy. If a job plan has `summary.name_clashes`, tell the user before encoding: those files cannot both be copied to Windows or another disk that ignores letter case. Keep originals for every gap even when `ok` is true. Restore companions separately. Use `relink.txt` on a project copy only. Reopen and verify paths, edits, sync, channels, color, timecode and metadata. The bundle grants no editor acceptance, replacement consent or deletion approval.
 
+## Read-only checks
+
+Run only the ones that answer the user's question. Add `--json`. None of them changes a file, a plan or an approval.
+
+- `copies FOLDER [--records FOLDER]`: identical files and recorded compressed copies. Run it before compressing footage that may already hold copies.
+- `selections FOLDER --edit EDIT.otio`: which files an edit uses. Never read "unused in this edit" as low value.
+- `reframe SOURCE --delivery WxH --compare SIZE`: room left to crop. Run it before suggesting fewer pixels for footage that may be reframed. It says nothing about quality.
+- `contents PROJECT --preset P --destination DIR --fit-reserve-bytes BYTES`: one option per group that fits, or the shortfall.
+- `ownership ASSUMPTIONS.json`: costs from the user's own assumptions. Do not invent prices.
+- `defects SOURCE ENCODE --start S --seconds D`: what the source already had and what the encode added.
+- `look SOURCE ENCODE [--lut FILE]`: difference under one LUT and fixed stress steps. Answer its `questions` from the user, never from a camera tag.
+
+After archiving, record what the user saw with `problem add`. It grants no acceptance or deletion. `job inspect` reports `summary.timing`; report `unknown` as unknown. Add `--sha256-list` to `recovery export` when another tool must check the copy. `evidence forget` removes one client from the private history and `evidence correct` records a correction; use them only when the user asks.
+
 ## Job execution
 
 For human-driven archival, launch `archivebench ui` (or `archivebench-ui`) with optional folder/file arguments, `--preset-directory`, and `--view archive|cleanup`. Review preflight before running. Stop waits for the active file to finish; completed records remain and interrupted clips restart. Use the noninteractive CLI below for agent automation. Cleanup remains separate. Do not infer Explorer compatibility from a direct launch test.
