@@ -1,11 +1,13 @@
 // Browser check for choosing what becomes smaller in a finished project. ui-check.mjs runs it.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // `cli(args)` runs `archivebench` and returns its text; `shot(name)` saves a picture when asked to.
 export async function checkProject(page, { scratch, presetPath, cli, shot, expectRefusal }) {
+  // The server reports full paths, but a Windows temp folder can have a short name (RUNNER~1).
+  scratch = realpathSync.native(scratch);
   const project = join(scratch, 'Harbor Wedding');
   for (const folder of ['DCIM', 'Exports']) mkdirSync(join(project, folder), { recursive: true });
   const clips = ['DCIM/C0001.mov', 'DCIM/C0002.mov', 'Exports/Film_final.mov', 'holiday.mkv'];
