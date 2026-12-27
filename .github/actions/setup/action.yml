@@ -8,7 +8,8 @@ runs:
       shell: pwsh
     - run: uv sync --locked --python 3.15
       shell: pwsh
-    - name: Install verified full FFmpeg build
+    - name: Install verified full FFmpeg build (Windows)
+      if: runner.os == 'Windows'
       shell: pwsh
       run: |
         $ffmpegArchive = Join-Path $env:RUNNER_TEMP 'ffmpeg.7z'
@@ -21,6 +22,18 @@ runs:
         $ffmpegBin = Get-ChildItem -LiteralPath $ffmpegRoot -Filter ffmpeg.exe -Recurse | Select-Object -First 1 -ExpandProperty DirectoryName
         if (-not $ffmpegBin) { throw 'FFmpeg executable missing' }
         $ffmpegBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+    # BtbN keeps each month's last build for two years, so pin month-end builds only (this one: August 2028).
+    - name: Install verified full FFmpeg build (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        archive="$RUNNER_TEMP/ffmpeg.tar.xz"
+        root="$RUNNER_TEMP/archivebench-ffmpeg"
+        curl -fsSL --retry 3 -o "$archive" 'https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-08-31-13-27/ffmpeg-n8.1.2-50-g1a748fe2cd-linux64-gpl-8.1.tar.xz'
+        echo "c733b4b2951e5957e15505f788b2c65a7a41b6da4b289e295852cc38079b4d2b  $archive" | sha256sum --check --strict
+        mkdir "$root"
+        tar -xJf "$archive" -C "$root" --strip-components=1
+        echo "$root/bin" >> "$GITHUB_PATH"
     - name: Check required FFmpeg capabilities
       shell: pwsh
       run: |
