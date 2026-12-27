@@ -106,8 +106,8 @@ Run `archivebench --json job inspect project-job.json --files`. Use `summary.pro
 
 `archive-manifest.json` keeps a hash of each original and each archived file. New hashes use BLAKE3 and are written as `blake3:` followed by 64 hex digits. A hash without a name is SHA-256, from an archive made before BLAKE3.
 
-- **Existing archives** keep their SHA-256 hashes. Resume, acceptance, cleanup and recovery check each file with the algorithm that its record names, and never rewrite a finished record. Approvals and cleanup previews stay valid. One manifest can hold both.
-- **An unknown algorithm** stops the command before it changes a file. Use the ArchiveBench version that made the archive, or a newer one.
+- **Existing archives** keep their SHA-256 hashes. Resume, acceptance, cleanup and recovery check each file with the algorithm that its record names, and never change a recorded hash. Approvals and cleanup previews stay valid. One manifest can hold both.
+- **An unknown algorithm, or a missing or damaged hash,** stops the command before it changes a file. For an unknown algorithm, use the ArchiveBench version that made the archive, or a newer one.
 - **An older ArchiveBench** cannot check a BLAKE3 archive. It reports the files as changed, or the recovery inventory as unsupported, and deletes nothing. Your files are not damaged; update ArchiveBench. Do not import such an archive into the evidence index with the older version, because it cannot remember those hashes when you forget the client.
 - To check a file without ArchiveBench, run the `b3sum` tool from the [BLAKE3 project](https://github.com/BLAKE3-team/BLAKE3). Windows, macOS and Linux have no built-in BLAKE3 command.
 

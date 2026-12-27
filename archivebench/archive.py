@@ -26,7 +26,7 @@ from .encoders import EFFORTS, SPECS, options
 from .camera_boxes import describe as camera_boxes, restore as restore_camera_boxes
 from .mux import camera_data, validate_mux, suffix, mux_args, stream_gaps, timecode
 from .formats import output_video, retention, validate_formats
-from .hashes import check_algorithm, file_hash, matches
+from .hashes import check_hash, file_hash, matches
 from .job_summary import refresh_summary
 from .locks import locked
 from .hardware_limits import check_capability, require_capability
@@ -52,10 +52,12 @@ def read_manifest(output_root: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     manifest = json.loads(path.read_text(encoding="utf-8"))
-    # Refuse an unknown algorithm here, before a caller changes anything.
+    # Refuse a hash that cannot be checked here, before a caller changes anything.
     for record in manifest.get("records", []):
-        check_algorithm(record.get("source_hash"))
-        check_algorithm(record.get("output_hash"))
+        check_hash(record.get("source_hash"))
+        # Unfinished and discarded files have an empty output hash.
+        if record.get("output_hash") or record.get("status") in ("verified", "original_deleted"):
+            check_hash(record.get("output_hash"))
     return manifest
 
 
@@ -748,7 +750,9 @@ def cleanup(
     path = safe(output_root / MANIFEST, output_root)
 
     def current() -> dict[str, Any]:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest = read_manifest(output_root)
+        if manifest is None:
+            raise ValueError(f"No archive manifest in {output_root}")
         gaps: list[str] = []
         if "job" in manifest:
             from .acceptance import inspect_acceptance

@@ -11,7 +11,7 @@ import pytest
 
 from archivebench import budget, hashes
 from archivebench.acceptance import inspect_acceptance, record_acceptance
-from archivebench.archive import archive, cleanup
+from archivebench.archive import archive, cleanup, read_manifest
 from archivebench.core import fingerprint, save
 from archivebench.jobs import completed_deletions
 
@@ -53,7 +53,6 @@ def test_each_hash_is_checked_with_its_own_algorithm(tmp_path):
     # Without its name, a BLAKE3 hash is a wrong SHA-256 hash.
     assert not hashes.matches(path, new.removeprefix("blake3:"))
     assert not hashes.matches(path, f"blake3:{old}")
-    assert not hashes.matches(path, "") and not hashes.matches(path, json.loads("null"))
     content[-1] ^= 1
     path.write_bytes(content)
     assert not hashes.matches(path, new) and not hashes.matches(path, old)
@@ -114,19 +113,62 @@ def test_an_unfinished_old_file_keeps_its_source_hash(tmp_path):
     assert len(cleanup(output, False, False)["files"]) == 2
 
 
-def test_an_unknown_algorithm_is_refused_before_anything_changes(tmp_path):
+MISSING = object()
+
+
+BAD_HASHES = [
+    ("output_hash", "verified", "xxh3:" + "0" * 64, "Unknown hash algorithm 'xxh3'"),
+    ("source_hash", "pending", "xxh3:" + "0" * 64, "Unknown hash algorithm 'xxh3'"),
+    ("output_hash", "failed", "xxh3:" + "0" * 64, "Unknown hash algorithm 'xxh3'"),
+    ("source_hash", "pending", MISSING, "Missing or invalid hash"),
+    ("source_hash", "keep_original", None, "Missing or invalid hash"),
+    ("source_hash", "verified", "", "Missing or invalid hash"),
+    ("output_hash", "verified", MISSING, "Missing or invalid hash"),
+    ("output_hash", "original_deleted", "", "Missing or invalid hash"),
+    ("output_hash", "verified", "blake3:bad", "Missing or invalid hash"),
+    ("output_hash", "verified", "A" * 64, "Missing or invalid hash"),
+]
+
+
+def test_a_bad_hash_is_refused_before_anything_changes(tmp_path):
     source, output, settings = make_archive(tmp_path)
     archive(source, output, settings, True)
-    edit(output, lambda records: records[1].update(output_hash="xxh3:" + "0" * 64))
-    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
-    for command in (
-        lambda: archive(source, output, settings, True),
-        lambda: cleanup(output, False, False),
-        lambda: cleanup(output, True, True),
-    ):
-        with pytest.raises(ValueError, match="Unknown hash algorithm 'xxh3'"):
-            command()
-        assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+
+    # The first file is new again, so a resume that only checks as it goes would encode it.
+    [first, good] = edit(output, lambda records: None)["records"]
+    Path(first["output"]).unlink()
+    for field, status, value, message in BAD_HASHES:
+        bad = {**good, "status": status, field: value}
+        if value is MISSING:
+            del bad[field]
+        edit(output, lambda records: records.__setitem__(slice(None), [bad]))
+        before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+        for command in (
+            lambda: archive(source, output, settings, True),
+            lambda: cleanup(output, False, False),
+            lambda: cleanup(output, True, True),
+        ):
+            with pytest.raises(ValueError, match=message):
+                command()
+            after = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+            assert after == before, (field, status, value)
+
+
+def test_every_record_an_older_version_writes_is_accepted(tmp_path):
+    old, records = "0" * 64, []
+    for status in ("pending", "failed", "not_worth_encoding", "keep_original"):
+        records.append({"status": status, "source_hash": old, "output_hash": ""})
+    for status in ("verified", "original_deleted"):
+        records.append({"status": status, "source_hash": old, "output_hash": old})
+    save(tmp_path / "archive-manifest.json", {"records": records})
+    manifest = read_manifest(tmp_path)
+    assert manifest is not None and manifest["records"] == records
+
+
+def test_cleanup_without_a_manifest_says_so(tmp_path):
+    for execute in (False, True):
+        with pytest.raises(ValueError, match="No archive manifest"):
+            cleanup(tmp_path, execute, True)
 
 
 def test_an_old_job_keeps_its_approval_preview_and_deleted_originals(tmp_path):

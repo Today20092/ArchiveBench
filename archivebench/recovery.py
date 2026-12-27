@@ -2,7 +2,6 @@
 
 import json
 import ntpath
-import re
 import shutil
 from collections import Counter
 from datetime import UTC, datetime
@@ -12,7 +11,7 @@ from typing import Any
 from .archive import manifest_owned, read_manifest, safe
 from .core import fingerprint
 from .formats import retention
-from .hashes import check_algorithm, file_hash
+from .hashes import check_hash, file_hash
 from .jobs import validate_job
 from .mux import suffix
 from .presets import resolve_settings
@@ -47,13 +46,6 @@ def _relative(name: str) -> str:
     ):
         raise ValueError("Expected a safe relative file name with forward slashes")
     return name
-
-
-def _hash(value: str) -> str:
-    if not isinstance(value, str) or not re.fullmatch(r"([\w-]+:)?[0-9a-f]{64}", value):
-        raise ValueError("Missing or invalid hash evidence")
-    check_algorithm(value)
-    return value
 
 
 def _settings(settings: dict) -> dict:
@@ -132,8 +124,8 @@ def _snapshot(root: Path) -> tuple[Path, dict]:
                 raise ValueError("Mapping or settings differ from saved job")
             row.update(
                 output=output,
-                hash=_hash(record["output_hash"]),
-                source_hash=_hash(record["source_hash"]),
+                hash=record["output_hash"],
+                source_hash=record["source_hash"],
                 settings=_settings(settings),
             )
             before, after = record.get("source_bytes"), record.get("output_bytes")
@@ -170,14 +162,14 @@ def _check(data: dict, root: Path, bundle: Path) -> dict[str, Any]:
                         raise ValueError("Invalid unarchived item")
                     results.append({"source": original, "status": row["status"]})
                     continue
-                _hash(row["source_hash"])
+                check_hash(row["source_hash"])
                 if row["output"] != original + suffix(row["settings"]):
                     raise ValueError("Invalid inventory mapping")
             name = _relative(row["output"])
             if name.casefold() in seen:
                 raise ValueError("Duplicate inventory path")
             seen.add(name.casefold())
-            expected = _hash(row["hash"])
+            expected = check_hash(row["hash"])
             path = safe(folder / name, folder)
             status = "missing"
             if path.is_file():
