@@ -270,6 +270,7 @@ EXAMPLES = {
     "calibrate": "archivebench --json calibrate apply runs/scout/results.json --floor 90",
     "workspace": "archivebench --json workspace init D:/ArchiveWorkspace",
     "evidence": 'archivebench --json evidence import runs/scout --scope "Client A"',
+    "defects": "archivebench --json defects clip.mov encode.mkv --start 12 --seconds 10",
     "ui": "archivebench ui --run runs/scout",
 }
 
@@ -1160,6 +1161,20 @@ def build_parser() -> argparse.ArgumentParser:
                 "--execute", action="store_true", help="Do it; without it only the preview prints"
             )
             action.add_argument("--preview-id", help="The preview's preview_id; needs --execute")
+    defects = commands.add_parser(
+        "defects",
+        help="Compare a source section with its encode: what was there and what the encode added",
+        description="Measure blocking, softening, banding, tone, colour and temporal change on "
+        "matching frames. Read-only and advisory: no score, approval or cleanup.",
+    )
+    defects.add_argument("source", type=Path, help="Original clip")
+    defects.add_argument("encode", type=Path, help="Encode of that section")
+    defects.add_argument(
+        "--start", type=float, default=0, help="Source seconds where the encode begins"
+    )
+    defects.add_argument(
+        "--seconds", type=float, help="Length of the section; default: to the end of the source"
+    )
     ui = commands.add_parser(
         "ui",
         help="Launch the local ArchiveBench Web UI",
@@ -2287,6 +2302,10 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
                     raise ValueError("Supply --job path/to/job.json")
                 ws_out = record_archive_job(args.folder, args.job, shoot=args.shoot)
             emit(ws_out)
+        elif args.command == "defects":
+            from .defects import compare
+
+            emit(compare(args.source, args.encode, args.start, args.seconds))
         elif args.command == "evidence":
             run_evidence(args, emit)
         elif args.command == "ui":
