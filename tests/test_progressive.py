@@ -947,11 +947,10 @@ def test_dropped_encoder_does_not_choose_the_scoring_group(
         lambda ffmpeg: {"libvmaf_cuda": True, "cuda_hwaccel": True},
     )
     monkeypatch.setattr(progressive.core, "score", simulate)
-    synthetic_thorough["scoring"] = first_mode
-    inputs["anchors"] = [20, 25, 30]
+    monkeypatch.setattr(progressive, "predict_quality", lambda *args, **kwargs: 25)
+    synthetic_thorough.update(scoring=first_mode, predict_targets=[93])
     run("quick")
-    synthetic_thorough.update(scoring=second_mode, encoders=["libx265"])
-    inputs["anchors"] = [20, 30]
+    synthetic_thorough.update(scoring=second_mode, encoders=["libx265"], predict_targets=[])
     result = run("quick")
     assert len(result["trials"]) == 5
     assert len(inputs["encodes"]) == 5
