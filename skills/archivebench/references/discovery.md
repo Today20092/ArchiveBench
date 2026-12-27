@@ -8,4 +8,6 @@ If ArchiveBench is missing, explain the package installation route in [the publi
 
 Use `archivebench --json scan SOURCE --limit 200` to list eligible media, then inspect agreed sources with ffprobe. Establish duration, dimensions, frame rate, bit depth, chroma, stream layout, timecode/metadata needs and scratch space. HDR, interlaced and variable-frame-rate input may be unsupported; preserve unsupported footage. Review motion, fine texture and dark/noisy scenes. Do not infer grading intent from a filename.
 
+If the camera's recording mode matters and the user names a Lumix S5M2, S5M2X or GH7, run `archivebench --json scan CLIP --identify --camera MODEL`, with `--gop-seconds 4` to tell ALL-Intra from Long GOP. Report `possible_modes.result` with its candidates and `limits`; no entry is confirmed by a real file yet. Pass `--log-profile`, `--stated-mode`, `--firmware` and `--recorder` only from the user's words. Never choose a mode for an `ambiguous` result, or a Log profile the file or user did not state. Do not use the result to choose or qualify settings.
+
 Completion: exact selected sources and limits are known. A single clip's evidence remains scoped to that clip; wider camera or project claims need representative coverage.
