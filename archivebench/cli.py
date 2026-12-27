@@ -277,6 +277,7 @@ EXAMPLES = {
     "calibrate": "archivebench --json calibrate apply runs/scout/results.json --floor 90",
     "workspace": "archivebench --json workspace init D:/ArchiveWorkspace",
     "ownership": "archivebench --json ownership ownership.json",
+    "offload": "archivebench --json offload offload.json",
     "evidence": 'archivebench --json evidence import runs/scout --scope "Client A"',
     "defects": "archivebench --json defects clip.mov encode.mkv --start 12 --seconds 10",
     "look": "archivebench --json look clip.mov encode.mkv --lut my.cube --lut-kind look",
@@ -1215,6 +1216,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compare keeping, adding a viewing copy and replacing originals from your own assumptions (read-only)",
     )
     ownership.add_argument("assumptions", type=Path, help="JSON file of your own assumptions")
+    offload = commands.add_parser(
+        "offload",
+        help="Calculate whether another computer would finish a job sooner; sends nothing",
+    )
+    offload.add_argument("numbers", type=Path, help="JSON file of your own numbers")
     evidence = commands.add_parser(
         "evidence",
         help="Keep a private index of saved runs and archive jobs, per client or project",
@@ -2572,6 +2578,14 @@ def run_command(args: argparse.Namespace, emit: Callable[[Any], None]) -> None:
             from .ownership import calculate, format_text, load_assumptions
 
             result = calculate(load_assumptions(args.assumptions))
+            if args.json:
+                emit(result)
+            else:
+                print(format_text(result))
+        elif args.command == "offload":
+            from .offload import calculate, format_text, load
+
+            result = calculate(load(args.numbers))
             if args.json:
                 emit(result)
             else:
