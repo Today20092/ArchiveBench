@@ -730,6 +730,24 @@ try {
   await sendBenchEvent({type:'bench_finished',run_id:'saved',status:'interrupted',result:interrupted});
   await resume.waitFor();
 
+  // This tab missed bench_started. Only progress with the new run's details can switch projects.
+  const missedStart = {type:'bench_event',run_id:'late',event:{type:'progress',stage:'sampling'}};
+  await sendBenchEvent(missedStart);
+  await sendBenchEvent({type:'bench_error',run_id:'late',error:'Stale error.'});
+  assert.equal(await resume.isVisible(), true);
+  assert.doesNotMatch(await page.innerText('#global-status'), /Stale error/);
+  Object.assign(checkpointState, {active_run_id:'late',active_run_dir:'late-folder',
+    last_result:{...interrupted,run_id:'late'}});
+  await sendBenchEvent({...benchStarted,...missedStart,run_dir:'late-folder'});
+  assert.equal(await page.isVisible('#bench-results-section'), false);
+  assert.equal(await page.isDisabled('#bench-start-btn'), true);
+  assert.match(await page.innerText('#bench-progress-stage'), /sampling/);
+  await sendBenchEvent({type:'bench_error',run_id:'late',error:'Sampling failed.'});
+  await resume.waitFor();
+  assert.match(await page.innerText('#global-status'), /Sampling failed/);
+  assert.equal(await page.isEnabled('#bench-start-btn'), true);
+  assert.match(await page.getAttribute('#bench-report-link','href'), /run=late&/);
+
   // Another tab starts a different project. Its worker fails before a checkpoint or POST reply.
   Object.assign(checkpointState, {active_run_id:'new',active_run_dir:'other',last_result:null});
   await sendBenchEvent({...benchStarted,run_id:'new',run_dir:'other'});

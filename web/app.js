@@ -1413,6 +1413,7 @@ async function refreshRun(runId, action = benchAction) {
   if (request !== runRefresh || !current()) return;
   if (saved && (saved.active_run_id !== runId || saved.bench_running ||
       (saved.last_result?.run_id && saved.last_result.run_id !== runId))) return;
+  if (saved?.active_run_dir) state.activeRunDir = saved.active_run_dir;
   if (saved && !saved.last_result) {
     // A new worker can fail before it writes its first checkpoint.
     state.result = null;
@@ -2525,11 +2526,13 @@ function connectEvents() {
   source.onmessage = async (msg) => {
     try {
       const event = JSON.parse(msg.data);
-      if (event.type === 'bench_started') {
-        clearOptimization();
-        benchmarkStarted(event, {depth:event.depth, budget_minutes:event.budget_minutes});
-      } else if (event.type === 'bench_event') {
-        if (!state.benchRunning) {
+      if (event.type === 'bench_started' || event.type === 'bench_event') {
+        // A late subscriber can miss the start. Never mix another run's trials into this one.
+        if (event.type === 'bench_started' || event.run_id !== state.activeRunId) {
+          const {run_id, run_dir, depth, budget_minutes} = event;
+          if (!run_id || !run_dir || !depth || !Number.isFinite(budget_minutes)) return;
+          benchmarkStarted(event, {depth, budget_minutes});
+        } else if (!state.benchRunning) {
           state.benchRunning = true;
           syncBench();
         }
@@ -2565,6 +2568,7 @@ function connectEvents() {
         ++benchAction;
         state.benchRunning = false;
         state.packSaved = false;
+        state.activeRunDir = event.run_dir ?? (event.run_id === state.activeRunId ? state.activeRunDir : null);
         state.activeRunId = event.run_id;
         state.result = event.result;
         $('bench-start-btn').disabled = false;
