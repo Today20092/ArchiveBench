@@ -69,6 +69,31 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Installed ui subcommand failed' }
           uv tool run --isolated --from $wheel.FullName archivebench-ui --help
           if ($LASTEXITCODE -ne 0) { throw 'Installed UI entry point failed' }
+  linux-install:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: 'ubuntu:24.04', runner: ubuntu-latest, packages: '' }
+          # With the distribution's FFmpeg, which lacks libvmaf and must stay untouched.
+          - { image: 'debian:stable', runner: ubuntu-latest, packages: ffmpeg }
+          - { image: 'ubuntu:24.04', runner: ubuntu-24.04-arm, packages: '' }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Add only what the one-line command itself needs, and a user without root
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends curl ca-certificates ${{ matrix.packages }} >/dev/null
+          useradd --create-home --shell /bin/bash tester
+          cp -r . /home/tester/source
+          chown -R tester: /home/tester/source
+      - name: Install, benchmark, archive and verify
+        run: su - tester -c 'sh ~/source/tests/linux_install_check.sh ~/source'
   tests:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -88,7 +113,7 @@ jobs:
           uv run pytest -q @files
   ci-ok:
     if: always()
-    needs: [changes, source, tests]
+    needs: [changes, source, linux-install, tests]
     runs-on: ubuntu-latest
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')

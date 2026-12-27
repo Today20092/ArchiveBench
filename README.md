@@ -52,7 +52,7 @@ macOS and Linux:
 curl -fsSL https://raw.githubusercontent.com/Today20092/ArchiveBench/main/scripts/install.sh | sh
 ```
 
-The Windows installer adds [uv](https://docs.astral.sh/uv/) and a full FFmpeg build when they are missing, then ArchiveBench and its **Send to** shortcuts. On macOS it can install FFmpeg through Homebrew. On Linux, install FFmpeg with `libvmaf` first. Then check your setup:
+The Windows installer adds [uv](https://docs.astral.sh/uv/) and a full FFmpeg build when they are missing, then ArchiveBench and its **Send to** shortcuts. On macOS it can install FFmpeg through Homebrew. On Linux it downloads an FFmpeg build for ArchiveBench only, when yours lacks `libvmaf`; [see the details](docs/installation.md#ffmpeg-on-linux). Then check your setup:
 
 ```powershell
 archivebench doctor
