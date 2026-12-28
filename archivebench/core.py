@@ -219,20 +219,37 @@ def declares_rec709(video: dict[str, Any]) -> bool:
     )
 
 
-def encoding_filter(video: dict[str, Any], codec: str, target: dict[str, Any] | None = None) -> str:
+# FFmpeg's hevc_metadata filter rejects AMF's header ("VPS id 0 not available"), but AMF writes
+# the labels it finds on the frames into the video itself.
+FRAME_LABELLED = {"hevc_amf"}
+
+
+def codec_of(encoder: str) -> str:
+    """The codec an encoder writes; a plain codec name stays as it is."""
+    return SPECS[encoder][0] if encoder in SPECS else encoder
+
+
+def encoding_filter(
+    video: dict[str, Any], encoder: str, target: dict[str, Any] | None = None
+) -> str:
     # A bitstream filter alone can leave the container describing a different
     # range. Label frames without converting samples, before any scale or upload.
     filters = []
     declared = video.get("color_range")
-    if codec in ("h264", "hevc") and declares_rec709(video) and declared in ("tv", "pc"):
-        filters.append(f"setparams=range={declared}")
+    if codec_of(encoder) in ("h264", "hevc") and declares_rec709(video):
+        labels = [f"range={declared}"] if declared in ("tv", "pc") else []
+        if encoder in FRAME_LABELLED:
+            labels += ["colorspace=bt709", "color_primaries=bt709", "color_trc=bt709"]
+        if labels:
+            filters.append("setparams=" + ":".join(labels))
     if target is not None and (scale := scale_filter(video, target)):
         filters.append(scale)
     return ",".join(filters)
 
 
-def color_args(video: dict[str, Any], codec: str | None = None) -> list[str]:
+def color_args(video: dict[str, Any], encoder: str | None = None) -> list[str]:
     args: list[str] = []
+    codec = codec_of(encoder) if encoder else None
     if codec == "ffv1" and declares_rec709(video):
         # FFV1 references have no AVC/HEVC headers. Mark the frames in place.
         params = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709"
@@ -258,7 +275,7 @@ def color_args(video: dict[str, Any], codec: str | None = None) -> list[str]:
             args.extend([flag, video[key]])
     # If only the container signals Rec.709, decoded frames can lack primaries
     # and transfer. Carry the explicit declaration into the coded video too.
-    if signal_rec709:
+    if signal_rec709 and encoder not in FRAME_LABELLED:
         signal = (
             f"{codec}_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"
         )
@@ -448,12 +465,12 @@ def encode_args(
             encoder,
             quality,
             pixel_format,
-            encoding_filter(video, SPECS[encoder][0], target),
+            encoding_filter(video, encoder, target),
             effort=effort,
         ),
         "-g",
         str(max(1, round(float(Fraction(video["fps"])) * 8))),
-        *color_args(video, SPECS[encoder][0]),
+        *color_args(video, encoder),
         "-f",
         "matroska",
         str(output),
