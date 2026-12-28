@@ -536,6 +536,36 @@ def test_full_range_metadata_does_not_replace_scaling_or_hardware_upload(encoder
         assert "video_full_range_flag=1" in command[command.index("-bsf:v:0") + 1]
 
 
+@pytest.mark.parametrize("declared", ["tv", "pc", "unknown"])
+def test_amd_hevc_labels_frames_because_its_header_breaks_the_metadata_filter(declared):
+    from archivebench.archive import encode_command
+    from archivebench.core import encode_args
+
+    video: dict[str, Any] = dict(
+        index=0,
+        codec_type="video",
+        width=1920,
+        height=1080,
+        fps="30/1",
+        pix_fmt="yuv420p10le",
+        color_primaries="bt709",
+        color_transfer="bt709",
+        color_space="bt709",
+        color_range=declared,
+    )
+    source, output = Path("in.mkv"), Path("out.mkv")
+    settings = dict(version=2, encoder="hevc_amf", quality=24, pixel_format="source")
+    sample = encode_args("ffmpeg", source, 0, 10, output, "hevc_amf", 24, video["pix_fmt"], video)
+    full = encode_command("ffmpeg", source, {"streams": [video]}, video, settings, output)
+    labels = "colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+    if declared != "unknown":
+        labels = f"range={declared}:{labels}"
+    for command in (sample, full):
+        assert "-bsf:v:0" not in command
+        assert command[command.index("-vf") + 1] == f"setparams={labels}"
+        assert "-colorspace" not in command and "-color_range" not in command
+
+
 def test_no_invented_color_tags():
     from archivebench.core import color_args
 
