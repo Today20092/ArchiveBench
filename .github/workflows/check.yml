@@ -17,7 +17,7 @@ jobs:
       install: ${{ github.event_name == 'push' || steps.install.outputs.install == 'true' }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: filter
         with:
           # Docs-only PRs skip the full suite; README and the skill ship in the wheel, so they still run it.
@@ -28,7 +28,7 @@ jobs:
               - '!docs/**'
               - '!AGENTS.md'
               - '!GLOSSARY.md'
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: install
         with:
           # The clean Linux installs test the installer and the package; every push to main runs them.
